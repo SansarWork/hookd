@@ -237,7 +237,7 @@ priv fn execute_command(
 }
 
 /// The real runner: executes each matching command with the host shell.
-pub layer Runner.Shell: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub layer Runner.Shell: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Telemetry } {
     fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult> {
         let results: Vec<CommandResult> = []
         let cmds: Vec<CommandConfig> = matching_commands(cfg, vars.event_name, vars.action, payload)
@@ -257,7 +257,10 @@ pub layer Runner.Shell: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs,
         defer { std.sys.Fs.remove(payload_path) ?? () }
         let env_path: str = if wrote { payload_path.clone() } else { "" }
         for cmd in cmds {
-            results.push(execute_command(cfg.server, cmd, vars, env_path))
+            Telemetry.command_start(cmd.name)
+            let result: CommandResult = execute_command(cfg.server, cmd, vars, env_path)
+            Telemetry.command_finish(result)
+            results.push(result)
         }
         results
     }

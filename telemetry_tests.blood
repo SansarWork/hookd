@@ -1,0 +1,175 @@
+namespace hookd
+
+priv fn telemetry_with_env(pairs: [(str, str)]) -> Option<TelemetrySettings> {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move map), std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        telemetry_settings_from_env()
+    }
+}
+
+test "telemetry stays off without OTEL variables" {
+    assert telemetry_with_env([]) is .None
+    assert telemetry_with_env([("OTHER_VAR", "1")]) is .None
+    assert telemetry_with_env([("OTEL_SDK_DISABLED", "true"), ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")]) is .None
+    assert telemetry_with_env([("OTEL_TRACES_EXPORTER", "none"), ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")]) is .None
+    assert telemetry_with_env([("OTEL_TRACES_EXPORTER", "zipkin")]) is .None
+    assert telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/grpc"),
+    ]) is .None
+}
+
+test "telemetry reads endpoint, protocol, headers, timeout and resource" {
+    let result: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318"),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+        ("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20token,x-tenant=ada"),
+        ("OTEL_EXPORTER_OTLP_TIMEOUT", "5000"),
+        ("OTEL_SERVICE_NAME", "my-hookd"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=prod,service.version=9.9.9"),
+    ])
+    match result {
+        .Some(settings) => {
+            assert settings.exporter.endpoint == "http://127.0.0.1:4318/v1/traces"
+            assert settings.exporter.protocol == otel.OtlpProtocol.Json
+            assert settings.exporter.compression == otel.Compression.Gzip
+            assert settings.exporter.timeout_ms == 5000u64
+            assert settings.exporter.headers.len() == 2
+            assert settings.exporter.headers[0].0 == "authorization"
+            assert settings.exporter.headers[0].1 == "Bearer token"
+            assert settings.exporter.headers[1].0 == "x-tenant"
+            assert settings.exporter.headers[1].1 == "ada"
+
+            let saw_service: bool = false
+            let saw_env: bool = false
+            let saw_version: bool = false
+            for attr in settings.resource.attributes {
+                if attr.key == "service.name" && attr.value is .Str(value) && value == "my-hookd" {
+                    saw_service = true
+                }
+                if attr.key == "deployment.environment.name" && attr.value is .Str(value) && value == "prod" {
+                    saw_env = true
+                }
+                if attr.key == "service.version" && attr.value is .Str(value) && value == "9.9.9" {
+                    saw_version = true
+                }
+            }
+            assert saw_service
+            assert saw_env
+            assert saw_version
+        },
+        .None => assert false,
+    }
+}
+
+test "telemetry defaults service name and endpoint, and honours traces endpoint" {
+    let defaulted: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+    ])
+    match defaulted {
+        .Some(settings) => {
+            assert settings.exporter.endpoint == "http://collector:4318/v1/traces"
+            assert settings.exporter.protocol == otel.OtlpProtocol.Protobuf
+            assert settings.exporter.compression == otel.Compression.None
+            let saw_service: bool = false
+            for attr in settings.resource.attributes {
+                if attr.key == "service.name" && attr.value is .Str(value) && value == "hookd" {
+                    saw_service = true
+                }
+            }
+            assert saw_service
+        },
+        .None => assert false,
+    }
+
+    let traces_endpoint: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://ignored:4318"),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://traces:4318/custom/traces"),
+        ("OTEL_TRACES_EXPORTER", "otlp"),
+    ])
+    match traces_endpoint {
+        .Some(settings) => assert settings.exporter.endpoint == "http://traces:4318/custom/traces",
+        .None => assert false,
+    }
+}
+
+test "telemetry reads sampler environment variables" {
+    let defaulted: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+    ])
+    match defaulted {
+        .Some(settings) => assert settings.tracer.sampler == otel.Sampler.parent_based(otel.SampleRule.always_on()),
+        .None => assert false,
+    }
+
+    let always_off: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_TRACES_SAMPLER", "always_off"),
+    ])
+    match always_off {
+        .Some(settings) => assert settings.tracer.sampler == otel.Sampler.always_off(),
+        .None => assert false,
+    }
+
+    let ratio: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_TRACES_SAMPLER", "traceidratio"),
+        ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
+    ])
+    match ratio {
+        .Some(settings) => assert settings.tracer.sampler == otel.Sampler.trace_id_ratio(0.25),
+        .None => assert false,
+    }
+
+    let parent_ratio: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+        ("OTEL_TRACES_SAMPLER_ARG", "0.5"),
+    ])
+    match parent_ratio {
+        .Some(settings) => assert settings.tracer.sampler == otel.Sampler.parent_based(otel.SampleRule.ratio(0.5)),
+        .None => assert false,
+    }
+
+    let invalid_arg: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_TRACES_SAMPLER", "traceidratio"),
+        ("OTEL_TRACES_SAMPLER_ARG", "nope"),
+    ])
+    match invalid_arg {
+        .Some(settings) => assert settings.tracer.sampler == otel.Sampler.trace_id_ratio(1.0),
+        .None => assert false,
+    }
+}
+
+test "disabled telemetry hooks are no-ops" {
+    provide { Telemetry.Disabled } {
+        assert !Telemetry.enabled()
+        Telemetry.request_start(RequestTrace { name: "POST /webhook", method: "POST", route: "/webhook" })
+        Telemetry.request_event(EventVars {
+            event: "issues.opened",
+            event_name: "issues",
+            action: "opened",
+            delivery: "d-1",
+            repository: "ada/demo",
+            sender: "grace",
+            ref: "",
+        })
+        Telemetry.request_counts(1u64, 1u64, 0u64)
+        Telemetry.command_start("inspect")
+        Telemetry.command_finish(CommandResult {
+            name: "inspect",
+            ok: true,
+            status: "exit 0",
+            timed_out: false,
+            elapsed_ms: 1u64,
+            stdout: "",
+            stderr: "",
+            message: "",
+        })
+        Telemetry.request_finish(200u16, "")
+        Telemetry.flush()
+        Telemetry.shutdown()
+    }
+}

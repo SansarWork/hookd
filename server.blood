@@ -66,12 +66,28 @@ priv fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } 
     }
 }
 
-priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { Runner, std.sys.Stdio } {
+priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { Runner, Telemetry, std.sys.Stdio } {
+    let traceparent: str = match req.header("traceparent") {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let tracestate: str = match req.header("tracestate") {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    Telemetry.request_start(RequestTrace {
+        name: "POST ${cfg.server.path}",
+        method: "POST",
+        route: cfg.server.path.clone(),
+        traceparent,
+        tracestate,
+    })
     let event_name: str = match req.header("X-GitHub-Event") {
         .Some(v) => v.trim(),
         .None => "",
     }
     if event_name.len() == 0u64 {
+        Telemetry.request_finish(400u16, "missing X-GitHub-Event header")
         return error_reply(400u16, "missing X-GitHub-Event header")
     }
     let delivery: str = match req.header("X-GitHub-Delivery") {
@@ -85,12 +101,16 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     let raw: [u8] = req.body_bytes()
     if cfg.server.secret.len() > 0u64 && !verify_signature(cfg.server.secret, raw, signature) {
         std.sys.Stdio.eprintln("hookd: rejected delivery (invalid signature) event=$event_name delivery=$delivery")
+        Telemetry.request_finish(401u16, "invalid or missing X-Hub-Signature-256")
         return error_reply(401u16, "invalid or missing X-Hub-Signature-256")
     }
     let payload: str = try {
         std.bytes.to_str(raw)?
     } catch {
-        std.Malformed { .. } => return error_reply(400u16, "request body is not valid UTF-8"),
+        std.Malformed { .. } => {
+            Telemetry.request_finish(400u16, "request body is not valid UTF-8")
+            return error_reply(400u16, "request body is not valid UTF-8")
+        },
     }
     let fields: PayloadFields = parse_payload(payload)
     let action: str = fields.action
@@ -103,6 +123,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         sender: fields.sender,
         ref: fields.ref,
     }
+    Telemetry.request_event(vars)
     let results: Vec<CommandResult> = Runner.run(cfg, vars, payload)
     let summaries: Vec<ResultSummary> = []
     let succeeded: u64 = 0u64
@@ -122,11 +143,18 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
             elapsed_ms: res.elapsed_ms,
         })
     }
+    let matched: u64 = summaries.len()
+    Telemetry.request_counts(matched, succeeded, failed)
+    if failed > 0u64 {
+        Telemetry.request_finish(200u16, "$failed command(s) failed")
+    } else {
+        Telemetry.request_finish(200u16, "")
+    }
     let reply: WebhookReply = WebhookReply {
         ok: failed == 0u64,
         event: vars.event.clone(),
         delivery: vars.delivery.clone(),
-        matched: summaries.len(),
+        matched,
         succeeded,
         failed,
         results: summaries,
@@ -135,7 +163,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
 }
 
 /// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
-pub layer HookApp(move cfg: Config): http.App needs { Runner, std.sys.Stdio } {
+pub layer HookApp(move cfg: Config): http.App needs { Runner, Telemetry, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, cfg.server.path, 0u32)?
     }
@@ -149,7 +177,8 @@ pub layer HookApp(move cfg: Config): http.App needs { Runner, std.sys.Stdio } {
 }
 
 /// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
-pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner } {
+pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+    defer Telemetry.shutdown()
     try {
         let addr: u32 = parse_host(cfg.server.host)?
         let port: u16 = cfg.server.port
@@ -169,6 +198,9 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner } {
             let listener = http.listen_on(addr, port)?
             defer { std.sys.Net.close(move listener) ?? () }
             std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($command_count command(s))")
+            if Telemetry.enabled() {
+                std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+            }
             if !has_secret {
                 std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
             }

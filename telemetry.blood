@@ -1,0 +1,516 @@
+namespace hookd
+
+const TELEMETRY_SERVICE_NAME: str = "hookd"
+const TELEMETRY_SCOPE_NAME: str = "hookd"
+const TELEMETRY_SCOPE_VERSION: str = "0.1.0"
+
+/// Standard OpenTelemetry environment variables that turn tracing on.
+const OTEL_ENV_VARS: [str; 15] = [
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_COMPRESSION",
+    "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+    "OTEL_EXPORTER_OTLP_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+    "OTEL_TRACES_EXPORTER",
+    "OTEL_TRACES_SAMPLER",
+    "OTEL_TRACES_SAMPLER_ARG",
+    "OTEL_SERVICE_NAME",
+    "OTEL_RESOURCE_ATTRIBUTES",
+]
+
+/// Everything the OTLP tracing layer needs, resolved once at startup from `OTEL_*` variables.
+pub struct TelemetrySettings {
+    pub exporter: otel.OtlpHttpConfig,
+    pub resource: otel.Resource,
+    pub tracer: otel.Tracer,
+    pub batch: otel.BatchConfig,
+}
+
+/// Inbound request metadata for a server span.
+pub struct RequestTrace {
+    pub name: str,
+    pub method: str,
+    pub route: str,
+    pub traceparent: str = "",
+    pub tracestate: str = "",
+}
+
+/// High-level tracing hooks used by the webhook server and command runner.
+pub service Telemetry {
+    fn enabled() -> bool;
+    fn request_start(req: RequestTrace);
+    fn request_event(vars: EventVars);
+    fn request_counts(matched: u64, succeeded: u64, failed: u64);
+    fn request_finish(status: u16, error: str);
+    fn command_start(name: str);
+    fn command_finish(res: CommandResult);
+    fn flush();
+    fn shutdown();
+}
+
+/// Tracing off: every hook is a no-op.
+pub layer Telemetry.Disabled: Telemetry {
+    fn enabled() -> bool { false }
+    fn request_start(_req: RequestTrace) {}
+    fn request_event(_vars: EventVars) {}
+    fn request_counts(_matched: u64, _succeeded: u64, _failed: u64) {}
+    fn request_finish(_status: u16, _error: str) {}
+    fn command_start(_name: str) {}
+    fn command_finish(_res: CommandResult) {}
+    fn flush() {}
+    fn shutdown() {}
+}
+
+priv fn env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            if trimmed.len() > 0u64 {
+                Option.Some(trimmed)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn telemetry_env_configured() -> bool needs { std.sys.Env } {
+    for name in OTEL_ENV_VARS {
+        if env_trimmed(name) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sampler_ratio() -> f64 needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(raw) = env_trimmed("OTEL_TRACES_SAMPLER_ARG") else { return 1.0f64 }
+    let ratio: f64 = try {
+        std.num.parse_f64(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("hookd: OpenTelemetry: invalid OTEL_TRACES_SAMPLER_ARG '$raw'; using 1.0")
+            return 1.0f64
+        },
+    }
+    if ratio != ratio || ratio < 0.0f64 || ratio > 1.0f64 {
+        std.sys.Stdio.eprintln("hookd: OpenTelemetry: OTEL_TRACES_SAMPLER_ARG '$raw' is outside 0..1; using 1.0")
+        return 1.0f64
+    }
+    ratio
+}
+
+priv fn sampler_from_env() -> otel.Sampler needs { std.sys.Env, std.sys.Stdio } {
+    let default_sampler: otel.Sampler = otel.Sampler.parent_based(otel.SampleRule.always_on())
+    let .Some(name) = env_trimmed("OTEL_TRACES_SAMPLER") else { return default_sampler }
+    if std.text.eq_ignore_ascii_case(name, "always_on") {
+        return otel.Sampler.always_on()
+    }
+    if std.text.eq_ignore_ascii_case(name, "always_off") {
+        return otel.Sampler.always_off()
+    }
+    if std.text.eq_ignore_ascii_case(name, "traceidratio") {
+        let ratio: f64 = sampler_ratio()
+        return otel.Sampler.trace_id_ratio(ratio)
+    }
+    if std.text.eq_ignore_ascii_case(name, "parentbased_always_on") {
+        return otel.Sampler.parent_based(otel.SampleRule.always_on())
+    }
+    if std.text.eq_ignore_ascii_case(name, "parentbased_always_off") {
+        return otel.Sampler.parent_based(otel.SampleRule.always_off())
+    }
+    if std.text.eq_ignore_ascii_case(name, "parentbased_traceidratio") {
+        let ratio: f64 = sampler_ratio()
+        return otel.Sampler.parent_based(otel.SampleRule.ratio(ratio))
+    }
+    std.sys.Stdio.eprintln("hookd: OpenTelemetry: unknown OTEL_TRACES_SAMPLER '$name'; using parentbased_always_on")
+    default_sampler
+}
+
+priv fn telemetry_resource() -> otel.Resource needs { std.sys.Env } {
+    let resource: otel.Resource = otel.resource_from_env()
+    let has_service_name: bool = false
+    for attr in resource.attributes {
+        if attr.key == "service.name" {
+            if attr.value is .Str(value) && value.len() > 0u64 {
+                has_service_name = true
+            }
+        }
+    }
+    if !has_service_name {
+        resource.attributes.push(otel.Attribute.str("service.name", TELEMETRY_SERVICE_NAME))
+    }
+    resource
+}
+
+/// Resolves tracing settings from `OTEL_*` environment variables.
+/// Returns `None` when tracing is not configured, explicitly disabled, or misconfigured
+/// (misconfiguration prints a warning and turns tracing off instead of failing startup).
+pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    if env_trimmed("OTEL_SDK_DISABLED") is .Some(disabled) {
+        if std.text.eq_ignore_ascii_case(disabled, "true") {
+            return Option.None
+        }
+    }
+    if env_trimmed("OTEL_TRACES_EXPORTER") is .Some(exporter_name) {
+        if std.text.eq_ignore_ascii_case(exporter_name, "none") {
+            return Option.None
+        }
+        if !std.text.eq_ignore_ascii_case(exporter_name, "otlp") {
+            std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: unsupported OTEL_TRACES_EXPORTER '$exporter_name' (supported: otlp, none)")
+            return Option.None
+        }
+    }
+    if !telemetry_env_configured() {
+        return Option.None
+    }
+    let exporter: otel.OtlpHttpConfig = try {
+        otel.OtlpHttpConfig.from_env()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: ${std.text.show(err)}")
+            return Option.None
+        },
+    }
+    let resource: otel.Resource = telemetry_resource()
+    let sampler: otel.Sampler = sampler_from_env()
+    let tracer: otel.Tracer = try {
+        otel.Tracer.new(otel.TracerConfig {
+            scope: otel.Scope.new(TELEMETRY_SCOPE_NAME, TELEMETRY_SCOPE_VERSION),
+            sampler,
+        })?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: ${std.text.show(err)}")
+            return Option.None
+        },
+    }
+    Option.Some(TelemetrySettings {
+        exporter,
+        resource,
+        tracer,
+        batch: otel.BatchConfig.default(),
+    })
+}
+
+struct TelemetryState {
+    tracer: otel.Tracer,
+    batch: otel.BatchProcessor,
+    exporter: otel.OtlpHttpExporter,
+    request_span: Option<otel.Span>,
+    command_span: Option<otel.Span>,
+    event: Option<EventVars>,
+    matched: u64,
+    succeeded: u64,
+    failed: u64,
+    has_counts: bool,
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let ts: i64 = std.sys.Clock.wall().ns
+    if ts > 0i64 {
+        ts.to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn telemetry_request_start(mut st: TelemetryState, req: RequestTrace) -> () needs { std.sys.Clock } {
+    let parent: Option<otel.TraceContext> = otel.extract_trace_context_from_str(req.traceparent, req.tracestate)
+    let span: otel.Span = st.tracer.start_span(req.name, .Server, parent, wall_now_ns())
+    span.set_str("http.request.method", req.method)
+    span.set_str("http.route", req.route)
+    span.set_str("url.path", req.route)
+    let _previous: Option<otel.Span> = std.mem.replace(mut st.request_span, Option.Some(move span))
+    let _old_event: Option<EventVars> = std.mem.replace(mut st.event, Option.None)
+    st.has_counts = false
+    st.matched = 0u64
+    st.succeeded = 0u64
+    st.failed = 0u64
+}
+
+priv fn telemetry_request_event(mut st: TelemetryState, vars: EventVars) -> () {
+    let next: Option<EventVars> = Option.Some(vars.clone())
+    let _old: Option<EventVars> = std.mem.replace(mut st.event, move next)
+}
+
+priv fn telemetry_request_counts(mut st: TelemetryState, matched: u64, succeeded: u64, failed: u64) -> () {
+    st.matched = matched
+    st.succeeded = succeeded
+    st.failed = failed
+    st.has_counts = true
+}
+
+priv fn telemetry_flush(mut st: TelemetryState) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    if st.batch.is_empty() {
+        return
+    }
+    try {
+        let _stats: otel.BatchStats = st.exporter.flush_all(mut st.batch)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("hookd: OpenTelemetry export failed: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn telemetry_request_finish(
+    mut st: TelemetryState,
+    status: u16,
+    error: str,
+) -> () needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let current: Option<otel.Span> = std.mem.replace(mut st.request_span, Option.None)
+    let event: Option<EventVars> = std.mem.replace(mut st.event, Option.None)
+    let matched: u64 = std.mem.replace(mut st.matched, 0u64)
+    let succeeded: u64 = std.mem.replace(mut st.succeeded, 0u64)
+    let failed: u64 = std.mem.replace(mut st.failed, 0u64)
+    let has_counts: bool = std.mem.replace(mut st.has_counts, false)
+    match current {
+        .Some(span) => {
+            let now_ns: u64 = wall_now_ns()
+            span.set_int("http.response.status_code", status.to_i64())
+            match event {
+                .Some(vars) => {
+                    span.set_str("hookd.event", vars.event)
+                    span.set_str("hookd.event.name", vars.event_name)
+                    span.set_str("hookd.action", vars.action)
+                    span.set_str("hookd.delivery", vars.delivery)
+                    span.set_str("hookd.repository", vars.repository)
+                    span.set_str("hookd.sender", vars.sender)
+                    span.set_str("hookd.ref", vars.ref)
+                },
+                .None => {},
+            }
+            if has_counts {
+                span.set_int("hookd.commands.matched", matched.to_i64())
+                span.set_int("hookd.commands.succeeded", succeeded.to_i64())
+                span.set_int("hookd.commands.failed", failed.to_i64())
+            }
+            if error.len() > 0u64 {
+                span.set_status(otel.StatusCode.Error, error)
+                span.record_error("HookdRequestError", error, now_ns)
+            } else {
+                span.set_status(otel.StatusCode.Ok)
+            }
+            if span.finish(now_ns) is .Some(done) {
+                let _ = st.batch.on_end(move done)
+            }
+        },
+        .None => {},
+    }
+    telemetry_flush(mut st)
+}
+
+priv fn telemetry_command_start(mut st: TelemetryState, name: str) -> () needs { std.sys.Clock } {
+    let parent: Option<otel.TraceContext> = match st.request_span {
+        .Some(span) => Option.Some(span.context.clone()),
+        .None => Option.None,
+    }
+    let span_name: str = "hookd.command $name"
+    let span: otel.Span = st.tracer.start_span(span_name, .Internal, parent, wall_now_ns())
+    span.set_str("hookd.command.name", name)
+    let _previous: Option<otel.Span> = std.mem.replace(mut st.command_span, Option.Some(move span))
+}
+
+priv fn telemetry_command_finish(
+    mut st: TelemetryState,
+    res: CommandResult,
+) -> () needs { std.sys.Clock } {
+    let current: Option<otel.Span> = std.mem.replace(mut st.command_span, Option.None)
+    match current {
+        .Some(span) => {
+            let now_ns: u64 = wall_now_ns()
+            span.set_str("hookd.command.name", res.name)
+            span.set_bool("hookd.command.ok", res.ok)
+            span.set_str("hookd.command.status", res.status)
+            span.set_bool("hookd.command.timed_out", res.timed_out)
+            span.set_int("hookd.command.elapsed_ms", res.elapsed_ms.to_i64())
+            if res.ok {
+                span.set_status(otel.StatusCode.Ok)
+            } else {
+                let message: str = if res.message.len() > 0u64 {
+                    res.message.clone()
+                } else {
+                    res.status.clone()
+                }
+                span.set_status(otel.StatusCode.Error, message)
+                span.record_error("CommandFailed", message, now_ns)
+            }
+            if span.finish(now_ns) is .Some(done) {
+                let _ = st.batch.on_end(move done)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn telemetry_state_build(move settings: TelemetrySettings) -> TelemetryState {
+    TelemetryState {
+        tracer: move settings.tracer,
+        batch: otel.BatchProcessor.new(move settings.resource, settings.batch),
+        exporter: otel.OtlpHttpExporter.new(move settings.exporter),
+        request_span: Option.None,
+        command_span: Option.None,
+        event: Option.None,
+        matched: 0u64,
+        succeeded: 0u64,
+        failed: 0u64,
+        has_counts: false,
+    }
+}
+
+struct TelemetryAutoState {
+    runtime: Option<TelemetryState>,
+    initialized: bool,
+}
+
+priv fn telemetry_auto_state_new() -> std.sync.Shared<std.sync.Mutex<TelemetryAutoState>> {
+    let initial: TelemetryAutoState = TelemetryAutoState { runtime: Option.None, initialized: false }
+    std.sync.Shared.new_mutex<TelemetryAutoState>(move initial)
+}
+
+priv fn telemetry_auto_ready(mut st: TelemetryAutoState) -> () needs { std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    if st.initialized {
+        return
+    }
+    st.initialized = true
+    match telemetry_settings_from_env() {
+        .Some(settings) => {
+            st.runtime = Option.Some(telemetry_state_build(move settings))
+        },
+        .None => {},
+    }
+}
+
+/// Tracing when `OTEL_*` environment variables are configured; otherwise every hook is a no-op.
+/// Settings are resolved lazily on first use.
+pub layer Telemetry.Auto: Telemetry needs { http.Client, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<TelemetryAutoState>> = telemetry_auto_state_new()
+
+    fn enabled() -> bool {
+        std.sync.Shared.with_mutex<TelemetryAutoState, bool>(state, |mut st: TelemetryAutoState| -> bool {
+            telemetry_auto_ready(mut st)
+            st.runtime is .Some(_)
+        })
+    }
+
+    fn request_start(req: RequestTrace) {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_request_start(mut rt, req)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn request_event(vars: EventVars) {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_request_event(mut rt, vars)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn request_counts(matched: u64, succeeded: u64, failed: u64) {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_request_counts(mut rt, matched, succeeded, failed)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn request_finish(status: u16, error: str) {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_request_finish(mut rt, status, error)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn command_start(name: str) {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_command_start(mut rt, name)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn command_finish(res: CommandResult) {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_command_finish(mut rt, res)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn flush() {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    telemetry_flush(mut rt)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+
+    fn shutdown() {
+        std.sync.Shared.with_mutex<TelemetryAutoState, ()>(state, |mut st: TelemetryAutoState| -> () {
+            telemetry_auto_ready(mut st)
+            let runtime: Option<TelemetryState> = std.mem.replace(mut st.runtime, Option.None)
+            match runtime {
+                .Some(rt) => {
+                    let _request: Option<otel.Span> = std.mem.replace(mut rt.request_span, Option.None)
+                    let _command: Option<otel.Span> = std.mem.replace(mut rt.command_span, Option.None)
+                    telemetry_flush(mut rt)
+                    st.runtime = Option.Some(move rt)
+                },
+                .None => {},
+            }
+        })
+    }
+}

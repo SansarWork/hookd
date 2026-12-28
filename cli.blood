@@ -265,7 +265,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
 }
 
 /// Entry point for the CLI: parses argv and dispatches to the selected subcommand.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     let opts: Options = try {
         parse_args(args)?
     } catch {

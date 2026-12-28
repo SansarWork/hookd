@@ -159,7 +159,7 @@ priv fn prepare_serve_config(opts: Options) -> Config needs { std.sys.Env, std.s
 }
 
 /// Runs the `serve` subcommand.
-pub fn cmd_serve(opts: Options) -> u8 needs { std.sys.Host, Runner } {
+pub fn cmd_serve(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     let cfg: Config = try {
         prepare_serve_config(opts)?
     } catch {
@@ -334,7 +334,8 @@ priv fn parse_test_event(event: str, action_flag: str) -> (str, Option<str>) fai
 }
 
 /// Runs the `test` subcommand.
-pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner } {
+pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+    defer Telemetry.flush()
     try {
         no_positionals("test", opts)?
         if has_serve_options(opts) {

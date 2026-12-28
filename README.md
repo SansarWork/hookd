@@ -15,6 +15,7 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
   raw JSON payload to a temporary file named by `HOOKD_PAYLOAD_PATH`.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Configured with YAML in `hookd.yaml` (or `hookd.yml`).
+- Exports OpenTelemetry traces over OTLP/HTTP when standard `OTEL_*` environment variables are set.
 
 ## Build
 
@@ -24,7 +25,7 @@ blood test
 blood build hookd.main -o hookd
 ```
 
-The package depends on `http` and `yaml` (see `package.blood` and `package.lock`).
+The package depends on `http`, `yaml`, and `otel` (see `package.blood` and `package.lock`).
 
 ## Quick start
 
@@ -406,6 +407,62 @@ Commands run synchronously and sequentially while the server handles the request
 short or background long work yourself (`run: 'long-task >/tmp/task.log 2>&1 &'`). A
 `timeout_secs` on the command or `server` bounds each run.
 
+## OpenTelemetry
+
+`hookd` turns on OpenTelemetry tracing automatically when standard `OTEL_*` environment
+variables are configured. With none set, telemetry is disabled and no extra work or network
+traffic happens.
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"   # -> /v1/traces
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"           # or http/json
+export OTEL_SERVICE_NAME="hookd-prod"
+export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production"
+./hookd serve
+# hookd: OpenTelemetry tracing enabled
+```
+
+Recognized environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full OTLP/HTTP traces URL. Takes precedence over the base endpoint. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base collector URL; `/v1/traces` is appended when missing. |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `http/json`. |
+| `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `none`. |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` | Comma-separated `key=value` request headers (values may be percent-encoded). |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | Per-export timeout in milliseconds. |
+| `OTEL_SERVICE_NAME` | `service.name` resource attribute (defaults to `hookd`). |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes (`key=value,key=value`). |
+| `OTEL_TRACES_SAMPLER` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on` (default), `parentbased_always_off`, `parentbased_traceidratio`. |
+| `OTEL_TRACES_SAMPLER_ARG` | Ratio (`0..1`) for the `traceidratio` samplers (default `1.0`). |
+| `OTEL_TRACES_EXPORTER` | `otlp` (default when configured) or `none` to disable tracing. |
+| `OTEL_SDK_DISABLED` | `true` disables tracing even when other variables are set. |
+
+Setting any exporter, sampler, or resource variable from the table enables tracing; the default endpoint is
+`http://localhost:4318/v1/traces`. An invalid value prints a warning to stderr and disables
+tracing without stopping the server.
+
+### What is traced
+
+- One **server span** per webhook delivery, named `POST <server.path>`, kind `Server`.
+  - Continues an incoming W3C trace when the request carries `traceparent` / `tracestate`
+    headers.
+  - Attributes: `http.request.method`, `http.route`, `url.path`, `http.response.status_code`,
+    `hookd.event`, `hookd.event.name`, `hookd.action`, `hookd.delivery`,
+    `hookd.repository`, `hookd.sender`, `hookd.ref`, `hookd.commands.matched`,
+    `hookd.commands.succeeded`, `hookd.commands.failed`.
+  - Status is `Ok` on success and `Error` on rejected deliveries or failed commands.
+- One **child span per matching command**, named `hookd.command <name>`, kind `Internal`.
+  - Attributes: `hookd.command.name`, `hookd.command.ok`, `hookd.command.status`,
+    `hookd.command.timed_out`, `hookd.command.elapsed_ms`.
+  - Failed commands set status `Error` and record a `CommandFailed` exception event.
+- Finished spans are exported as one OTLP/HTTP batch after each delivery; `hookd test` flushes
+  its command spans when the run ends. Export errors are logged to stderr and never fail the
+  webhook response.
+- The telemetry only covers traces (no metrics or logs). The OTLP HTTP client allows plain
+  `http://` and private/loopback collector addresses so local collectors work out of the box.
+
 ## Project layout
 
 - `main.blood` — minimal entry point wiring the host and shell runner.
@@ -417,9 +474,11 @@ short or background long work yourself (`run: 'long-task >/tmp/task.log 2>&1 &'`
 - `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
   layer, environment and temp payload file handling.
 - `server.blood` — `http.App` layer, webhook handler, HTTP responses, serve lifecycle.
-- `cli_tests.blood`, `config_tests.blood`, `webhook_tests.blood` — tests covering CLI parsing,
-  config validation, matching, signatures, payload parsing, shell execution, and the HTTP
-  handler through in-memory calls.
+- `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, span recording, OTLP flushing, and
+  the `Telemetry` service (`Auto` / `Disabled` layers).
+- `cli_tests.blood`, `config_tests.blood`, `webhook_tests.blood`, `telemetry_tests.blood` —
+  tests covering CLI parsing, config validation, matching, signatures, payload parsing, shell
+  execution, telemetry environment settings, and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 
