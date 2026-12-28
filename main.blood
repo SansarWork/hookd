@@ -1,11 +1,15 @@
 namespace hookd
 
 pub fn main() -> u8 {
+    let default_user_mode: bool = match std.os.current_euid() {
+        .Some(uid) => uid != 0u32,
+        .None => true,
+    }
     provide {
         std.sys.Host,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-        Runner.Shell,
+        Runner.Shell(default_user_mode),
         Telemetry.Auto,
     } {
         run_cli(std.os.args())

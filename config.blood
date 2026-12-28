@@ -43,11 +43,25 @@ pub fn EventRule.new(pattern: str) -> EventRule {
     EventRule { pattern: pattern.clone() }
 }
 
+/// A Podman/Systemd Quadlet unit managed by a command.
+pub struct QuadletConfig {
+    pub name: str,
+    pub kind: str = "container",
+    pub source: str = "",
+    pub content: str = "",
+    pub dir: str = "",
+    pub service: str = "",
+    pub user: Option<bool> = Option.None,
+    pub action: str = "restart",
+}
+
 /// One command and the GitHub event patterns that trigger it.
+/// A command runs either a shell script (`run`) or applies a Quadlet (`quadlet`).
 pub struct CommandConfig {
     pub name: str
     pub events: Vec<EventRule>,
-    pub run: str,
+    pub run: str = "",
+    pub quadlet: Option<QuadletConfig> = Option.None,
     pub cwd: str = ""
     pub timeout_secs: u64 = 0
     pub when: Option<Condition> = Option.None
@@ -555,13 +569,290 @@ priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<EventRul
     rules
 }
 
+const QUADLET_KINDS: [str; 8] = ["container", "pod", "volume", "network", "image", "build", "kube", "artifact"]
+
+/// Whether `name` is a safe systemd unit base name (letters, digits, `_`, `-`, `.`, `@`).
+pub fn valid_unit_name(name: str) -> bool {
+    if name.len() == 0u64 || name.starts_with(".") || name.contains("..") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    let bytes: [u8] = name
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == '@'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_quadlet_kind(kind: str) -> bool {
+    for known in QUADLET_KINDS {
+        if kind == known {
+            return true
+        }
+    }
+    false
+}
+
+priv fn node_optional_str(doc: yaml.Doc, id: yaml.NodeId, key: str, what: str) -> Option<str> fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.is_null(node) {
+        return Option.None
+    }
+    match doc.as_str(node) {
+        .Some(text) => Option.Some(text),
+        .None => fail ConfigError { message: "'$key' in $what must be a string" },
+    }
+}
+
+priv fn node_optional_bool(doc: yaml.Doc, id: yaml.NodeId, key: str, what: str) -> Option<bool> fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.is_null(node) {
+        return Option.None
+    }
+    match doc.as_bool(node) {
+        .Some(value) => Option.Some(value),
+        .None => fail ConfigError { message: "'$key' in $what must be a boolean" },
+    }
+}
+
+priv fn validate_quadlet_name(name: str, label: str) -> str fails { ConfigError } {
+    let trimmed: str = name.trim()
+    ensure(trimmed.len() > 0u64, "quadlet 'name' in $label must not be empty")?
+    ensure(
+        valid_unit_name(trimmed),
+        "invalid quadlet name '$trimmed' in $label: use letters, digits, '_', '-', '.' or '@' without path separators or '..'",
+    )?
+    for known_kind in QUADLET_KINDS {
+        ensure(
+            !trimmed.ends_with(".$known_kind"),
+            "quadlet 'name' in $label must be the base name without '.$known_kind' (got '$trimmed')",
+        )?
+    }
+    ensure(
+        !trimmed.ends_with(".service"),
+        "quadlet 'name' in $label must be the base name without '.service' (got '$trimmed')",
+    )?
+    trimmed
+}
+
+priv fn quadlet_file_name_of(path: str) -> Option<str> {
+    try {
+        Option.Some(std.path.file_name_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+/// Type implied by a Quadlet file's extension, if it is one of the known kinds.
+priv fn quadlet_file_kind(path: str) -> Option<str> {
+    let file_name: str = match quadlet_file_name_of(path) {
+        .Some(name) => name,
+        .None => return Option.None,
+    }
+    for known_kind in QUADLET_KINDS {
+        let suffix: str = ".$known_kind"
+        if file_name.ends_with(suffix) && file_name.len() > suffix.len() {
+            return Option.Some(known_kind.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn quadlet_file_stem(path: str, kind: str) -> Option<str> {
+    let file_name: str = quadlet_file_name_of(path) ?? return Option.None
+    let suffix: str = ".$kind"
+    if file_name.ends_with(suffix) && file_name.len() > suffix.len() {
+        Option.Some(file_name[..file_name.len() - suffix.len()].clone())
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_quadlet(doc: yaml.Doc, id: yaml.NodeId, label: str) -> QuadletConfig fails { ConfigError } {
+    let what: str = "quadlet of $label"
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.kind(node) != yaml.NodeKind.Map {
+        fail ConfigError { message: "'quadlet' in $label must be a mapping" }
+    }
+
+    let name_field: Option<str> = Option.None
+    let dir_field: Option<str> = Option.None
+    let service_field: Option<str> = Option.None
+    let user_field: Option<bool> = Option.None
+    let action_field: Option<str> = Option.None
+    let file_node: Option<yaml.NodeId> = Option.None
+    let inline_kind: str = ""
+    let inline_node: Option<yaml.NodeId> = Option.None
+
+    for i in 0..doc.pair_count(node) {
+        match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
+            (.Some(key_id), .Some(value_id)) => {
+                let key: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+                if key == "file" {
+                    ensure(file_node is .None, "$label quadlet must define only one 'file'")?
+                    file_node = Option.Some(value_id)
+                } else if valid_quadlet_kind(key) {
+                    ensure(
+                        inline_kind.len() == 0u64,
+                        "$label quadlet must define only one type key (got '$inline_kind' and '$key')",
+                    )?
+                    inline_kind = key.clone()
+                    inline_node = Option.Some(value_id)
+                } else if key == "name" {
+                    name_field = node_optional_str(doc, value_id, "name", what)?
+                } else if key == "dir" {
+                    dir_field = node_optional_str(doc, value_id, "dir", what)?
+                } else if key == "service" {
+                    service_field = node_optional_str(doc, value_id, "service", what)?
+                } else if key == "user" {
+                    user_field = node_optional_bool(doc, value_id, "user", what)?
+                } else if key == "action" {
+                    action_field = node_optional_str(doc, value_id, "action", what)?
+                } else {
+                    fail ConfigError {
+                        message: "unknown key '$key' in $what; use 'file' or a type key (container, pod, volume, network, image, build, kube, artifact) plus name, dir, service, user and action",
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let has_file: bool = file_node is .Some(_)
+    let has_inline: bool = inline_kind.len() > 0u64
+    ensure(
+        has_file || has_inline,
+        "$label quadlet must define 'file' (a Quadlet file path) or an inline type key: container, pod, volume, network, image, build, kube or artifact",
+    )?
+    ensure(
+        !(has_file && has_inline),
+        "$label quadlet must set only one of 'file' and a type key (got 'file' and '$inline_kind')",
+    )?
+
+    let name_value: str = ""
+    let source: str = ""
+    let content: str = ""
+    let kind: str = ""
+    if has_file {
+        let raw_file_id: yaml.NodeId = match file_node {
+            .Some(found) => found,
+            .None => fail ConfigError { message: "$label quadlet is missing its 'file' value" },
+        }
+        let file_id: yaml.NodeId = resolved(doc, raw_file_id)
+        if doc.is_null(file_id) {
+            fail ConfigError {
+                message: "'file' in $what must be a path to a Quadlet file ending in .container, .pod, .volume, .network, .image, .build, .kube or .artifact",
+            }
+        }
+        let raw_path: str = match doc.as_str(file_id) {
+            .Some(text) => text,
+            .None => fail ConfigError {
+                message: "'file' in $what must be a path to a Quadlet file ending in .container, .pod, .volume, .network, .image, .build, .kube or .artifact",
+            },
+        }
+        let path: str = raw_path.trim()
+        ensure(path.len() > 0u64, "'file' in $what must not be empty")?
+        let detected_kind: str = match quadlet_file_kind(path) {
+            .Some(found) => found,
+            .None => fail ConfigError {
+                message: "'file' in $what must have a Quadlet extension (.container, .pod, .volume, .network, .image, .build, .kube or .artifact); got '$path'",
+            },
+        }
+        kind = detected_kind
+        source = path.clone()
+        name_value = match name_field {
+            .Some(provided) => validate_quadlet_name(provided, label)?,
+            .None => match quadlet_file_stem(path, kind) {
+                .Some(stem) => validate_quadlet_name(stem, label)?,
+                .None => fail ConfigError { message: "cannot derive a quadlet name from '$path'; set 'name'" },
+            },
+        }
+    } else {
+        kind = inline_kind
+        let raw_inline_id: yaml.NodeId = match inline_node {
+            .Some(found) => found,
+            .None => fail ConfigError { message: "$label quadlet is missing its '$kind' content" },
+        }
+        let inline_id: yaml.NodeId = resolved(doc, raw_inline_id)
+        if doc.is_null(inline_id) {
+            fail ConfigError { message: "'$kind' in $what must contain inline Quadlet content" }
+        }
+        let raw_value: str = match doc.as_str(inline_id) {
+            .Some(text) => text,
+            .None => fail ConfigError { message: "'$kind' in $what must contain inline Quadlet content" },
+        }
+        let trimmed_value: str = raw_value.trim()
+        let looks_like_path: bool = !trimmed_value.contains("\n")
+            && (trimmed_value.starts_with("/") || trimmed_value.starts_with("./")
+                || trimmed_value.starts_with("../") || trimmed_value.starts_with("~/")
+                || quadlet_file_kind(trimmed_value) is .Some(_))
+        ensure(
+            !looks_like_path,
+            "'$kind' in $what is for inline content; use 'file: $trimmed_value' for a Quadlet file",
+        )?
+        ensure(trimmed_value.len() > 0u64, "'$kind' in $what must not be empty")?
+        content = raw_value
+        let .Some(provided) = name_field else {
+            fail ConfigError { message: "$label quadlet with inline '$kind' content must define 'name'" }
+        }
+        name_value = validate_quadlet_name(provided, label)?
+    }
+
+    let dir: str = dir_field ?? ""
+    let service_raw: str = service_field ?? ""
+    let service_base: str = if service_raw.len() > 0u64 {
+        let s: str = service_raw.trim()
+        let base: str = if s.ends_with(".service") {
+            s[..s.len() - 8u64].clone()
+        } else {
+            s.clone()
+        }
+        ensure(
+            valid_unit_name(base),
+            "invalid quadlet 'service' '$service_raw' in $label: use a systemd unit base name",
+        )?
+        base
+    } else {
+        ""
+    }
+    let action: str = match action_field {
+        .Some(a) => {
+            let trimmed: str = a.trim()
+            ensure(trimmed == "start" || trimmed == "restart", "'action' in $what must be 'start' or 'restart'")?
+            trimmed
+        },
+        .None => "restart",
+    }
+    QuadletConfig {
+        name: name_value,
+        kind,
+        source,
+        content,
+        dir,
+        service: service_base,
+        user: user_field,
+        action,
+    }
+}
+
+priv fn parse_quadlet_field(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Option<QuadletConfig> fails { ConfigError } {
+    let .Some(id) = map_value(doc, map, "quadlet") else { return Option.None }
+    if doc.is_null(id) {
+        return Option.None
+    }
+    Option.Some(parse_quadlet(doc, id, label)?)
+}
+
 priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConfig fails { ConfigError } {
     let what: str = "command #${index + 1}"
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Map {
         fail ConfigError { message: "$what must be a mapping (an item under 'commands')" }
     }
-    check_keys(doc, node, ["name", "event", "events", "run", "cwd", "timeout_secs", "when"], what)?
+    check_keys(doc, node, ["name", "event", "events", "run", "quadlet", "cwd", "timeout_secs", "when"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
         .Some(n) => {
@@ -572,18 +863,26 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConf
         .None => "command-${index + 1}",
     }
     let label: str = "command '$name'"
-    let run: str = match optional_str(doc, node, "run", label)? {
-        .Some(r) => {
-            ensure(r.trim().len() > 0u64, "'run' in $label must not be empty")?
-            r
+    let run_field: Option<str> = optional_str(doc, node, "run", label)?
+    let quadlet_field: Option<QuadletConfig> = parse_quadlet_field(doc, node, label)?
+    let run: str = ""
+    let quadlet: Option<QuadletConfig> = Option.None
+    match (run_field, quadlet_field) {
+        (.Some(script), .None) => {
+            ensure(script.trim().len() > 0u64, "'run' in $label must not be empty")?
+            run = script
         },
-        .None => fail ConfigError { message: "$label must define 'run' (the shell command to execute)" },
+        (.None, .Some(parsed)) => {
+            quadlet = Option.Some(parsed)
+        },
+        (.Some(_), .Some(_)) => fail ConfigError { message: "$label must set only one of 'run' and 'quadlet'" },
+        (.None, .None) => fail ConfigError { message: "$label must define 'run' (a shell command) or 'quadlet'" },
     }
     let events: Vec<EventRule> = parse_events(doc, node, label)?
     let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
     let timeout_secs: u64 = optional_uint(doc, node, "timeout_secs", label)? ?? 0u64
     let when: Option<Condition> = parse_when_condition(doc, node, label)?
-    CommandConfig { name, events, run, cwd, timeout_secs, when }
+    CommandConfig { name, events, run, quadlet, cwd, timeout_secs, when }
 }
 
 /// Parses and validates a `hookd.yaml` document.

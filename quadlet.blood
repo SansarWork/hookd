@@ -1,0 +1,319 @@
+namespace hookd
+
+/// File name of the Quadlet unit, e.g. `demo.container`.
+pub fn quadlet_file_name(q: QuadletConfig) -> str {
+    "${q.name}.${q.kind}"
+}
+
+/// Systemd service generated from the Quadlet, e.g. `demo.service` or `demo-pod.service`.
+pub fn quadlet_service_name(q: QuadletConfig) -> str {
+    let base: str = if q.service.len() > 0u64 {
+        let s: str = q.service.trim()
+        if s.ends_with(".service") {
+            s[..s.len() - 8u64].clone()
+        } else {
+            s.clone()
+        }
+    } else if q.kind == "container" || q.kind == "kube" {
+        q.name.clone()
+    } else {
+        "${q.name}-${q.kind}"
+    }
+    "$base.service"
+}
+
+/// Whether to use the systemd user manager (`systemctl --user`).
+/// Explicit `user: true|false` wins; otherwise the CLI's default applies: root uses the
+/// system manager and every other user uses their own user manager.
+pub fn quadlet_use_user_manager(q: QuadletConfig, default_user_mode: bool) -> bool {
+    match q.user {
+        .Some(forced) => forced,
+        .None => default_user_mode,
+    }
+}
+
+/// `systemctl` arguments for a verb, prefixing `--user` in user-manager mode.
+pub fn quadlet_systemctl_args(user_mode: bool, args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if user_mode {
+        out.push("--user")
+    }
+    for arg in args {
+        out.push(arg.clone())
+    }
+    out
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            if trimmed.len() > 0u64 {
+                Option.Some(trimmed)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.home_dir() ?? "~"
+    }
+    if path.starts_with("~/") {
+        match std.sys.home_dir() {
+            .Some(home) => return std.path.join(home, path[2u64..].clone()),
+            .None => {},
+        }
+    }
+    path.clone()
+}
+
+/// Directory where the Quadlet file is written.
+/// Defaults to `/etc/containers/systemd` for the system manager and
+/// `$XDG_CONFIG_HOME/containers/systemd` (or `~/.config/containers/systemd`) for `--user`.
+pub fn quadlet_target_dir(q: QuadletConfig, default_user_mode: bool) -> str needs { std.sys.Env } fails { ConfigError } {
+    if q.dir.len() > 0u64 {
+        let trimmed: str = q.dir.trim()
+        if trimmed.len() > 0u64 {
+            return expand_home(trimmed)
+        }
+    }
+    if quadlet_use_user_manager(q, default_user_mode) {
+        if env_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+            return std.path.join(xdg, "containers/systemd")
+        }
+        match std.sys.home_dir() {
+            .Some(home) => return std.path.join(home, ".config/containers/systemd"),
+            .None => fail ConfigError {
+                message: "cannot determine the home directory for user quadlets; set quadlet 'dir' explicitly",
+            },
+        }
+    }
+    "/etc/containers/systemd"
+}
+
+priv fn resolve_source_path(server: ServerConfig, cmd: CommandConfig, source: str) -> str needs { std.sys.Env } {
+    let expanded: str = expand_home(source)
+    if expanded.starts_with("/") || expanded.starts_with("\\") {
+        return expanded
+    }
+    let base: str = if cmd.cwd.len() > 0u64 {
+        cmd.cwd.clone()
+    } else {
+        server.cwd.clone()
+    }
+    if base.len() == 0u64 {
+        expanded
+    } else {
+        std.path.join(base, expanded)
+    }
+}
+
+priv fn make_systemctl(user_mode: bool, args: [str]) -> std.sys.Command {
+    let command: std.sys.Command = std.sys.command("systemctl")
+    for arg in quadlet_systemctl_args(user_mode, args) {
+        std.sys.arg(mut command, arg)
+    }
+    command
+}
+
+struct QuadletStep {
+    ok: bool,
+    status: str,
+    timed_out: bool,
+    stdout: str,
+    stderr: str,
+    message: str,
+}
+
+priv fn run_quadlet_step(command: std.sys.Command, timeout_secs: u64) -> QuadletStep needs { std.sys.Process } {
+    let cmd: std.sys.Command = command.clone()
+    if timeout_secs > 0u64 {
+        std.sys.timeout(mut cmd, secs_to_ns(timeout_secs))
+    }
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let exit_code: i64 = match out.status {
+            std.sys.Exit.Code { code } => code.to_i64(),
+            std.sys.Exit.Signal { .. } => -1i64,
+            std.sys.Exit.Unknown => -1i64,
+        }
+        let status_text: str = match out.status {
+            std.sys.Exit.Code { code } => "exit $code",
+            std.sys.Exit.Signal { number } => "signal $number",
+            std.sys.Exit.Unknown => "unknown",
+        }
+        let ok: bool = exit_code == 0i64 && !out.timed_out
+        QuadletStep {
+            ok,
+            status: if out.timed_out { "timeout ($status_text)" } else { status_text },
+            timed_out: out.timed_out,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+            message: "",
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let timed_out: bool = kind is std.sys.IoKind.TimedOut
+            QuadletStep {
+                ok: false,
+                status: if timed_out { "timeout" } else { "spawn error" },
+                timed_out,
+                stdout: "",
+                stderr: "",
+                message: "${std.sys.IoKind.message(kind)}: $path",
+            }
+        },
+    }
+}
+
+priv fn elapsed_since(started_ms: u64) -> u64 needs { std.sys.Clock } {
+    let ended_ms: u64 = std.sys.Clock.now() / 1000000u64
+    if ended_ms >= started_ms {
+        ended_ms - started_ms
+    } else {
+        0u64
+    }
+}
+
+priv fn quadlet_error_result(name: str, started_ms: u64, message: str) -> CommandResult needs { std.sys.Clock } {
+    CommandResult {
+        name: name.clone(),
+        ok: false,
+        status: "error",
+        timed_out: false,
+        elapsed_ms: elapsed_since(started_ms),
+        stdout: "",
+        stderr: "",
+        message: message.clone(),
+    }
+}
+
+priv fn join_outputs(first: str, second: str) -> str {
+    if first.len() == 0u64 {
+        return second.clone()
+    }
+    if second.len() == 0u64 {
+        return first.clone()
+    }
+    "$first\n$second"
+}
+
+/// Writes a Quadlet file, reloads systemd, and starts or restarts its generated service.
+pub fn execute_quadlet(server: ServerConfig, cmd: CommandConfig, default_user_mode: bool) -> CommandResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let started_ms: u64 = std.sys.Clock.now() / 1000000u64
+    let .Some(q) = cmd.quadlet.clone() else {
+        return quadlet_error_result(cmd.name, started_ms, "command has no quadlet configuration")
+    }
+
+    let content: str = if q.source.len() > 0u64 {
+        let source_path: str = resolve_source_path(server, cmd, q.source)
+        try {
+            std.sys.Fs.read_text(source_path)?
+        } catch {
+            std.sys.IoError { kind, path } => return quadlet_error_result(
+                cmd.name,
+                started_ms,
+                "cannot read quadlet source '$source_path': ${std.sys.IoKind.message(kind)}: $path",
+            ),
+            std.Malformed { .. } => return quadlet_error_result(
+                cmd.name,
+                started_ms,
+                "quadlet source '$source_path' is not valid UTF-8",
+            ),
+        }
+    } else {
+        q.content.clone()
+    }
+
+    let dir: str = try {
+        quadlet_target_dir(q, default_user_mode)?
+    } catch {
+        ConfigError { message } => return quadlet_error_result(cmd.name, started_ms, message),
+    }
+    let target_path: str = std.path.join(dir, quadlet_file_name(q))
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => return quadlet_error_result(
+            cmd.name,
+            started_ms,
+            "cannot create quadlet directory '$dir': ${std.sys.IoKind.message(kind)}: $path",
+        ),
+    }
+    try {
+        std.sys.write_text(target_path, content)?
+    } catch {
+        std.sys.IoError { kind, path } => return quadlet_error_result(
+            cmd.name,
+            started_ms,
+            "cannot write quadlet '$target_path': ${std.sys.IoKind.message(kind)}: $path",
+        ),
+    }
+
+    let user_mode: bool = quadlet_use_user_manager(q, default_user_mode)
+    let service: str = quadlet_service_name(q)
+    let timeout_secs: u64 = if cmd.timeout_secs > 0u64 {
+        cmd.timeout_secs
+    } else {
+        server.timeout_secs
+    }
+
+    let reload: QuadletStep = run_quadlet_step(make_systemctl(user_mode, ["daemon-reload"]), timeout_secs)
+    if !reload.ok {
+        let message: str = if reload.message.len() > 0u64 {
+            "systemctl daemon-reload failed: ${reload.message}"
+        } else {
+            "systemctl daemon-reload failed (${reload.status})"
+        }
+        return CommandResult {
+            name: cmd.name.clone(),
+            ok: false,
+            status: reload.status,
+            timed_out: reload.timed_out,
+            elapsed_ms: elapsed_since(started_ms),
+            stdout: reload.stdout.clone(),
+            stderr: reload.stderr.clone(),
+            message,
+        }
+    }
+
+    let apply_args: Vec<str> = []
+    apply_args.push(q.action.clone())
+    apply_args.push(service.clone())
+    let apply: QuadletStep = run_quadlet_step(make_systemctl(user_mode, apply_args.view_of()), timeout_secs)
+    let stdout_text: str = join_outputs(reload.stdout, apply.stdout)
+    let stderr_text: str = join_outputs(reload.stderr, apply.stderr)
+    let elapsed_ms: u64 = elapsed_since(started_ms)
+    if apply.ok {
+        CommandResult {
+            name: cmd.name.clone(),
+            ok: true,
+            status: apply.status,
+            timed_out: false,
+            elapsed_ms,
+            stdout: stdout_text,
+            stderr: stderr_text,
+            message: "",
+        }
+    } else {
+        let message: str = if apply.message.len() > 0u64 {
+            "systemctl ${q.action} $service failed: ${apply.message}"
+        } else {
+            "systemctl ${q.action} $service failed (${apply.status})"
+        }
+        CommandResult {
+            name: cmd.name.clone(),
+            ok: false,
+            status: apply.status,
+            timed_out: apply.timed_out,
+            elapsed_ms,
+            stdout: stdout_text,
+            stderr: stderr_text,
+            message,
+        }
+    }
+}

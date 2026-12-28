@@ -75,6 +75,24 @@ PAYLOAD FILTERS:
   Each entry in an `events:` mapping may have its own `when`; a top-level
   `when` is ANDed with the matching event entry's condition.
 
+QUADLET COMMANDS:
+  Use `quadlet:` instead of `run:` to manage a Podman/Systemd Quadlet.
+  `file:` takes a Quadlet file of any type: the extension gives the type and
+  the filename stem gives the name. Inline type keys (container, pod, volume,
+  network, image, build, kube, artifact) take unit content and need `name`.
+    quadlet:
+      container: |
+        [Container]
+        Image=ghcr.io/example/demo:latest
+      name: demo               # required for inline content
+      action: restart          # start or restart (default: restart)
+      user: true               # optional; absent: root uses system, others --user
+    quadlet:
+      file: ./quadlets/api.pod # any type; extension gives type, stem gives name
+      service: api-pod         # optional generated-service name override
+  hookd writes <name>.<type> to the quadlet directory, runs
+  `systemctl [--user] daemon-reload`, then `systemctl [--user] start|restart <unit>`.
+
 EVENT ENVIRONMENT:
   Commands receive HOOKD_EVENT, HOOKD_EVENT_NAME, HOOKD_ACTION,
   HOOKD_DELIVERY, HOOKD_REPOSITORY, HOOKD_SENDER, HOOKD_REF and

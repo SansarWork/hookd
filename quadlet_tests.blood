@@ -1,0 +1,278 @@
+namespace hookd
+
+priv fn quadlet_config_error(text: str) -> str {
+    try {
+        let _cfg = parse_config(text)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+priv fn quadlet_dir_with(pairs: [(str, str)], q: QuadletConfig, default_user_mode: bool) -> str {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move map) } {
+        try {
+            quadlet_target_dir(q, default_user_mode)?
+        } catch {
+            ConfigError { message } => "error: $message",
+        }
+    }
+}
+
+test "quadlet file and service names follow Podman conventions" {
+    let container = QuadletConfig { name: "demo" }
+    assert quadlet_file_name(container) == "demo.container"
+    assert quadlet_service_name(container) == "demo.service"
+
+    let kube = QuadletConfig { name: "web", kind: "kube" }
+    assert quadlet_file_name(kube) == "web.kube"
+    assert quadlet_service_name(kube) == "web.service"
+
+    let pod = QuadletConfig { name: "api", kind: "pod" }
+    assert quadlet_file_name(pod) == "api.pod"
+    assert quadlet_service_name(pod) == "api-pod.service"
+
+    let volume = QuadletConfig { name: "data", kind: "volume" }
+    assert quadlet_service_name(volume) == "data-volume.service"
+    let network = QuadletConfig { name: "backend", kind: "network" }
+    assert quadlet_service_name(network) == "backend-network.service"
+    let image = QuadletConfig { name: "base", kind: "image" }
+    assert quadlet_service_name(image) == "base-image.service"
+    let build = QuadletConfig { name: "app", kind: "build" }
+    assert quadlet_service_name(build) == "app-build.service"
+    let artifact = QuadletConfig { name: "bundle", kind: "artifact" }
+    assert quadlet_service_name(artifact) == "bundle-artifact.service"
+
+    let named = QuadletConfig { name: "api", kind: "pod", service: "backend-api" }
+    assert quadlet_service_name(named) == "backend-api.service"
+    let full = QuadletConfig { name: "api", kind: "pod", service: "backend-api.service" }
+    assert quadlet_service_name(full) == "backend-api.service"
+}
+
+test "quadlet user manager choice and systemctl arguments" {
+    let auto = QuadletConfig { name: "demo" }
+    assert quadlet_use_user_manager(auto, true)
+    assert !quadlet_use_user_manager(auto, false)
+
+    let forced_user = QuadletConfig { name: "demo", user: Option.Some(true) }
+    let forced_system = QuadletConfig { name: "demo", user: Option.Some(false) }
+    assert quadlet_use_user_manager(forced_user, false)
+    assert !quadlet_use_user_manager(forced_system, true)
+
+    let reload: Vec<str> = quadlet_systemctl_args(true, ["daemon-reload"])
+    assert reload.len() == 2
+    assert reload[0] == "--user"
+    assert reload[1] == "daemon-reload"
+
+    let restart: Vec<str> = quadlet_systemctl_args(false, ["restart", "demo.service"])
+    assert restart.len() == 2
+    assert restart[0] == "restart"
+    assert restart[1] == "demo.service"
+}
+
+test "quadlet target directory defaults and overrides" {
+    let auto = QuadletConfig { name: "demo" }
+
+    let xdg = quadlet_dir_with([("XDG_CONFIG_HOME", "/tmp/xdg"), ("HOME", "/home/ada")], auto, true)
+    assert xdg == "/tmp/xdg/containers/systemd"
+
+    let home_only = quadlet_dir_with([("HOME", "/home/ada")], auto, true)
+    assert home_only == "/home/ada/.config/containers/systemd"
+
+    let system = quadlet_dir_with([("HOME", "/home/ada")], auto, false)
+    assert system == "/etc/containers/systemd"
+
+    let no_home = quadlet_dir_with([], auto, true)
+    assert no_home.contains("cannot determine the home directory")
+
+    let expanded = quadlet_dir_with([("HOME", "/home/ada")], QuadletConfig { name: "demo", dir: "~/quadlets" }, true)
+    assert expanded == "/home/ada/quadlets"
+
+    let explicit = quadlet_dir_with([("HOME", "/home/ada")], QuadletConfig { name: "demo", dir: "/var/lib/quadlets" }, false)
+    assert explicit == "/var/lib/quadlets"
+}
+
+test "config parses quadlet commands" {
+    let cfg = parse_config(r#"
+commands:
+  - name: deploy
+    event: push
+    quadlet:
+      name: demo-app
+      container: |
+        [Container]
+        Image=ghcr.io/example/app:latest
+      action: restart
+      user: true
+
+  - name: deploy-pod
+    events: [release.published]
+    quadlet:
+      file: ./quadlets/api.pod
+      service: api-pod.service
+      dir: /tmp/quadlets
+      user: false
+      action: start
+    cwd: /tmp/base
+    timeout_secs: 10
+
+  - name: inline-pod
+    event: issues.opened
+    quadlet:
+      name: backend
+      pod: |
+        [Pod]
+        PodName=backend
+
+  - name: named-file
+    event: push
+    quadlet:
+      file: ./src/original.container
+      name: web-prod
+"#)?
+    assert cfg.commands.len() == 4
+
+    let deploy = cfg.commands[0]
+    assert deploy.run == ""
+    assert deploy.quadlet is .Some(_)
+    match deploy.quadlet {
+        .Some(q) => {
+            assert q.name == "demo-app"
+            assert q.kind == "container"
+            assert q.source == ""
+            assert q.content == "[Container]\nImage=ghcr.io/example/app:latest\n"
+            assert q.action == "restart"
+            assert q.user == Option.Some(true)
+        },
+        .None => assert false,
+    }
+
+    match cfg.commands[1].quadlet {
+        .Some(q) => {
+            assert q.name == "api"
+            assert q.kind == "pod"
+            assert q.source == "./quadlets/api.pod"
+            assert q.content == ""
+            assert q.service == "api-pod"
+            assert q.dir == "/tmp/quadlets"
+            assert q.user == Option.Some(false)
+            assert q.action == "start"
+        },
+        .None => assert false,
+    }
+    assert cfg.commands[1].cwd == "/tmp/base"
+    assert cfg.commands[1].timeout_secs == 10
+
+    match cfg.commands[2].quadlet {
+        .Some(q) => {
+            assert q.name == "backend"
+            assert q.kind == "pod"
+            assert q.source == ""
+            assert q.content == "[Pod]\nPodName=backend\n"
+            assert q.action == "restart"
+            assert q.user is .None
+            assert q.service == ""
+        },
+        .None => assert false,
+    }
+
+    match cfg.commands[3].quadlet {
+        .Some(q) => {
+            assert q.name == "web-prod"
+            assert q.kind == "container"
+            assert q.source == "./src/original.container"
+            assert q.content == ""
+        },
+        .None => assert false,
+    }
+}
+
+test "quadlet config reports invalid shapes" {
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    run: x\n    quadlet:\n      name: demo\n      container: x\n").contains("must set only one of 'run' and 'quadlet'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet: hello\n").contains("'quadlet' in command 'x' must be a mapping")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n").contains("must define 'file' (a Quadlet file path) or an inline type key")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      container: |\n        [Container]\n").contains("with inline 'container' content must define 'name'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: '   '\n").contains("'container' in quadlet of command 'x' must not be empty")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      type: container\n      container: x\n").contains("unknown key 'type'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      content: x\n").contains("unknown key 'content'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      source: x\n").contains("unknown key 'source'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      pod: y\n").contains("must define only one type key")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api.pod\n      container: x\n").contains("must set only one of 'file' and a type key")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api\n").contains("must have a Quadlet extension")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api.txt\n").contains("must have a Quadlet extension")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: '   '\n").contains("'file' in quadlet of command 'x' must not be empty")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file:\n        path: ./api.pod\n").contains("'file' in quadlet of command 'x' must be a path to a Quadlet file ending in")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: null\n").contains("'file' in quadlet of command 'x' must be a path to a Quadlet file ending in")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      pod: ./api.pod\n").contains("is for inline content; use 'file: ./api.pod' for a Quadlet file")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo.container\n      container: x\n").contains("must be the base name without '.container'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container:\n        Image: nope\n").contains("'container' in quadlet of command 'x' must contain inline Quadlet content")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: null\n").contains("'container' in quadlet of command 'x' must contain inline Quadlet content")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      action: stop\n").contains("must be 'start' or 'restart'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      user: alice\n").contains("'user' in quadlet of command 'x' must be a boolean")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      service: '../bad'\n").contains("invalid quadlet 'service'")
+    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      extra: 1\n").contains("unknown key 'extra' in quadlet of command 'x'")
+}
+
+test "execute_quadlet writes the unit file and reports success" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/tester")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env_map) } {
+        let cmd = CommandConfig {
+            name: "deploy"
+            events: [EventRule.new("push")]
+            quadlet: Option.Some(QuadletConfig {
+                name: "demo"
+                kind: "container"
+                content: "[Container]\nImage=example/app:latest\n"
+                dir: "/quadlets"
+                user: Option.Some(true)
+                action: "restart"
+            })
+        }
+        let result: CommandResult = execute_quadlet(ServerConfig {}, cmd, false)
+        assert result.ok
+        assert result.name == "deploy"
+        assert result.status == "exit 0"
+        assert result.message == ""
+        let written: str = std.sys.Fs.read_text("/quadlets/demo.container")?
+        assert written == "[Container]\nImage=example/app:latest\n"
+    }
+}
+
+test "execute_quadlet copies source files and reports missing sources" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env_map) } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/api.pod", "[Pod]\n")?
+        let ok_cmd = CommandConfig {
+            name: "deploy-pod"
+            events: [EventRule.new("push")]
+            quadlet: Option.Some(QuadletConfig {
+                name: "api"
+                kind: "pod"
+                source: "/src/api.pod"
+                dir: "/quadlets"
+                user: Option.Some(false)
+            })
+        }
+        let ok_result: CommandResult = execute_quadlet(ServerConfig {}, ok_cmd, true)
+        assert ok_result.ok
+        let copied: str = std.sys.Fs.read_text("/quadlets/api.pod")?
+        assert copied == "[Pod]\n"
+
+        let missing_cmd = CommandConfig {
+            name: "missing"
+            events: [EventRule.new("push")]
+            quadlet: Option.Some(QuadletConfig {
+                name: "missing"
+                source: "/src/missing.container"
+                dir: "/quadlets"
+                user: Option.Some(false)
+            })
+        }
+        let missing: CommandResult = execute_quadlet(ServerConfig {}, missing_cmd, true)
+        assert !missing.ok
+        assert missing.status == "error"
+        assert missing.message.contains("cannot read quadlet source")
+    }
+}

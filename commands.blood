@@ -94,6 +94,32 @@ commands:
   #     - package.package_type: [container, docker]
   #     - registry_package.package_type: [container, docker]
   #   run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
+
+  # A command can use `quadlet:` instead of `run:` to write a Podman Quadlet,
+  # reload systemd, and start or restart its generated service.
+  # `file:` takes a Quadlet file of any type; its extension gives the type and
+  # its filename stem gives the name. `container:`, `pod:`, `volume:`,
+  # `network:`, `image:`, `build:`, `kube:` and `artifact:` take inline content.
+  # `user: true` forces `systemctl --user`; `user: false` forces the system
+  # manager; without `user`, root uses the system manager and other users
+  # use their user manager.
+  # - name: deploy-app
+  #   event: push
+  #   quadlet:
+  #     container: |
+  #       [Container]
+  #       Image=ghcr.io/example/demo:latest
+  #       PublishPort=8080:8080
+  #     name: demo-app           # required for inline content
+  #     action: restart          # start or restart (default)
+  #   # File form: any Quadlet type; extension gives type, stem gives name.
+  # - name: deploy-pod
+  #   event: push
+  #   quadlet:
+  #     file: ./quadlets/api.pod
+  #     # name: api              # optional override of the file stem
+  #     # service: api-pod       # override generated service name
+  #     # dir: /etc/containers/systemd   # override target directory
 "#
 
 priv fn load_config_for(opts: Options) -> Config needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
@@ -221,7 +247,17 @@ pub fn cmd_list(opts: Options) -> u8 needs { std.sys.Host } {
             let events_text: str = std.text.join(event_patterns(cmd), ", ")
             say("  ${cmd.name}\n")
             say("    events:  $events_text\n")
-            say("    run:     ${cmd.run}\n")
+            if cmd.quadlet is .Some(q) {
+                say("    quadlet: ${quadlet_file_name(q)} -> ${quadlet_service_name(q)} (${q.action})\n")
+                if q.source.len() > 0u64 {
+                    say("    source:  ${q.source}\n")
+                }
+                if q.dir.len() > 0u64 {
+                    say("    dir:     ${q.dir}\n")
+                }
+            } else {
+                say("    run:     ${cmd.run}\n")
+            }
             if cmd.cwd.len() > 0u64 {
                 say("    cwd:     ${cmd.cwd}\n")
             }
@@ -385,7 +421,11 @@ pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
             say("matched ${matched.len()} command(s):\n")
             for cmd in matched {
                 let events_text: str = std.text.join(event_patterns(cmd), ", ")
-                say("  would run ${cmd.name}: ${cmd.run}\n")
+                if cmd.quadlet is .Some(q) {
+                    say("  would apply quadlet ${cmd.name}: ${quadlet_file_name(q)} -> ${quadlet_service_name(q)} (${q.action})\n")
+                } else {
+                    say("  would run ${cmd.name}: ${cmd.run}\n")
+                }
                 say("    events:  $events_text\n")
                 if cmd.cwd.len() > 0u64 {
                     say("    cwd:     ${cmd.cwd}\n")

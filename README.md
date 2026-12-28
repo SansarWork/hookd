@@ -9,6 +9,8 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
   `issues.*`, `*.opened`, `*`.
 - Lets one command subscribe to many events with an `events` list (or a single `event`).
 - Narrows matches by payload fields with `when` filters.
+- Runs shell scripts or manages Podman/Systemd Quadlets (writes the unit, reloads systemd, and
+  starts/restarts the generated service).
 - Works with any GitHub webhook event, including branch/tag `create` and `delete`, `release`
   (including drafts), `package`, and `registry_package` (including container images).
 - Passes event metadata to commands through `HOOKD_*` environment variables and writes the
@@ -119,6 +121,17 @@ commands:
       - package.package_type: [container, docker]
       - registry_package.package_type: [container, docker]
     run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
+
+  # Deploy a Podman/Systemd Quadlet on push:
+  - name: deploy-app
+    event: push
+    quadlet:
+      container: |
+        [Container]
+        Image=ghcr.io/example/demo:latest
+        PublishPort=8080:8080
+      name: demo-app
+      action: restart
 ```
 
 Any GitHub webhook event can be used by its `X-GitHub-Event` name; optional `.action` comes
@@ -147,8 +160,8 @@ CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
 | --- | --- | --- |
 | `name` | no | Label used in logs and results. Defaults to `command-1`, `command-2`, …; names must be unique. |
 | `event` **or** `events` | yes | One pattern (`event: push`), a list of patterns (`events: [issues.opened, push]`), or a mapping of patterns to optional per-event conditions (`events: { release.published: { when: ... }, release.released: }`). Setting both `event` and `events` is an error. |
-| `run` | yes | Shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). |
-| `cwd` | no | Working directory for this command; falls back to `server.cwd`. |
+| `run` **or** `quadlet` | yes | `run` is a shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). `quadlet` manages a Podman/Systemd Quadlet instead. Exactly one is required. |
+| `cwd` | no | Working directory for this command; falls back to `server.cwd`. Also the base for a quadlet `source` path. |
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
 | `when` | no | Payload condition tree (`and`, `or`, `xor`, `not`, field comparisons). At command level it applies to every event; under an `events` mapping entry it applies only to that event. See below. |
 
@@ -315,6 +328,84 @@ Notes:
   `issue_comment.created`, `discussion`, `branch_protection_rule`, and any other webhook
   event; inspect `$HOOKD_PAYLOAD_PATH` with `jq` for fields you need in scripts.
 
+### Quadlet commands
+
+Instead of `run`, a command can use `quadlet` to manage a Podman/Systemd Quadlet.
+
+- **`file:`** takes a Quadlet file of any type. The file extension gives the type
+  (`.container`, `.pod`, `.volume`, `.network`, `.image`, `.build`, `.kube`, `.artifact`) and
+  the filename stem gives the name unless `name` is set.
+- **`container:`, `pod:`, `volume:`, `network:`, `image:`, `build:`, `kube:`, `artifact:`**
+  take inline Quadlet content for that type and require `name`.
+
+```yaml
+commands:
+  - name: deploy-app
+    event: push
+    quadlet:
+      container: |               # inline content for a container unit
+        [Container]
+        Image=ghcr.io/example/demo:latest
+        PublishPort=8080:8080
+      name: demo-app             # required for inline content
+      action: restart            # start or restart (default: restart)
+      user: true                 # optional; see below
+
+  - name: deploy-pod
+    events: [release.published]
+    quadlet:
+      file: ./quadlets/api.pod   # any type: .pod gives type, "api" gives name
+      service: api-pod           # optional override of the generated service name
+      dir: /etc/containers/systemd  # optional target directory override
+      action: start
+      user: false
+
+  - name: deploy-web
+    event: push
+    quadlet:
+      file: ./quadlets/web.container
+      name: web-prod             # optional: override the file stem
+```
+
+| Quadlet field | Required | Meaning |
+| --- | --- | --- |
+| `file` **or** a `<type>` key | yes, exactly one | `file` is a path to a Quadlet file of any type; its extension determines the type (unknown extensions are rejected). `<type>` is one of `container`, `pod`, `volume`, `network`, `image`, `build`, `kube`, `artifact` and its value is inline unit content. Setting `file` together with a type key, or two type keys, is an error. |
+| `name` | inline: yes; file: no | Base unit name without extension; the written file is `<name>.<type>`. Defaults to the source file stem. Letters, digits, `_`, `-`, `.`, `@` only. |
+| `service` | no | Systemd unit base name override (`.service` is appended if omitted). Useful when the Quadlet sets `ServiceName=`. |
+| `dir` | no | Target directory override. `~/` expands to the current user's home. |
+| `user` | no | `true` forces `systemctl --user`; `false` forces the system manager. When absent, the user running the CLI decides: effective uid 0 (root) uses the system manager; every other user uses `--user`. |
+| `action` | no | `restart` (default) or `start`. |
+
+**Generated unit names.** Podman Quadlet derives the service from the written file name:
+
+| Quadlet type | File | Generated service |
+| --- | --- | --- |
+| `container`, `kube` | `name.container` / `name.kube` | `name.service` |
+| `pod` | `name.pod` | `name-pod.service` |
+| `volume` | `name.volume` | `name-volume.service` |
+| `network` | `name.network` | `name-network.service` |
+| `image` | `name.image` | `name-image.service` |
+| `build` | `name.build` | `name-build.service` |
+| `artifact` | `name.artifact` | `name-artifact.service` |
+
+**Directories and `systemctl` mode.** With no `dir` override:
+
+- Root / system manager: `/etc/containers/systemd`
+- User manager (`--user`): `$XDG_CONFIG_HOME/containers/systemd`, falling back to
+  `~/.config/containers/systemd`
+- `dir: ~/...` expands `~` using the current user's home directory.
+
+After writing the file, `hookd` runs:
+
+```sh
+systemctl [--user] daemon-reload
+systemctl [--user] start|restart <generated-service>
+```
+
+Both calls use the command's or server's timeout and are reported like shell commands (status,
+stdout/stderr, trace span). A failure in `daemon-reload` stops before the service action. The
+systemd/Podman Quadlet generator must be available on the host; Podman Quadlets are Linux-only.
+
 ### Environment passed to commands
 
 Commands inherit the server's environment plus these overrides:
@@ -473,12 +564,15 @@ tracing without stopping the server.
   checks, and event matching.
 - `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
   layer, environment and temp payload file handling.
+- `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
+  writing/starting/restarting generated units.
 - `server.blood` — `http.App` layer, webhook handler, HTTP responses, serve lifecycle.
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, span recording, OTLP flushing, and
   the `Telemetry` service (`Auto` / `Disabled` layers).
-- `cli_tests.blood`, `config_tests.blood`, `webhook_tests.blood`, `telemetry_tests.blood` —
-  tests covering CLI parsing, config validation, matching, signatures, payload parsing, shell
-  execution, telemetry environment settings, and the HTTP handler through in-memory calls.
+- `cli_tests.blood`, `config_tests.blood`, `webhook_tests.blood`, `telemetry_tests.blood`,
+  `quadlet_tests.blood` — tests covering CLI parsing, config validation, matching, signatures,
+  payload parsing, shell execution, telemetry environment settings, Quadlet naming/execution,
+  and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 
