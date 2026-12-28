@@ -55,11 +55,11 @@ CONFIGURATION:
     octocat/hello-world:
       - name: notify-push
         event: push
-        run: ./deploy.sh
+        sh: ./deploy.sh
     my-org/sub/project:
       - name: triage-issues
         event: issues.opened
-        run: ./triage.sh
+        sh: ./triage.sh
   Repository keys match the payload's repository.full_name case-insensitively;
   `*` wildcards such as `my-org/*` are allowed. Commands only run for a
   delivery whose repository matches their section.
@@ -101,8 +101,16 @@ PAYLOAD FILTERS:
   Each entry in an `events:` mapping may have its own `when`; a top-level
   `when` is ANDed with the matching event entry's condition.
 
+SHELL COMMANDS:
+  Each command sets exactly one of sh:, cmd:, ps: or quadlet:.
+    sh:  POSIX shell (/bin/sh on Linux/macOS; Git Bash sh.exe/bash.exe on Windows)
+    cmd: Windows CMD (cmd.exe), Windows only
+    ps:  Windows PowerShell (powershell.exe or pwsh.exe), Windows only
+  Using cmd:/ps: on non-Windows, or sh: on Windows without Git Bash, is rejected
+  by check/list/serve/test before anything runs.
+
 QUADLET COMMANDS:
-  Use `quadlet:` instead of `run:` to manage a Podman/Systemd Quadlet.
+  Use `quadlet:` instead of sh:/cmd:/ps: to manage a Podman/Systemd Quadlet.
   `file:` takes a Quadlet file of any type: the extension gives the type and
   the filename stem gives the name. Inline type keys (container, pod, volume,
   network, image, build, kube, artifact) take unit content and need `name`.

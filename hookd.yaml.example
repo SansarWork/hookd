@@ -43,15 +43,15 @@ octocat/hello-world:
     events:
       - issues.opened
       - issues.reopened
-    run: 'echo "[$HOOKD_EVENT] $HOOKD_REPOSITORY by $HOOKD_SENDER"'
+    sh: 'echo "[$HOOKD_EVENT] $HOOKD_REPOSITORY by $HOOKD_SENDER"'
 
   - name: notify-push
     event: push
-    run: 'echo "push to $HOOKD_REF in $HOOKD_REPOSITORY"'
+    sh: 'echo "push to $HOOKD_REF in $HOOKD_REPOSITORY"'
 
   # - name: deploy
   #   events: [release.published, workflow_run.completed]
-  #   run: ./scripts/deploy.sh
+  #   sh: ./scripts/deploy.sh
   #   cwd: ./scripts
   #   timeout_secs: 300
 
@@ -60,19 +60,19 @@ octocat/hello-world:
   #   event: create
   #   when:
   #     ref_type: tag
-  #   run: 'echo "new tag $HOOKD_REF"'
+  #   sh: 'echo "new tag $HOOKD_REF"'
   #
   # - name: tag-pushed
   #   event: push
   #   when:
   #     ref: "refs/tags/*"
-  #   run: 'echo "pushed tag $HOOKD_REF"'
+  #   sh: 'echo "pushed tag $HOOKD_REF"'
   #
   # - name: draft-release
   #   event: release.created
   #   when:
   #     release.draft: true
-  #   run: 'echo "draft release saved"'
+  #   sh: 'echo "draft release saved"'
   #
   # - name: stable-release
   #   events:
@@ -90,16 +90,29 @@ octocat/hello-world:
   #         or:
   #           release.draft: false
   #           release.prerelease: false
-  #   run: 'echo "stable release published"'
+  #   sh: 'echo "stable release published"'
   #
   # - name: container-published
   #   events: [package.published, registry_package.published]
   #   when:
   #     - package.package_type: [container, docker]
   #     - registry_package.package_type: [container, docker]
-  #   run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
+  #   sh: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
 
-  # A command can use `quadlet:` instead of `run:` to write a Podman Quadlet,
+  # All shell keys (sh:, cmd:, ps:) accept single-line or multiline `|` scripts.
+  # Windows-only shells: `cmd:` (Windows CMD) and `ps:` (Windows PowerShell).
+  # Using them on non-Windows, or `sh:` on Windows without Git Bash, is rejected.
+  # - name: windows-deploy
+  #   event: push
+  #   cmd: |
+  #     echo %HOOKD_EVENT%
+  #     deploy.cmd
+  # - name: windows-notify
+  #   event: release.published
+  #   ps: |
+  #     Write-Host $env:HOOKD_EVENT
+  #
+  # A command can use `quadlet:` instead of `sh:`/`cmd:`/`ps:` to write a Podman Quadlet,
   # reload systemd, and start or restart its generated service.
   # `file:` takes a Quadlet file of any type; its extension gives the type and
   # its filename stem gives the name. `container:`, `pod:`, `volume:`,
@@ -129,10 +142,10 @@ octocat/hello-world:
 # acme/backend:
 #   - name: deploy-backend
 #     event: release.published
-#     run: ./scripts/deploy-backend.sh
+#     sh: ./scripts/deploy-backend.sh
 #
 # Wildcards scope every repository under an owner or group:
 # acme/*:
 #   - name: audit-events
 #     event: "*"
-#     run: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'
+#     sh: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'

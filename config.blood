@@ -50,11 +50,12 @@ pub struct QuadletConfig {
 }
 
 /// One command and the GitHub event patterns that trigger it.
-/// A command runs either a shell script (`run`) or applies a Quadlet (`quadlet`).
+/// A command runs a shell script (`sh`, `cmd` or `ps`) or applies a Quadlet (`quadlet`).
 pub struct CommandConfig {
     pub name: str
     pub events: Vec<EventRule>,
-    pub run: str = "",
+    pub shell: Option<ShellKind> = Option.None,
+    pub script: str = "",
     pub quadlet: Option<QuadletConfig> = Option.None,
     pub cwd: str = ""
     pub timeout_secs: u64 = 0
@@ -1227,6 +1228,38 @@ priv fn parse_quadlet_field(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Opti
     Option.Some(parse_quadlet(doc, id, label)?)
 }
 
+priv fn parse_shell_script(
+    doc: yaml.Doc, value_id: yaml.NodeId, key_name: str, label: str,
+) -> str fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, value_id)
+    let hint: str = "put the script under '$key_name: |' or as a scalar such as '$key_name: echo hi'"
+    if doc.is_null(node) {
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgEmptyValue,
+            "'$key_name' in $label must not be empty",
+            hint,
+        )
+    }
+    let raw: str = match doc.as_str(node) {
+        .Some(text) => text,
+        .None => fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "'$key_name' in $label must be a string",
+            "write the script as text or a '|' block under '$key_name:'",
+        ),
+    }
+    ensure_at(
+        node,
+        raw.trim().len() > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "'$key_name' in $label must not be empty",
+        hint,
+    )?
+    raw
+}
+
 priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: str) -> CommandConfig fails { ConfigError } {
     let what: str = "command #${index + 1} in repository '$repository'"
     let node: yaml.NodeId = resolved(doc, id)
@@ -1235,24 +1268,49 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
             node,
             ErrorCode.CfgType,
             "$what must be a mapping",
-            "write each command as a '- name: ...' mapping with event/events and run/quadlet",
+            "write each command as a '- name: ...' mapping with event/events and sh/cmd/ps/quadlet",
         )
     }
-    let run_declared: bool = map_value(doc, node, "run") is .Some(_)
+    let shell_declared: bool = map_value(doc, node, "sh") is .Some(_)
+        || map_value(doc, node, "cmd") is .Some(_) || map_value(doc, node, "ps") is .Some(_)
+    let shell_name: str = ""
+    let shell_key_node: Option<yaml.NodeId> = Option.None
+    let shell_value_node: Option<yaml.NodeId> = Option.None
     for i in 0..doc.pair_count(node) {
-        match doc.at(node, i * 2u64) {
-            .Some(key_raw) => {
+        match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
+            (.Some(key_raw), .Some(value_raw)) => {
                 let key_node: yaml.NodeId = resolved(doc, key_raw)
                 let key: str = (doc.as_str(key_node) ?? "").trim()
-                let quadlet_only: bool = valid_quadlet_kind(key) || key == "file" || key == "dir"
-                    || key == "service" || key == "user" || key == "action"
-                if quadlet_only {
-                    if run_declared {
+                if key == "run" {
+                    fail cfg_error_at(
+                        key_node,
+                        ErrorCode.CfgUnsupportedSyntax,
+                        "command key 'run' in $what was replaced by 'sh:', 'cmd:' or 'ps:'",
+                        "use 'sh:' for POSIX shells or Git Bash, 'cmd:' for Windows CMD, or 'ps:' for Windows PowerShell",
+                    )
+                }
+                if key == "sh" || key == "cmd" || key == "ps" {
+                    if shell_name.len() > 0u64 {
                         fail cfg_error_at(
                             key_node,
                             ErrorCode.CfgConflict,
-                            "Quadlet option '$key' cannot be combined with 'run' in $what",
-                            "put Quadlet options under 'quadlet:' and remove 'run:', or remove '$key'",
+                            "$what must set only one shell key, not '$shell_name' and '$key'",
+                            "choose one of 'sh:' (POSIX/Git Bash), 'cmd:' (Windows CMD) or 'ps:' (Windows PowerShell)",
+                        )
+                    }
+                    shell_name = key.clone()
+                    shell_key_node = Option.Some(key_node)
+                    shell_value_node = Option.Some(value_raw)
+                }
+                let quadlet_only: bool = valid_quadlet_kind(key) || key == "file" || key == "dir"
+                    || key == "service" || key == "user" || key == "action"
+                if quadlet_only {
+                    if shell_declared {
+                        fail cfg_error_at(
+                            key_node,
+                            ErrorCode.CfgConflict,
+                            "Quadlet option '$key' cannot be combined with a shell command in $what",
+                            "put Quadlet options under 'quadlet:' and remove 'sh:'/'cmd:'/'ps:', or remove '$key'",
                         )
                     }
                     fail cfg_error_at(
@@ -1263,10 +1321,10 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
                     )
                 }
             },
-            .None => {},
+            _ => {},
         }
     }
-    check_keys(doc, node, ["name", "event", "events", "run", "quadlet", "cwd", "timeout_secs", "when"], what)?
+    check_keys(doc, node, ["name", "event", "events", "sh", "cmd", "ps", "quadlet", "cwd", "timeout_secs", "when"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
         .Some(n) => {
@@ -1283,52 +1341,51 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
         .None => "command-${index + 1}",
     }
     let label: str = "command '$name'"
-    let run_field: Option<str> = optional_str(doc, node, "run", label)?
-    if run_field is .Some(_) && run_declared {
-        if map_value(doc, node, "quadlet") is .Some(quadlet_id) && !doc.is_null(quadlet_id) {
-            fail cfg_error_at(
-                field_node(doc, node, "run"),
-                ErrorCode.CfgConflict,
-                "$label must set only one of 'run' and 'quadlet'",
-                "keep either 'run:' for a shell command or 'quadlet:' for a Podman/Systemd unit",
-            )
-        }
+    let has_quadlet: bool = match map_value(doc, node, "quadlet") {
+        .Some(quadlet_id) => !doc.is_null(quadlet_id),
+        .None => false,
     }
-    let quadlet_field: Option<QuadletConfig> = parse_quadlet_field(doc, node, label)?
-    let run: str = ""
-    let quadlet: Option<QuadletConfig> = Option.None
-    match (run_field, quadlet_field) {
-        (.Some(script), .None) => {
-            ensure_at(
-                field_node(doc, node, "run"),
-                script.trim().len() > 0u64,
-                ErrorCode.CfgEmptyValue,
-                "'run' in $label must not be empty",
-                "provide a shell command for 'run:' or use 'quadlet:' instead",
-            )?
-            run = script
-        },
-        (.None, .Some(parsed)) => {
-            quadlet = Option.Some(parsed)
-        },
-        (.Some(_), .Some(_)) => fail cfg_error_at(
-            field_node(doc, node, "run"),
+    if shell_name.len() > 0u64 && has_quadlet {
+        fail cfg_error_at(
+            shell_key_node ?? node,
             ErrorCode.CfgConflict,
-            "$label must set only one of 'run' and 'quadlet'",
-            "keep either 'run:' for a shell command or 'quadlet:' for a Podman/Systemd unit",
-        ),
-        (.None, .None) => fail cfg_error_at(
-            node,
-            ErrorCode.CfgMissingField,
-            "$label must define 'run' (a shell command) or 'quadlet'",
-            "add 'run: ./script.sh' or a 'quadlet:' mapping",
-        ),
+            "$label must set only one of '$shell_name' and 'quadlet'",
+            "keep either a shell script ('sh:', 'cmd:' or 'ps:') or 'quadlet:' for a Podman/Systemd unit",
+        )
+    }
+    let shell: Option<ShellKind> = Option.None
+    let script: str = ""
+    let quadlet: Option<QuadletConfig> = Option.None
+    if shell_name.len() > 0u64 {
+        let value_id: yaml.NodeId = match shell_value_node {
+            .Some(found) => found,
+            .None => node,
+        }
+        script = parse_shell_script(doc, value_id, shell_name, label)?
+        shell = Option.Some(match shell_name {
+            "sh" => ShellKind.Sh,
+            "cmd" => ShellKind.Cmd,
+            _ => ShellKind.Ps,
+        })
+    } else {
+        let parsed_quadlet: Option<QuadletConfig> = parse_quadlet_field(doc, node, label)?
+        match parsed_quadlet {
+            .Some(parsed) => {
+                quadlet = Option.Some(parsed)
+            },
+            .None => fail cfg_error_at(
+                node,
+                ErrorCode.CfgMissingField,
+                "$label must define one of 'sh', 'cmd', 'ps' or 'quadlet'",
+                "add 'sh: ./script.sh' (POSIX/Git Bash), 'cmd: ...' (Windows CMD), 'ps: ...' (Windows PowerShell), or a 'quadlet:' mapping",
+            ),
+        }
     }
     let events: Vec<EventRule> = parse_events(doc, node, label)?
     let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
     let timeout_secs: u64 = optional_uint(doc, node, "timeout_secs", label)? ?? 0u64
     let when: Option<Condition> = parse_when_condition(doc, node, label)?
-    CommandConfig { name, events, run, quadlet, cwd, timeout_secs, when }
+    CommandConfig { name, events, shell, script, quadlet, cwd, timeout_secs, when }
 }
 
 priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> RepositoryConfig fails { ConfigError } {
@@ -1519,7 +1576,7 @@ priv fn parse_config_doc(doc: yaml.Doc, root: yaml.NodeId) -> Config fails { Con
     Config { server, repositories }
 }
 
-/// Whether any command uses a Podlet/Systemd Quadlet.
+/// Whether any command uses a Podman/Systemd Quadlet.
 pub fn config_has_quadlet(cfg: Config) -> bool {
     for repo in cfg.repositories {
         for cmd in repo.commands {
@@ -1634,6 +1691,22 @@ priv fn quadlet_key_node_in_command(doc: yaml.Doc, item: yaml.NodeId) -> Option<
     Option.None
 }
 
+priv fn shell_key_node_in_command(doc: yaml.Doc, item: yaml.NodeId, kind: ShellKind) -> Option<yaml.NodeId> {
+    let target: str = kind.yaml_key()
+    for i in 0..doc.pair_count(item) {
+        match doc.at(item, i * 2u64) {
+            .Some(key_raw) => {
+                let key_node: yaml.NodeId = resolved(doc, key_raw)
+                if (doc.as_str(key_node) ?? "").trim() == target {
+                    return Option.Some(key_node)
+                }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
 priv fn validate_environment_in_doc(
     doc: yaml.Doc,
     root: yaml.NodeId,
@@ -1655,12 +1728,12 @@ priv fn validate_environment_in_doc(
                             let count: u64 = doc.child_count(repo_node)
                             for j in 0..count {
                                 if j < repo.commands.len() {
-                                    match repo.commands[j].quadlet {
-                                        .Some(q) => {
-                                            match doc.at(repo_node, j) {
-                                                .Some(item_raw) => {
-                                                    let item: yaml.NodeId = resolved(doc, item_raw)
-                                                    if doc.kind(item) == yaml.NodeKind.Map {
+                                    match doc.at(repo_node, j) {
+                                        .Some(item_raw) => {
+                                            let item: yaml.NodeId = resolved(doc, item_raw)
+                                            if doc.kind(item) == yaml.NodeKind.Map {
+                                                match repo.commands[j].quadlet {
+                                                    .Some(q) => {
                                                         match quadlet_key_node_in_command(doc, item) {
                                                             .Some(q_node) => {
                                                                 let user_mode: bool = quadlet_use_user_manager(q, default_user_mode)
@@ -1671,9 +1744,24 @@ priv fn validate_environment_in_doc(
                                                             },
                                                             .None => {},
                                                         }
-                                                    }
-                                                },
-                                                .None => {},
+                                                    },
+                                                    .None => {
+                                                        match repo.commands[j].shell {
+                                                            .Some(kind) => {
+                                                                match shell_key_node_in_command(doc, item, kind) {
+                                                                    .Some(shell_node) => {
+                                                                        match shell_environment_error(shell_node, support, kind) {
+                                                                            .Some(err) => fail err,
+                                                                            .None => {},
+                                                                        }
+                                                                    },
+                                                                    .None => {},
+                                                                }
+                                                            },
+                                                            .None => {},
+                                                        }
+                                                    },
+                                                }
                                             }
                                         },
                                         .None => {},
@@ -1797,11 +1885,11 @@ pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { Config
     cfg
 }
 
-/// Reads a config file and validates environment-specific features (Quadlet/systemd) against
-/// the current host. Configs without Quadlets do not spawn `systemctl`.
+/// Reads a config file and validates environment-specific features (shell availability and
+/// Quadlet/systemd) against the current host. Configs without Quadlets do not spawn `systemctl`.
 pub fn load_config_file_for_host(
     path: str, default_user_mode: bool,
-) -> Config needs { std.sys.Fs, std.sys.Process } fails { ConfigError } {
+) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {
     let text: str = read_config_text(path)?
     let cfg: Config = try {
         parse_config(text)?
@@ -1821,10 +1909,8 @@ pub fn load_config_file_for_host(
             fail err
         },
     }
-    if !config_has_quadlet(cfg) {
-        return cfg
-    }
-    let support: RuntimeSupport = detect_runtime_support()
+    let need_systemd: bool = config_has_quadlet(cfg)
+    let support: RuntimeSupport = detect_runtime_support_for(need_systemd)
     let checked: Config = try {
         parse_config_with_environment(text, support, default_user_mode)?
     } catch {

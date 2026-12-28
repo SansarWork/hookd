@@ -81,21 +81,21 @@ octocat/hello-world:
   # One command matching one event:
   - name: notify-push
     event: push
-    run: 'echo "push to $HOOKD_REF in $HOOKD_REPOSITORY"'
+    sh: 'echo "push to $HOOKD_REF in $HOOKD_REPOSITORY"'
 
   # One command matching many events:
   - name: triage-issue
     events:
       - issues.opened
       - issues.reopened
-    run: './scripts/triage.sh "$HOOKD_PAYLOAD_PATH"'
+    sh: './scripts/triage.sh "$HOOKD_PAYLOAD_PATH"'
     cwd: ./scripts          # overrides server.cwd
     timeout_secs: 300       # overrides server.timeout_secs
 
   # Wildcards and multi-line scripts:
   - name: log-everything
     event: "*"
-    run: |
+    sh: |
       echo "$HOOKD_EVENT from $HOOKD_REPOSITORY"
       jq -r '.action // empty' "$HOOKD_PAYLOAD_PATH"
 
@@ -104,7 +104,7 @@ octocat/hello-world:
     event: create
     when:
       ref_type: tag
-    run: 'echo "new tag $HOOKD_REF"'
+    sh: 'echo "new tag $HOOKD_REF"'
 
   # Per-event conditions in an `events` mapping:
   - name: stable-release
@@ -121,14 +121,14 @@ octocat/hello-world:
             release.prerelease: false
           and:
             release.tag_name: "v*"
-    run: 'echo "stable release published"'
+    sh: 'echo "stable release published"'
 
   - name: container-published
     events: [package.published, registry_package.published]
     when:
       - package.package_type: [container, docker]
       - registry_package.package_type: [container, docker]
-    run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
+    sh: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
 
   # Deploy a Podman/Systemd Quadlet on push:
   - name: deploy-app
@@ -145,13 +145,13 @@ octocat/hello-world:
 my-org/apps/web:
   - name: deploy-web
     event: release.published
-    run: ./scripts/deploy-web.sh
+    sh: ./scripts/deploy-web.sh
 
 # Wildcard scopes: match every repository under an owner or group:
 acme/*:
   - name: audit-events
     event: "*"
-    run: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'
+    sh: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'
 ```
 ```
 
@@ -199,7 +199,7 @@ Each item in a repository section is a command:
 | --- | --- | --- |
 | `name` | no | Label used in logs and results. Defaults to `command-1`, `command-2`, …; names must be unique within a repository section. |
 | `event` **or** `events` | yes | One pattern (`event: push`), a list of patterns (`events: [issues.opened, push]`), or a mapping of patterns to optional per-event conditions (`events: { release.published: { when: ... }, release.released: }`). Setting both `event` and `events` is an error. |
-| `run` **or** `quadlet` | yes | `run` is a shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). `quadlet` manages a Podman/Systemd Quadlet instead. Exactly one is required. |
+| `sh` **or** `cmd` **or** `ps` **or** `quadlet` | yes | Exactly one action. `sh` runs a POSIX shell script (`/bin/sh -c` on Linux/macOS; Git Bash `sh.exe`/`bash.exe` on Windows). `cmd` runs Windows CMD (`cmd.exe`), Windows only. `ps` runs Windows PowerShell (`powershell.exe` or `pwsh.exe`), Windows only. `quadlet` manages a Podman/Systemd Quadlet, Linux with systemd only. The legacy `run:` key is rejected. |
 | `cwd` | no | Working directory for this command; falls back to `server.cwd`. Also the base for a quadlet `file` path. |
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
 | `when` | no | Payload condition tree (`and`, `or`, `xor`, `not`, field comparisons). At command level it applies to every event; under an `events` mapping entry it applies only to that event. See below. |
@@ -240,7 +240,7 @@ them to one repository (or wildcard pattern).
   event: create
   when:
     ref_type: tag
-  run: 'echo "new tag $HOOKD_REF"'
+  sh: 'echo "new tag $HOOKD_REF"'
 ```
 
 - A `when` mapping has dotted JSON field paths as keys. All keys in one mapping are combined with
@@ -271,7 +271,7 @@ Because ordinary mapping keys are ANDed, sibling combinator keys are ANDed as we
       release.draft: false
     not:
       repository.full_name: octocat/experimental
-  run: 'echo "triaged release"'
+  sh: 'echo "triaged release"'
 ```
 
 - `or:` is true when at least one operand is true.
@@ -316,7 +316,7 @@ is optional: leave it empty (or `null`) for no extra condition, or give it a `wh
           release.prerelease: false
         and:
           release.tag_name: "v*"
-  run: 'echo "stable release published"'
+  sh: 'echo "stable release published"'
 ```
 
 - If several keys in the `events` mapping match the delivery (for example `release.*` and
@@ -369,9 +369,52 @@ Notes:
   `issue_comment.created`, `discussion`, `branch_protection_rule`, and any other webhook
   event; inspect `$HOOKD_PAYLOAD_PATH` with `jq` for fields you need in scripts.
 
+### Shell commands
+
+Each shell command sets exactly one of `sh:`, `cmd:`, or `ps:`. Setting more than one, or mixing a
+shell key with `quadlet:`, is a conflict error (`HOOKD-CFG006`). The legacy `run:` key is rejected
+with `HOOKD-CFG007` and a hint to choose one of the new keys.
+
+| Key | Interpreter | Supported on |
+| --- | --- | --- |
+| `sh` | `/bin/sh -c -- <script>` on POSIX; Git Bash `sh.exe -c -- <script>` or `bash.exe -c -- <script>` on Windows | Linux, macOS, and Windows when Git Bash (`sh.exe` or `bash.exe` on `PATH` or a standard Git for Windows install) is available |
+| `cmd` | `cmd.exe` (`/d /s /c <script>` via [`std.sys.Command.win_shell`](https://github.com/anomalyco/blood) semantics) | Windows only |
+| `ps` | Windows PowerShell `powershell.exe` (or `pwsh.exe`) with `-NoLogo -NoProfile -NonInteractive -Command <script>` | Windows only |
+
+All three keys accept single-line scalars or multiline YAML block scripts (`|`):
+
+```yaml
+octocat/hello-world:
+  - name: posix-or-git-bash
+    event: push
+    sh: |
+      echo "deploying $HOOKD_REPOSITORY"
+      ./scripts/deploy.sh
+  - name: windows-cmd
+    event: push
+    cmd: |
+      echo %HOOKD_EVENT%
+      scripts\deploy.cmd
+  - name: windows-powershell
+    event: release.published
+    ps: |
+      Write-Host "Release $env:HOOKD_REF in $env:HOOKD_REPOSITORY"
+      ./scripts/notify.ps1
+```
+
+`hookd check`, `list`, `serve`, and `test` validate shell support before running anything:
+
+- `cmd:` or `ps:` on Linux/macOS/Wasm → `HOOKD-CFG011` at the command's YAML line/key path.
+- `sh:` on Windows without Git Bash (or `cmd:`/`ps:` when the executable is unavailable) →
+  `HOOKD-CFG013` with a hint to install Git for Windows/enable PowerShell or choose another shell.
+- `sh:` on Linux/macOS and `cmd:`/`ps:`/`sh:` on Windows with the required executables are accepted.
+- Shell environment checks run without invoking `systemctl`; systemd is probed only when a
+  Quadlet command is configured.
+
 ### Quadlet commands
 
-Instead of `run`, a command can use `quadlet` to manage a Podman/Systemd Quadlet.
+Instead of a shell command (`sh:`, `cmd:`, or `ps:`), a command can use `quadlet` to manage a
+Podman/Systemd Quadlet.
 
 - **`file:`** takes a Quadlet file of any type. The file extension gives the type
   (`.container`, `.pod`, `.volume`, `.network`, `.image`, `.build`, `.kube`, `.artifact`) and
@@ -465,8 +508,10 @@ systemd/Podman Quadlet generator must be available on the host; Podman Quadlets 
 `hookd` supports Windows for webhook serving, shell commands, and the rest of the CLI/config except
 Quadlet commands:
 
-- `run:` commands execute through `cmd.exe` (`std.sys.shell_command` uses the host shell), so
-  Windows batch syntax and `%HOOKD_*%` variables work.
+- `cmd:` runs scripts through `cmd.exe` (Windows CMD); `ps:` runs through Windows PowerShell
+  (`powershell.exe`, falling back to `pwsh.exe`); `sh:` runs through Git Bash (`sh.exe`/`bash.exe`)
+  when Git Bash is installed. `cmd:`/`ps:` are rejected on non-Windows hosts with
+  `HOOKD-CFG011`, and `sh:` on Windows without Git Bash is rejected with `HOOKD-CFG013`.
 - Windows-style paths are accepted for `--config`, `--payload`, `server.cwd`, command `cwd`, and
   other path fields; CLI values are not Unix-path-normalized.
 - Payload temp files use the host temp directory (`TEMP`, `TMP`, `TMPDIR`, then
@@ -495,11 +540,11 @@ Example command using the payload with `jq`:
 octocat/hello-world:
   - name: label-issue
     events: [issues.opened]
-    run: jq -r '.issue.title, .issue.html_url' "$HOOKD_PAYLOAD_PATH"
+    sh: jq -r '.issue.title, .issue.html_url' "$HOOKD_PAYLOAD_PATH"
 ```
 
-YAML block scalars (`run: |`) are handy for multi-line scripts, and single-quoted scalars
-(`run: 'echo "$HOOKD_EVENT"'`) keep `$` and double quotes literal.
+YAML block scalars (`sh: |`) are handy for multi-line scripts, and single-quoted scalars
+(`sh: 'echo "$HOOKD_EVENT"'`) keep `$` and double quotes literal.
 
 ## CLI
 
@@ -591,8 +636,9 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | `HOOKD-CFG008` | Empty required value, list, pattern, name or Quadlet content. |
 | `HOOKD-CFG009` | Environment variable named by `server.secret_env` is missing or empty at startup. |
 | `HOOKD-CFG010` | Cannot determine the home directory for user Quadlets; set `XDG_CONFIG_HOME`/`HOME` or `quadlet.dir`. |
-| `HOOKD-CFG011` | Environment-specific feature is not supported on this OS: Quadlet commands require Linux with systemd (rejected on Windows, macOS and Wasm). |
+| `HOOKD-CFG011` | Environment-specific feature is not supported on this OS: Quadlet requires Linux with systemd; `cmd:`/`ps:` require Windows; `sh:` is unsupported on Wasm (rejected with the offending YAML location). |
 | `HOOKD-CFG012` | Required systemd manager is unavailable for a Quadlet command: `systemctl` absent, systemd not running/another init implementation, user/system manager stopped, degraded/broken state, or probe timeout. |
+| `HOOKD-CFG013` | Required shell executable is unavailable: `sh:` on Windows without Git Bash (`sh.exe`/`bash.exe`), or missing `cmd.exe`/`powershell.exe`/`pwsh.exe` on Windows. |
 | `HOOKD-YAML001` | YAML syntax error (indentation, quotes, brackets, directives, trailing content, and so on) with the parser's line and column. |
 | `HOOKD-YAML002` | Invalid UTF-8 encountered while parsing YAML. |
 | `HOOKD-YAML003` | Duplicate YAML key; remove or rename it. |
@@ -637,7 +683,7 @@ still `200` so GitHub does not redeliver and duplicate successful side effects. 
 deliveries follow the same matching rules as any other event.
 
 Commands run synchronously and sequentially while the server handles the request, so keep them
-short or background long work yourself (`run: 'long-task >/tmp/task.log 2>&1 &'`). A
+short or background long work yourself (`sh: 'long-task >/tmp/task.log 2>&1 &'`). A
 `timeout_secs` on the command or `server` bounds each run.
 
 ## OpenTelemetry
@@ -704,6 +750,8 @@ tracing without stopping the server.
 - `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.
+- `environment.blood` — OS/shell/systemd capability detection and environment-specific validation.
+- `shells.blood` — `ShellKind` (`sh`, `cmd`, `ps`), Windows Git Bash/PowerShell discovery, and shell command construction.
 - `diagnostics.blood` — diagnostic struct, rendering, error code suggestions and typo matching.
 - `yaml_source.blood` — maps YAML nodes to source line/column and key-path traces.
 - `webhook.blood` — signature verification, payload extraction, `Runner` service and shell

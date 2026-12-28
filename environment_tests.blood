@@ -59,15 +59,16 @@ test "non-quadlet configs do not need systemd and work on Windows paths" {
 octocat/demo:
   - name: build
     event: push
-    run: 'echo %HOOKD_EVENT%'
+    sh: 'echo %HOOKD_EVENT%'
     cwd: 'C:\work\repo\scripts'
 "#
     let cfg = parse_config(text)?
     assert cfg.server.cwd == r#"C:\work\repo"#
     assert cfg.repositories[0].commands[0].cwd == r#"C:\work\repo\scripts"#
-    assert cfg.repositories[0].commands[0].run == "echo %HOOKD_EVENT%"
-    assert environment_error(text, RuntimeSupport { os: .Windows }, true) is .None
-    assert environment_error(text, RuntimeSupport { os: .Linux }, true) is .None
+    assert cfg.repositories[0].commands[0].script == "echo %HOOKD_EVENT%"
+    assert cfg.repositories[0].commands[0].shell == Option.Some(ShellKind.Sh)
+    assert environment_error(text, RuntimeSupport { os: .Windows, sh_available: true, cmd_available: true, ps_available: true }, true) is .None
+    assert environment_error(text, RuntimeSupport { os: .Linux, sh_available: true }, true) is .None
 }
 
 test "quadlet configs require the systemd manager they target" {
@@ -168,10 +169,10 @@ test "systemctl probe classifies running, absent, stopped and broken states" {
 
 test "runtime support probing and Windows CLI paths" {
     let map: std.sys.EnvMap = std.sys.EnvMap.empty()
-    provide { std.sys.Process.Test, std.sys.Env.Fixed(move map) } {
+    provide { std.sys.Process.Test, std.sys.Env.Fixed(move map), std.sys.MemFs() } {
         let probe = probe_systemd(false)
         assert probe.state is SystemdState.Ready
-        let support: RuntimeSupport = detect_runtime_support()
+        let support: RuntimeSupport = detect_runtime_support_for(true)
         assert support.os == std.os.target()
         if std.os.target() is .Linux {
             assert support.systemd_system is SystemdState.Ready

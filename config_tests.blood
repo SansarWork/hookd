@@ -45,10 +45,10 @@ server:
 octocat/demo:
   - name: multi
     events: [issues.opened, issues.reopened]
-    run: echo multi
+    sh: echo multi
 
   - event: push
-    run: echo push
+    sh: echo push
 "#)?
     assert cfg.server.host == "0.0.0.0"
     assert cfg.server.port == 9000
@@ -63,13 +63,13 @@ octocat/demo:
     assert cfg.repositories[0].commands[0].events.len() == 2
     assert cfg.repositories[0].commands[0].events[0].pattern == "issues.opened"
     assert cfg.repositories[0].commands[0].events[1].pattern == "issues.reopened"
-    assert cfg.repositories[0].commands[0].run == "echo multi"
+    assert cfg.repositories[0].commands[0].script == "echo multi"
     assert cfg.repositories[0].commands[0].cwd == ""
     assert cfg.repositories[0].commands[0].timeout_secs == 0
     assert cfg.repositories[0].commands[1].name == "command-2"
     assert cfg.repositories[0].commands[1].events.len() == 1
     assert cfg.repositories[0].commands[1].events[0].pattern == "push"
-    assert cfg.repositories[0].commands[1].run == "echo push"
+    assert cfg.repositories[0].commands[1].script == "echo push"
 }
 
 test "config reads block lists, quoted scalars, block scripts and aliases" {
@@ -77,7 +77,7 @@ test "config reads block lists, quoted scalars, block scripts and aliases" {
 octocat/demo:
   - name: multi-line
     event: push
-    run: |
+    sh: |
       echo one
       echo two
 
@@ -85,22 +85,22 @@ octocat/demo:
     events:
       - issues.opened
       - issues.reopened
-    run: "true"
+    sh: "true"
 
   - name: first
     event: &push_event push
-    run: echo first
+    sh: echo first
 
   - name: second
     event: *push_event
-    run: echo second
+    sh: echo second
 "#)?
     assert cfg.repositories[0].commands.len() == 4
-    assert cfg.repositories[0].commands[0].run == "echo one\necho two\n"
+    assert cfg.repositories[0].commands[0].script == "echo one\necho two\n"
     assert cfg.repositories[0].commands[1].events.len() == 2
     assert cfg.repositories[0].commands[1].events[0].pattern == "issues.opened"
     assert cfg.repositories[0].commands[1].events[1].pattern == "issues.reopened"
-    assert cfg.repositories[0].commands[1].run == "true"
+    assert cfg.repositories[0].commands[1].script == "true"
     assert cfg.repositories[0].commands[2].events[0].pattern == "push"
     assert cfg.repositories[0].commands[3].events[0].pattern == "push"
 }
@@ -109,7 +109,7 @@ test "config defaults fill in server and command fields" {
     let cfg = parse_config(r#"
 octocat/demo:
   - events: ["*"]
-    run: "true"
+    sh: "true"
 "#)?
     assert cfg.server.host == "127.0.0.1"
     assert cfg.server.port == 8787
@@ -132,7 +132,7 @@ server:
 octocat/demo:
   - name: deploy
     events: [release.published, workflow_run.completed]
-    run: ./deploy.sh
+    sh: ./deploy.sh
     cwd: ./scripts
     timeout_secs: 300
 "#)?
@@ -145,95 +145,95 @@ octocat/demo:
 test "config reports useful YAML errors" {
     assert config_error_of("").contains("config is empty")
     assert config_error_of("server:\n  port: [unclosed\n").contains("YAML error")
-    assert config_error_of("server:\n  port: 1\n  port: 2\noctocat/demo:\n  - run: x\n    event: push\n").contains("YAML error")
+    assert config_error_of("server:\n  port: 1\n  port: 2\noctocat/demo:\n  - sh: x\n    event: push\n").contains("YAML error")
     assert config_error_of("- item\n").contains("config root must be a mapping")
     assert config_error_of("octocat/demo:\n  foo: bar\n").contains("repository 'octocat/demo' must map to a list of command mappings")
     assert config_error_of("octocat/demo:\n  - just-a-string\n").contains("command #1 in repository 'octocat/demo' must be a mapping")
-    assert config_error_of("server: x\noctocat/demo:\n  - run: x\n    events: ['*']\n").contains("'server' must be a mapping")
+    assert config_error_of("server: x\noctocat/demo:\n  - sh: x\n    events: ['*']\n").contains("'server' must be a mapping")
 
     let missing_repositories = config_error_of("server:\n  port: 1\n")
     assert missing_repositories.contains("must define at least one repository section")
 
-    let old_commands_key = config_error_of("commands:\n  - run: x\n    events: ['*']\n")
+    let old_commands_key = config_error_of("commands:\n  - sh: x\n    events: ['*']\n")
     assert old_commands_key.contains("top-level 'commands' is not supported")
     assert old_commands_key.contains("octocat/hello-world")
 
-    let invalid_repo_key = config_error_of("not-a-repository:\n  - run: x\n    events: ['*']\n")
+    let invalid_repo_key = config_error_of("not-a-repository:\n  - sh: x\n    events: ['*']\n")
     assert invalid_repo_key.contains("unknown key 'not-a-repository'")
 
     let empty_commands = config_error_of("octocat/demo: []\n")
     assert empty_commands.contains("at least one command")
 
-    let missing_events = config_error_of("server:\n  port: 1\noctocat/demo:\n  - run: x\n")
+    let missing_events = config_error_of("server:\n  port: 1\noctocat/demo:\n  - sh: x\n")
     assert missing_events.contains("must define 'event' or 'events'")
 
-    let unknown_root = config_error_of("servr: 1\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let unknown_root = config_error_of("servr: 1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert unknown_root.contains("unknown key 'servr'")
 
-    let unknown_server = config_error_of("server:\n  prot: 1\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let unknown_server = config_error_of("server:\n  prot: 1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert unknown_server.contains("unknown key 'prot' in server")
 
-    let unknown_command = config_error_of("octocat/demo:\n  - run: x\n    events: ['*']\n    extra: 1\n")
+    let unknown_command = config_error_of("octocat/demo:\n  - sh: x\n    events: ['*']\n    extra: 1\n")
     assert unknown_command.contains("unknown key 'extra'")
 
-    let both_secret = config_error_of("server:\n  secret: a\n  secret_env: B\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let both_secret = config_error_of("server:\n  secret: a\n  secret_env: B\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert both_secret.contains("only one of 'secret' and 'secret_env'")
 
-    let bad_port = config_error_of("server:\n  port: 70000\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let bad_port = config_error_of("server:\n  port: 70000\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert bad_port.contains("'port' in server must be 1..65535")
 
-    let bad_port_type = config_error_of("server:\n  port: '8080'\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let bad_port_type = config_error_of("server:\n  port: '8080'\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert bad_port_type.contains("'port' in server must be an integer")
 
-    let negative_port = config_error_of("server:\n  port: -1\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let negative_port = config_error_of("server:\n  port: -1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert negative_port.contains("'port' in server must not be negative")
 
-    let bad_host = config_error_of("server:\n  host: 999.0.0.1\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let bad_host = config_error_of("server:\n  host: 999.0.0.1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert bad_host.contains("invalid host")
 
-    let bad_path = config_error_of("server:\n  path: webhook\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let bad_path = config_error_of("server:\n  path: webhook\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert bad_path.contains("'path' in server must start with '/'")
 
-    let bad_max = config_error_of("server:\n  max_body_bytes: 0\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let bad_max = config_error_of("server:\n  max_body_bytes: 0\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert bad_max.contains("'max_body_bytes' in server must be greater than 0")
 
-    let both_events = config_error_of("octocat/demo:\n  - event: push\n    events: [push]\n    run: x\n")
+    let both_events = config_error_of("octocat/demo:\n  - event: push\n    events: [push]\n    sh: x\n")
     assert both_events.contains("only one of 'event' and 'events'")
 
-    let empty_events = config_error_of("octocat/demo:\n  - events: []\n    run: x\n")
+    let empty_events = config_error_of("octocat/demo:\n  - events: []\n    sh: x\n")
     assert empty_events.contains("at least one event")
 
-    let wrong_events_type = config_error_of("octocat/demo:\n  - events: push\n    run: x\n")
+    let wrong_events_type = config_error_of("octocat/demo:\n  - events: push\n    sh: x\n")
     assert wrong_events_type.contains("list of event patterns")
 
-    let mixed_items = config_error_of("octocat/demo:\n  - events: [push, [nested]]\n    run: x\n")
+    let mixed_items = config_error_of("octocat/demo:\n  - events: [push, [nested]]\n    sh: x\n")
     assert mixed_items.contains("only strings")
 
-    let bad_pattern = config_error_of("octocat/demo:\n  - events: [Issues.Opened]\n    run: x\n")
+    let bad_pattern = config_error_of("octocat/demo:\n  - events: [Issues.Opened]\n    sh: x\n")
     assert bad_pattern.contains("invalid event pattern 'Issues.Opened'")
 
-    let bad_pattern_dot = config_error_of("octocat/demo:\n  - events: ['push.']\n    run: x\n")
+    let bad_pattern_dot = config_error_of("octocat/demo:\n  - events: ['push.']\n    sh: x\n")
     assert bad_pattern_dot.contains("invalid event pattern 'push.'")
 
     let missing_run = config_error_of("octocat/demo:\n  - events: [push]\n")
-    assert missing_run.contains("must define 'run'")
+    assert missing_run.contains("must define one of 'sh', 'cmd', 'ps' or 'quadlet'")
 
-    let empty_run = config_error_of("octocat/demo:\n  - events: [push]\n    run: '   '\n")
-    assert empty_run.contains("'run' in command 'command-1' must not be empty")
+    let empty_run = config_error_of("octocat/demo:\n  - events: [push]\n    sh: '   '\n")
+    assert empty_run.contains("'sh' in command 'command-1' must not be empty")
 
-    let empty_name = config_error_of("octocat/demo:\n  - name: '  '\n    events: [push]\n    run: x\n")
+    let empty_name = config_error_of("octocat/demo:\n  - name: '  '\n    events: [push]\n    sh: x\n")
     assert empty_name.contains("'name' in command #1 in repository 'octocat/demo' must not be empty")
 
-    let duplicate = config_error_of("octocat/demo:\n  - name: same\n    events: [push]\n    run: x\n  - name: same\n    events: [issues]\n    run: y\n")
+    let duplicate = config_error_of("octocat/demo:\n  - name: same\n    events: [push]\n    sh: x\n  - name: same\n    events: [issues]\n    sh: y\n")
     assert duplicate.contains("duplicate command name 'same'")
 
-    let negative_timeout = config_error_of("octocat/demo:\n  - events: [push]\n    run: x\n    timeout_secs: -1\n")
+    let negative_timeout = config_error_of("octocat/demo:\n  - events: [push]\n    sh: x\n    timeout_secs: -1\n")
     assert negative_timeout.contains("must not be negative")
 
-    let missing_secret_env = config_error_of("server:\n  secret_env: '  '\noctocat/demo:\n  - run: x\n    events: ['*']\n")
+    let missing_secret_env = config_error_of("server:\n  secret_env: '  '\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert missing_secret_env.contains("'secret_env' in server must not be empty")
 
-    let null_event = config_error_of("octocat/demo:\n  - event: null\n    run: x\n")
+    let null_event = config_error_of("octocat/demo:\n  - event: null\n    sh: x\n")
     assert null_event.contains("'event' in command 'command-1' must be a string")
 }
 
@@ -276,42 +276,42 @@ octocat/demo:
     event: create
     when:
       ref_type: tag
-    run: echo tag
+    sh: echo tag
 
   - name: tag-pushed
     event: push
     when:
       ref: "refs/tags/*"
-    run: echo tag-push
+    sh: echo tag-push
 
   - name: draft-release
     event: release.created
     when:
       release.draft: true
-    run: echo draft
+    sh: echo draft
 
   - name: stable-release
     events: [release.published, release.released]
     when:
       release.draft: false
-    run: echo stable
+    sh: echo stable
 
   - name: container-published
     events: [package.published, registry_package.published]
     when:
       - package.package_type: [container, docker]
       - registry_package.package_type: [container, docker]
-    run: echo container
+    sh: echo container
 
   - name: scoped
     event: push
     when:
       repository.full_name: octocat/*
-    run: echo scoped
+    sh: echo scoped
 
   - name: unfiltered
     event: "*"
-    run: echo any
+    sh: echo any
 "#)?
     assert cfg.repositories[0].commands.len() == 7
     assert cfg.repositories[0].commands[0].when is .Some(_)
@@ -348,24 +348,24 @@ octocat/demo:
 }
 
 test "when filters report invalid shapes" {
-    assert config_error_of("octocat/demo:\n  - event: push\n    when: []\n    run: x\n").contains("must list at least one condition mapping")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when: {}\n    run: x\n").contains("must not be empty")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when: hello\n    run: x\n").contains("must be a mapping of conditions or a list")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      - hello\n    run: x\n").contains("a condition in command 'command-1' must be a mapping")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      bad path: x\n    run: x\n").contains("invalid filter path 'bad path'")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      'release..draft': true\n    run: x\n").contains("invalid filter path 'release..draft'")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: {a: b}\n    run: x\n").contains("must be a scalar or a list of scalars")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: [a, [b]]\n    run: x\n").contains("must contain only scalar values")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: []\n    run: x\n").contains("must list at least one value")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: null\n    run: x\n").contains("must be a scalar or a list of scalars")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      and: {}\n    run: x\n").contains("'and' in command 'command-1' must not be empty")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      or: []\n    run: x\n").contains("'or' in command 'command-1' must list at least one condition")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      xor: hello\n    run: x\n").contains("'xor' in command 'command-1' must be a mapping or a list")
-    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      not: hello\n    run: x\n").contains("must be a mapping of conditions")
-    assert config_error_of("octocat/demo:\n  - events: {}\n    run: x\n").contains("must list at least one event")
-    assert config_error_of("octocat/demo:\n  - events:\n      push: hello\n    run: x\n").contains("event 'push' in command 'command-1' must be empty, a 'when' mapping, or a condition mapping")
-    assert config_error_of("octocat/demo:\n  - events:\n      push:\n        when:\n          a: 1\n        extra: 2\n    run: x\n").contains("accepts only a 'when' key at this level")
-    assert config_error_of("octocat/demo:\n  - events:\n      Bad.Event:\n    run: x\n").contains("invalid event pattern 'Bad.Event'")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when: []\n    sh: x\n").contains("must list at least one condition mapping")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when: {}\n    sh: x\n").contains("must not be empty")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when: hello\n    sh: x\n").contains("must be a mapping of conditions or a list")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      - hello\n    sh: x\n").contains("a condition in command 'command-1' must be a mapping")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      bad path: x\n    sh: x\n").contains("invalid filter path 'bad path'")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      'release..draft': true\n    sh: x\n").contains("invalid filter path 'release..draft'")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: {a: b}\n    sh: x\n").contains("must be a scalar or a list of scalars")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: [a, [b]]\n    sh: x\n").contains("must contain only scalar values")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: []\n    sh: x\n").contains("must list at least one value")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      ref: null\n    sh: x\n").contains("must be a scalar or a list of scalars")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      and: {}\n    sh: x\n").contains("'and' in command 'command-1' must not be empty")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      or: []\n    sh: x\n").contains("'or' in command 'command-1' must list at least one condition")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      xor: hello\n    sh: x\n").contains("'xor' in command 'command-1' must be a mapping or a list")
+    assert config_error_of("octocat/demo:\n  - event: push\n    when:\n      not: hello\n    sh: x\n").contains("must be a mapping of conditions")
+    assert config_error_of("octocat/demo:\n  - events: {}\n    sh: x\n").contains("must list at least one event")
+    assert config_error_of("octocat/demo:\n  - events:\n      push: hello\n    sh: x\n").contains("event 'push' in command 'command-1' must be empty, a 'when' mapping, or a condition mapping")
+    assert config_error_of("octocat/demo:\n  - events:\n      push:\n        when:\n          a: 1\n        extra: 2\n    sh: x\n").contains("accepts only a 'when' key at this level")
+    assert config_error_of("octocat/demo:\n  - events:\n      Bad.Event:\n    sh: x\n").contains("invalid event pattern 'Bad.Event'")
 }
 
 test "when supports and, or, xor, not and nested combinators" {
@@ -377,7 +377,7 @@ octocat/demo:
       or:
         a: true
         b: true
-    run: echo or
+    sh: echo or
 
   - name: xor-cmd
     event: push
@@ -385,7 +385,7 @@ octocat/demo:
       xor:
         a: true
         b: true
-    run: echo xor
+    sh: echo xor
 
   - name: and-cmd
     event: push
@@ -393,14 +393,14 @@ octocat/demo:
       and:
         a: true
         b: false
-    run: echo and
+    sh: echo and
 
   - name: not-cmd
     event: push
     when:
       not:
         a: false
-    run: echo not
+    sh: echo not
 
   - name: nested-cmd
     event: push
@@ -411,14 +411,14 @@ octocat/demo:
             - b: true
         - not:
             release.tag_name: "v0.*"
-    run: echo nested
+    sh: echo nested
 
   - name: plain-cmd
     event: push
     when:
       a: true
       b: false
-    run: echo plain
+    sh: echo plain
 "#)?
     assert cfg.repositories[0].commands.len() == 6
     assert cfg.repositories[0].commands[5].when is .Some(_)
@@ -454,7 +454,7 @@ octocat/demo:
           or:
             release.draft: false
             release.prerelease: false
-    run: echo stable
+    sh: echo stable
 
   - name: scoped-release
     events:
@@ -464,13 +464,13 @@ octocat/demo:
       release.released:
     when:
       release.draft: false
-    run: echo scoped
+    sh: echo scoped
 
   - name: direct-release
     events:
       release.published:
         release.prerelease: true
-    run: echo direct
+    sh: echo direct
 "#)?
     assert cfg.repositories[0].commands.len() == 3
     assert cfg.repositories[0].commands[0].events.len() == 3
@@ -572,10 +572,21 @@ test "matching_commands keeps config order and handles many events" {
                     CommandConfig {
                         name: "first"
                         events: [EventRule.new("issues.opened"), EventRule.new("issues.reopened")]
-                        run: "a"
+                        shell: Option.Some(ShellKind.Sh)
+                        script: "a"
                     },
-                    CommandConfig { name: "second", events: [EventRule.new("push")], run: "b" },
-                    CommandConfig { name: "third", events: [EventRule.new("*")], run: "c" },
+                    CommandConfig {
+                        name: "second"
+                        events: [EventRule.new("push")]
+                        shell: Option.Some(ShellKind.Sh)
+                        script: "b"
+                    },
+                    CommandConfig {
+                        name: "third"
+                        events: [EventRule.new("*")]
+                        shell: Option.Some(ShellKind.Sh)
+                        script: "c"
+                    },
                 ]
             },
         ],
@@ -608,28 +619,28 @@ server:
 octocat/demo:
   - name: deploy
     event: push
-    run: ./deploy.sh
+    sh: ./deploy.sh
 
   - name: triage
     event: issues.opened
-    run: ./triage.sh
+    sh: ./triage.sh
 
 my-org/group/sub:
   - name: deploy
     event: push
-    run: ./deploy-nested.sh
+    sh: ./deploy-nested.sh
     when:
       ref: refs/heads/main
 
 other-org/*:
   - name: audit
     event: "*"
-    run: ./audit.sh
+    sh: ./audit.sh
 
 octocat/*:
   - name: org-audit
     event: push
-    run: ./org-audit.sh
+    sh: ./org-audit.sh
 "#)?
     assert cfg.repositories.len() == 4
     assert cfg.repositories[0].name == "octocat/demo"
@@ -674,9 +685,9 @@ octocat/*:
     let issue_payload = r#"{"action":"opened","repository":{"full_name":"octocat/demo"}}"#
     assert matched_names(cfg, "octocat/demo", "issues", "opened", issue_payload) == "triage"
 
-    assert config_error_of("octocat/demo:\n  - name: x\n    event: push\n    run: x\nOctocat/Demo:\n  - name: y\n    event: push\n    run: y\n").contains("duplicate repository 'Octocat/Demo'")
+    assert config_error_of("octocat/demo:\n  - name: x\n    event: push\n    sh: x\nOctocat/Demo:\n  - name: y\n    event: push\n    sh: y\n").contains("duplicate repository 'Octocat/Demo'")
     assert config_error_of("octocat/demo: {}\n").contains("must map to a list of command mappings")
-    assert config_error_of("octocat/demo:\n  - name: same\n    event: push\n    run: x\n  - name: same\n    event: push\n    run: y\n").contains("duplicate command name 'same' in repository 'octocat/demo'")
+    assert config_error_of("octocat/demo:\n  - name: same\n    event: push\n    sh: x\n  - name: same\n    event: push\n    sh: y\n").contains("duplicate command name 'same' in repository 'octocat/demo'")
 }
 
 test "hosts parse to host-order IPv4 integers" {

@@ -93,7 +93,8 @@ test "shell runner executes matching commands with event metadata" {
                         CommandConfig {
                             name: "inspect"
                             events: [EventRule.new("issues.opened"), EventRule.new("issues.reopened")]
-                            run: r#"printf '%s|%s|%s|%s|%s' "$HOOKD_EVENT" "$HOOKD_EVENT_NAME" "$HOOKD_ACTION" "$HOOKD_REPOSITORY" "$HOOKD_SENDER""#
+                            shell: Option.Some(ShellKind.Sh)
+                            script: r#"printf '%s|%s|%s|%s|%s' "$HOOKD_EVENT" "$HOOKD_EVENT_NAME" "$HOOKD_ACTION" "$HOOKD_REPOSITORY" "$HOOKD_SENDER""#
                         },
                     ]
                 },
@@ -154,17 +155,20 @@ test "shell runner exposes payload path, reports failures and enforces timeout" 
                         CommandConfig {
                             name: "payload"
                             events: [EventRule.new("push")]
-                            run: r#"cat "$HOOKD_PAYLOAD_PATH"; printf '|%s|%s' "$HOOKD_REF" "$HOOKD_PAYLOAD_PATH""#
+                            shell: Option.Some(ShellKind.Sh)
+                            script: r#"cat "$HOOKD_PAYLOAD_PATH"; printf '|%s|%s' "$HOOKD_REF" "$HOOKD_PAYLOAD_PATH""#
                         },
                         CommandConfig {
                             name: "fails"
                             events: [EventRule.new("push")]
-                            run: "echo oops >&2; exit 7"
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "echo oops >&2; exit 7"
                         },
                         CommandConfig {
                             name: "slow"
                             events: [EventRule.new("push")]
-                            run: "sleep 5"
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "sleep 5"
                             timeout_secs: 1
                         },
                     ]
@@ -214,7 +218,8 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
                         CommandConfig {
                             name: "greet"
                             events: [EventRule.new("issues.opened")]
-                            run: r#"printf 'hello %s' "$HOOKD_REPOSITORY""#
+                            shell: Option.Some(ShellKind.Sh)
+                            script: r#"printf 'hello %s' "$HOOKD_REPOSITORY""#
                         },
                     ]
                 },
@@ -288,7 +293,8 @@ test "webhook handler applies payload filters" {
                         CommandConfig {
                             name: "tag-only"
                             events: [EventRule.new("create")]
-                            run: r#"printf '%s' "$HOOKD_REF""#
+                            shell: Option.Some(ShellKind.Sh)
+                            script: r#"printf '%s' "$HOOKD_REF""#
                             when: Option.Some(Condition.Field { path: "ref_type", values: ["tag"] })
                         },
                     ]

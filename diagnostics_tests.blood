@@ -28,7 +28,7 @@ test "config diagnostics carry code, location, path and suggestion" {
 octocat/demo:
   - name: deploy
     event: push
-    run: echo hi
+    sh: echo hi
 "#)
     assert unknown.code == ErrorCode.CfgUnknownKey
     assert unknown.line == 2u64
@@ -43,7 +43,7 @@ octocat/demo:
 octocat/demo:
   - name: deploy
     events: [push, Bad.Event]
-    run: echo hi
+    sh: echo hi
 "#)
     assert pattern.code == ErrorCode.CfgInvalidValue
     assert pattern.line == 5u64
@@ -57,10 +57,10 @@ octocat/demo:
 octocat/demo:
   - name: deploy
     event: push
-    run: echo one
+    sh: echo one
   - name: deploy
     event: issues
-    run: echo two
+    sh: echo two
 "#)
     assert duplicate.code == ErrorCode.CfgDuplicate
     assert duplicate.line == 7u64
@@ -75,13 +75,13 @@ octocat/demo:
 "#)
     assert missing.code == ErrorCode.CfgMissingField
     assert missing.line == 4u64
-    assert missing.message.contains("must define 'run'")
-    assert missing.hint.contains("run:")
+    assert missing.message.contains("must define one of 'sh', 'cmd', 'ps' or 'quadlet'")
+    assert missing.hint.contains("sh:")
 
     let old_key = config_diagnostic(r#"commands:
   - name: deploy
     event: push
-    run: echo hi
+    sh: echo hi
 "#)
     assert old_key.code == ErrorCode.CfgUnsupportedSyntax
     assert old_key.line == 1u64
@@ -93,7 +93,7 @@ octocat/demo:
 not-a-repository:
   - name: deploy
     event: push
-    run: echo hi
+    sh: echo hi
 "#)
     assert bad_repo.code == ErrorCode.CfgUnknownKey
     assert bad_repo.line == 3u64
@@ -104,7 +104,7 @@ not-a-repository:
 octocat/demo:
   - name: deploy
     event: push
-    run: |
+    sh: |
       echo one
       echo two
   - name: deploy2
@@ -139,15 +139,15 @@ test "conflict diagnostics point at the conflicting option" {
 octocat/demo:
   - name: deploy
     event: push
-    run: echo hi
+    sh: echo hi
     quadlet:
       pod: |
         [Pod]
 "#)
     assert run_quad.code == ErrorCode.CfgConflict
     assert run_quad.line == 6u64
-    assert run_quad.trace == "octocat/demo[0].run"
-    assert run_quad.hint.contains("keep either 'run:'")
+    assert run_quad.trace == "octocat/demo[0].sh"
+    assert run_quad.hint.contains("keep either a shell script")
     assert run_quad.hint.contains("'quadlet:'")
 
     let run_quadlet_option = config_diagnostic(r#"server:
@@ -155,13 +155,13 @@ octocat/demo:
 octocat/demo:
   - name: deploy
     event: push
-    run: echo hi
+    sh: echo hi
     file: ./demo.container
 "#)
     assert run_quadlet_option.code == ErrorCode.CfgConflict
     assert run_quadlet_option.line == 7u64
     assert run_quadlet_option.trace == "octocat/demo[0].file"
-    assert run_quadlet_option.hint.contains("remove 'run:'")
+    assert run_quadlet_option.hint.contains("remove 'sh:'")
 
     let file_and_type = config_diagnostic(r#"server:
   port: 8787
@@ -203,7 +203,7 @@ test "yaml syntax diagnostics carry code, line, column and hint" {
     assert syntax.message.contains("YAML error")
     assert syntax.hint.contains("brackets")
 
-    let duplicate = config_diagnostic("server:\n  port: 1\n  port: 2\noctocat/demo:\n  - run: x\n    event: push\n")
+    let duplicate = config_diagnostic("server:\n  port: 1\n  port: 2\noctocat/demo:\n  - sh: x\n    event: push\n")
     assert duplicate.code == ErrorCode.YamlDuplicateKey
     assert duplicate.message.contains("YAML error")
     assert duplicate.hint.contains("duplicate key")

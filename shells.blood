@@ -1,0 +1,127 @@
+namespace hookd
+
+/// Shell interpreter selected by a command's `sh:`, `cmd:` or `ps:` key.
+@derive(Copy, std.Eq, std.Show)
+pub enum ShellKind {
+    Sh,
+    Cmd,
+    Ps,
+}
+
+pub fn ShellKind.yaml_key(kind: ShellKind) -> str {
+    match kind {
+        .Sh => "sh",
+        .Cmd => "cmd",
+        .Ps => "ps",
+    }
+}
+
+/// Finds a POSIX shell on Windows: Git Bash (`sh.exe`/`bash.exe` on PATH) or a standard
+/// Git for Windows installation.
+pub fn find_sh_for_windows() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which_for(.Windows, "sh", .BinaryOnly) is .Some(found) {
+        return Option.Some(found)
+    }
+    if std.sys.which_for(.Windows, "bash", .BinaryOnly) is .Some(found) {
+        return Option.Some(found)
+    }
+    let roots: Vec<str> = []
+    for name in ["ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)", "PROGRAMW6432"] {
+        if std.sys.Env.var_non_empty(name) is .Some(root) {
+            roots.push(root)
+        }
+    }
+    let candidates: Vec<str> = []
+    for root in roots {
+        candidates.push(std.path.join_in(.Windows, root, "Git\\bin\\sh.exe"))
+        candidates.push(std.path.join_in(.Windows, root, "Git\\bin\\bash.exe"))
+        candidates.push(std.path.join_in(.Windows, root, "Git\\usr\\bin\\sh.exe"))
+        candidates.push(std.path.join_in(.Windows, root, "Git\\usr\\bin\\bash.exe"))
+    }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+        candidates.push(std.path.join_in(.Windows, local, "Programs\\Git\\bin\\sh.exe"))
+        candidates.push(std.path.join_in(.Windows, local, "Programs\\Git\\bin\\bash.exe"))
+        candidates.push(std.path.join_in(.Windows, local, "Programs\\Git\\usr\\bin\\sh.exe"))
+        candidates.push(std.path.join_in(.Windows, local, "Programs\\Git\\usr\\bin\\bash.exe"))
+    }
+    for candidate in candidates {
+        if std.sys.Fs.exists(candidate) ?? false {
+            return Option.Some(candidate.clone())
+        }
+    }
+    Option.None
+}
+
+/// Finds Windows PowerShell (`powershell.exe`) or PowerShell (`pwsh.exe`) on Windows.
+pub fn find_powershell_for_windows() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which_for(.Windows, "powershell", .BinaryOnly) is .Some(found) {
+        return Option.Some(found)
+    }
+    if std.sys.which_for(.Windows, "pwsh", .BinaryOnly) is .Some(found) {
+        return Option.Some(found)
+    }
+    let root: str = match std.sys.Env.var_non_empty("SystemRoot") {
+        .Some(value) => value,
+        .None => match std.sys.Env.var_non_empty("SYSTEMROOT") {
+            .Some(value) => value,
+            .None => "C:\\Windows",
+        },
+    }
+    let candidate: str = std.path.join_in(.Windows, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    if std.sys.Fs.exists(candidate) ?? false {
+        Option.Some(candidate)
+    } else {
+        Option.None
+    }
+}
+
+/// Builds the host command for a shell script, or returns `None` when that shell is not
+/// supported/available on this platform.
+pub fn build_shell_command(
+    kind: ShellKind, script: str,
+) -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    let on_windows: bool = std.os.target() is .Windows
+    match kind {
+        .Sh => {
+            if on_windows {
+                match find_sh_for_windows() {
+                    .Some(exe) => {
+                        let command: std.sys.Command = std.sys.command(exe)
+                        std.sys.arg(mut command, "-c")
+                        std.sys.arg(mut command, "--")
+                        std.sys.arg(mut command, script)
+                        Option.Some(command)
+                    },
+                    .None => Option.None,
+                }
+            } else {
+                Option.Some(std.sys.shell_command_for(.Posix, script))
+            }
+        },
+        .Cmd => {
+            if on_windows {
+                Option.Some(std.sys.shell_command_for(.Windows, script))
+            } else {
+                Option.None
+            }
+        },
+        .Ps => {
+            if on_windows {
+                match find_powershell_for_windows() {
+                    .Some(exe) => {
+                        let command: std.sys.Command = std.sys.command(exe)
+                        std.sys.arg(mut command, "-NoLogo")
+                        std.sys.arg(mut command, "-NoProfile")
+                        std.sys.arg(mut command, "-NonInteractive")
+                        std.sys.arg(mut command, "-Command")
+                        std.sys.arg(mut command, script)
+                        Option.Some(command)
+                    },
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        },
+    }
+}

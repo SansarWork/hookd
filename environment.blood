@@ -22,6 +22,11 @@ pub struct RuntimeSupport {
     pub systemd_user: SystemdState = SystemdState.Absent
     pub systemd_system_detail: str = ""
     pub systemd_user_detail: str = ""
+    pub sh_available: bool = false
+    pub cmd_available: bool = false
+    pub ps_available: bool = false
+    pub sh_detail: str = ""
+    pub ps_detail: str = ""
 }
 
 /// Environment validation attached to config parsing.
@@ -137,28 +142,150 @@ pub fn probe_systemd(user: bool) -> SystemdProbe needs { std.sys.Process } {
     }
 }
 
-/// Detects the current OS and systemd manager availability. Non-Linux targets never spawn
-/// `systemctl`.
-pub fn detect_runtime_support() -> RuntimeSupport needs { std.sys.Process } {
+/// Detects the current OS and shell availability; only probes systemd when `check_systemd` is
+/// true (a config contains Quadlet commands).
+pub fn detect_runtime_support_for(check_systemd: bool) -> RuntimeSupport needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let os: std.os.Os = std.os.target()
-    if os != std.os.Os.Linux {
-        let detail: str = "systemd is only available on Linux"
-        return RuntimeSupport {
-            os,
-            systemd_system: SystemdState.Absent,
-            systemd_user: SystemdState.Absent,
-            systemd_system_detail: detail.clone(),
-            systemd_user_detail: detail,
+    let system_state: SystemdState = SystemdState.Absent
+    let user_state: SystemdState = SystemdState.Absent
+    let system_detail: str = ""
+    let user_detail: str = ""
+    if os == std.os.Os.Linux && check_systemd {
+        let system: SystemdProbe = probe_systemd(false)
+        let user: SystemdProbe = probe_systemd(true)
+        system_state = system.state
+        user_state = user.state
+        system_detail = system.detail
+        user_detail = user.detail
+    } else if os != std.os.Os.Linux {
+        system_detail = "systemd is only available on Linux"
+        user_detail = "systemd is only available on Linux"
+    }
+
+    let sh_available: bool = false
+    let cmd_available: bool = false
+    let ps_available: bool = false
+    let sh_detail: str = ""
+    let ps_detail: str = ""
+    if os == std.os.Os.Linux || os == std.os.Os.MacOs {
+        sh_available = true
+    } else if os == std.os.Os.Windows {
+        cmd_available = true
+        if find_sh_for_windows() is .Some(_) {
+            sh_available = true
+        } else {
+            sh_detail = "Git Bash (sh.exe or bash.exe) was not found in PATH or standard Git for Windows locations"
+        }
+        if find_powershell_for_windows() is .Some(_) {
+            ps_available = true
+        } else {
+            ps_detail = "Windows PowerShell (powershell.exe) or PowerShell (pwsh.exe) was not found in PATH or the standard Windows PowerShell location"
         }
     }
-    let system: SystemdProbe = probe_systemd(false)
-    let user: SystemdProbe = probe_systemd(true)
     RuntimeSupport {
         os,
-        systemd_system: system.state,
-        systemd_user: user.state,
-        systemd_system_detail: system.detail,
-        systemd_user_detail: user.detail,
+        systemd_system: system_state,
+        systemd_user: user_state,
+        systemd_system_detail: system_detail,
+        systemd_user_detail: user_detail,
+        sh_available,
+        cmd_available,
+        ps_available,
+        sh_detail,
+        ps_detail,
+    }
+}
+
+/// Returns a configuration diagnostic if the host cannot run a command's selected shell, or
+/// `None` when it can.
+pub fn shell_environment_error(
+    node: yaml.NodeId, support: RuntimeSupport, kind: ShellKind,
+) -> Option<ConfigError> {
+    let os_name: str = platform_name(support.os)
+    match kind {
+        .Sh => {
+            if support.os == std.os.Os.Wasm {
+                let err: ConfigError = cfg_error_at(
+                    node,
+                    ErrorCode.CfgUnsupportedPlatform,
+                    "'sh:' commands require a POSIX shell and process execution, which this host ($os_name) does not support",
+                    "remove the command or run hookd on Linux, macOS or Windows with Git Bash",
+                )
+                return Option.Some(err)
+            }
+            if support.os == std.os.Os.Windows {
+                if !support.sh_available {
+                    let detail: str = if support.sh_detail.len() > 0u64 {
+                        support.sh_detail
+                    } else {
+                        "Git Bash (sh.exe or bash.exe) was not found"
+                    }
+                    let err: ConfigError = cfg_error_at(
+                        node,
+                        ErrorCode.CfgShellUnavailable,
+                        "'sh:' commands on Windows require Git Bash: $detail",
+                        "install Git for Windows and add sh.exe or bash.exe to PATH, or use 'cmd:' (Windows CMD) or 'ps:' (Windows PowerShell)",
+                    )
+                    return Option.Some(err)
+                }
+            } else if !support.sh_available {
+                let err: ConfigError = cfg_error_at(
+                    node,
+                    ErrorCode.CfgShellUnavailable,
+                    "'sh:' commands require /bin/sh, which is not available on this host",
+                    "install a POSIX shell or choose a shell supported by the target platform",
+                )
+                return Option.Some(err)
+            }
+            Option.None
+        },
+        .Cmd => {
+            if support.os != std.os.Os.Windows {
+                let err: ConfigError = cfg_error_at(
+                    node,
+                    ErrorCode.CfgUnsupportedPlatform,
+                    "'cmd:' commands use Windows CMD (cmd.exe) and are only supported on Windows, but this host is $os_name",
+                    "use 'sh:' on Linux/macOS/Git Bash, or run hookd on Windows",
+                )
+                return Option.Some(err)
+            }
+            if !support.cmd_available {
+                let err: ConfigError = cfg_error_at(
+                    node,
+                    ErrorCode.CfgShellUnavailable,
+                    "'cmd:' commands require cmd.exe, which is not available on this host",
+                    "repair the Windows installation or use 'sh:' with Git Bash or 'ps:' with Windows PowerShell",
+                )
+                return Option.Some(err)
+            }
+            Option.None
+        },
+        .Ps => {
+            if support.os != std.os.Os.Windows {
+                let err: ConfigError = cfg_error_at(
+                    node,
+                    ErrorCode.CfgUnsupportedPlatform,
+                    "'ps:' commands use Windows PowerShell and are only supported on Windows, but this host is $os_name",
+                    "use 'sh:' on Linux/macOS/Git Bash, or run hookd on Windows",
+                )
+                return Option.Some(err)
+            }
+            if !support.ps_available {
+                let detail: str = if support.ps_detail.len() > 0u64 {
+                    support.ps_detail
+                } else {
+                    "Windows PowerShell (powershell.exe or pwsh.exe) was not found"
+                }
+                let err: ConfigError = cfg_error_at(
+                    node,
+                    ErrorCode.CfgShellUnavailable,
+                    "'ps:' commands require Windows PowerShell: $detail",
+                    "enable Windows PowerShell or install PowerShell, add powershell.exe or pwsh.exe to PATH, or use 'cmd:' or 'sh:' with Git Bash",
+                )
+                return Option.Some(err)
+            }
+            Option.None
+        },
     }
 }
 

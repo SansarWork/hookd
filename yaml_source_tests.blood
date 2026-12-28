@@ -57,7 +57,7 @@ octocat/demo:
       ref: "refs/tags/*"
       release.draft: false
     events: [issues.opened, issues.reopened]
-    run: |
+    sh: |
       echo one
       echo two
     quadlet:
@@ -100,9 +100,9 @@ octocat/demo:
     let events_pt = point_or_zero(src, events_val)
     assert events_pt.line == 12u64 && events_pt.col == 14u64
 
-    let run_val = child_or_root(doc, first_item, "run")
+    let run_val = child_or_root(doc, first_item, "sh")
     let run_pt = point_or_zero(src, run_val)
-    assert run_pt.line == 13u64 && run_pt.col == 10u64
+    assert run_pt.line == 13u64 && run_pt.col == 9u64
 
     let container_val = child_or_root(doc, child_or_root(doc, first_item, "quadlet"), "container")
     let container_pt = point_or_zero(src, container_val)

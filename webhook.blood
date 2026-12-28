@@ -162,12 +162,29 @@ priv fn build_env(vars: EventVars, payload_path: str) -> Vec<str> needs { std.sy
     entries
 }
 
+priv fn shell_unavailable_result(
+    name: str, started_ms: u64, status: str, message: str,
+) -> CommandResult needs { std.sys.Clock } {
+    let ended_ms: u64 = std.sys.Clock.now() / 1000000u64
+    let elapsed_ms: u64 = if ended_ms >= started_ms { ended_ms - started_ms } else { 0u64 }
+    CommandResult {
+        name: name.clone(),
+        ok: false,
+        status: status.clone(),
+        timed_out: false,
+        elapsed_ms,
+        stdout: "",
+        stderr: "",
+        message: message.clone(),
+    }
+}
+
 priv fn execute_command(
     server: ServerConfig,
     cmd: CommandConfig,
     vars: EventVars,
     payload_path: str,
-) -> CommandResult needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> CommandResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let started_ms: u64 = std.sys.Clock.now() / 1000000u64
     let cwd: str = if cmd.cwd.len() > 0u64 {
         cmd.cwd.clone()
@@ -180,7 +197,21 @@ priv fn execute_command(
         server.timeout_secs
     }
     let entries: Vec<str> = build_env(vars, payload_path)
-    let command: std.sys.Command = std.sys.shell_command(cmd.run)
+    let .Some(kind) = cmd.shell else {
+        return shell_unavailable_result(cmd.name, started_ms, "unavailable", "command has no shell script")
+    }
+    let command: std.sys.Command = match build_shell_command(kind, cmd.script) {
+        .Some(built) => built,
+        .None => {
+            let key: str = kind.yaml_key()
+            return shell_unavailable_result(
+                cmd.name,
+                started_ms,
+                "unavailable",
+                "shell '$key' is not available on this host",
+            )
+        },
+    }
     if cwd.len() > 0u64 {
         std.sys.in_dir(mut command, cwd)
     }

@@ -134,7 +134,8 @@ octocat/demo:
     assert cfg.repositories[0].commands.len() == 4
 
     let deploy = cfg.repositories[0].commands[0]
-    assert deploy.run == ""
+    assert deploy.script == ""
+    assert deploy.shell is .None
     assert deploy.quadlet is .Some(_)
     match deploy.quadlet {
         .Some(q) => {
@@ -189,7 +190,7 @@ octocat/demo:
 }
 
 test "quadlet config reports invalid shapes" {
-    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    run: x\n    quadlet:\n      name: demo\n      container: x\n").contains("must set only one of 'run' and 'quadlet'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    sh: x\n    quadlet:\n      name: demo\n      container: x\n").contains("must set only one of 'sh' and 'quadlet'")
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet: hello\n").contains("'quadlet' in command 'x' must be a mapping")
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n").contains("must define 'file' (a Quadlet file path) or an inline type key")
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      container: |\n        [Container]\n").contains("with inline 'container' content must define 'name'")
@@ -211,11 +212,11 @@ test "quadlet config reports invalid shapes" {
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      action: stop\n").contains("must be 'start' or 'restart'")
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      user: alice\n").contains("'user' in quadlet of command 'x' must be a boolean")
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      service: '../bad'\n").contains("invalid quadlet 'service'")
-    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    run: echo hi\n    file: ./demo.container\n").contains("Quadlet option 'file' cannot be combined with 'run'")
-    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    run: echo hi\n    container: |\n      [Container]\n").contains("Quadlet option 'container' cannot be combined with 'run'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    sh: echo hi\n    file: ./demo.container\n").contains("Quadlet option 'file' cannot be combined with a shell command")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    sh: echo hi\n    container: |\n      [Container]\n").contains("Quadlet option 'container' cannot be combined with a shell command")
     assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    container: |\n      [Container]\n").contains("must be nested under 'quadlet:'")
-    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    run: echo hi\n    quadlet:\n      container: |\n        [Container]\n").contains("must set only one of 'run' and 'quadlet'")
-    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    run: echo hi\n    quadlet:\n      pod: |\n        [Pod]\n").contains("must set only one of 'run' and 'quadlet'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    sh: echo hi\n    quadlet:\n      container: |\n        [Container]\n").contains("must set only one of 'sh' and 'quadlet'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    sh: echo hi\n    quadlet:\n      pod: |\n        [Pod]\n").contains("must set only one of 'sh' and 'quadlet'")
 }
 
 test "execute_quadlet writes the unit file and reports success" {
