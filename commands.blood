@@ -146,14 +146,34 @@ priv fn load_config_for(opts: Options) -> Config needs { std.sys.Fs, std.sys.Env
 }
 
 priv fn no_positionals(cmd: str, opts: Options) fails { ConfigError } {
-    if opts.positionals.len() > 0u64 {
-        fail ConfigError { message: "'$cmd' does not take positional arguments (got '${opts.positionals[0]}')" }
+    for use in opts.arg_uses {
+        if use.name == "positional" {
+            fail cli_error_from_use(
+                use, 
+                issue(ErrorCode.CliPositional, "'$cmd' does not take positional arguments (got '${use.value}')", "remove the extra argument or run 'hookd --help' for usage"))
+        }
     }
 }
 
-priv fn has_test_options(opts: Options) -> bool {
-    opts.event.len() > 0u64 || opts.action.len() > 0u64 || opts.repository.len() > 0u64
-        || opts.payload.len() > 0u64 || opts.delivery.len() > 0u64 || opts.dry_run
+priv fn reject_disallowed(cmd: str, opts: Options, allowed: [str]) fails { ConfigError } {
+    match first_disallowed_arg(opts, allowed) {
+        .Some(use) => {
+            let positional: bool = use.name == "positional"
+            let message: str = if positional {
+                "'$cmd' does not take positional arguments (got '${use.value}')"
+            } else {
+                "'$cmd' does not accept ${use.name}"
+            }
+            let code: ErrorCode = if positional { ErrorCode.CliPositional } else { ErrorCode.CliDisallowedOption }
+            let hint: str = if positional {
+                "remove the extra argument or run 'hookd --help' for usage"
+            } else {
+                disallowed_option_hint(allowed)
+            }
+            fail cli_error_from_use(use, issue(code, message, hint))
+        },
+        .None => {},
+    }
 }
 
 priv fn has_serve_options(opts: Options) -> bool {
@@ -162,17 +182,20 @@ priv fn has_serve_options(opts: Options) -> bool {
 }
 
 priv fn prepare_serve_config(opts: Options) -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
-    no_positionals("serve", opts)?
-    if has_test_options(opts) {
-        fail ConfigError { message: "'serve' does not accept --event, --action, --repository, --payload, --delivery or --dry-run" }
-    }
-    if opts.force {
-        fail ConfigError { message: "'serve' does not accept --force" }
-    }
+    reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--secret", "--secret-env"])?
     let cfg: Config = load_config_for(opts)?
     if opts.host.len() > 0u64 {
         let host: str = opts.host.trim()
-        let _ = parse_host(host)?
+        let parsed_ok: bool = try {
+            let _ = parse_host(host)?
+            true
+        } catch {
+            ConfigError { message, hint, .. } => {
+                let err: ConfigError = cli_error_for_option(opts,  "--host", issue(ErrorCode.CliInvalidValue, message, hint))
+                fail err
+            },
+        }
+        let _ = parsed_ok
         cfg.server.host = host
     }
     if opts.port is .Some(port) {
@@ -181,12 +204,29 @@ priv fn prepare_serve_config(opts: Options) -> Config needs { std.sys.Env, std.s
     if opts.path.len() > 0u64 {
         let path: str = opts.path.trim()
         if !valid_route_path(path) {
-            fail ConfigError { message: "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'" }
+            let err: ConfigError = cli_error_for_option(
+                opts, 
+                "--path", 
+                issue(ErrorCode.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example /webhook"))
+            fail err
         }
         cfg.server.path = path
     }
     if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
-        fail ConfigError { message: "use only one of --secret and --secret-env" }
+        let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
+        let env_use: Option<ArgUse> = arg_use_by_name(opts, "--secret-env")
+        let picked: Option<ArgUse> = match (secret_use, env_use) {
+            (.Some(a), .Some(b)) => if a.position >= b.position { Option.Some(a) } else { Option.Some(b) },
+            (.Some(a), .None) => Option.Some(a),
+            (.None, .Some(b)) => Option.Some(b),
+            (.None, .None) => Option.None,
+        }
+        let message: str = "use only one of --secret and --secret-env"
+        let hint: str = "pass either --secret SECRET or --secret-env VAR, not both"
+        match picked {
+            .Some(use) => fail cli_error_from_use(use, issue(ErrorCode.CliConflict, message, hint)),
+            .None => fail cfg_error(ErrorCode.CliConflict, message, hint),
+        }
     }
     if opts.secret is .Some(secret) {
         cfg.server.secret = secret.clone()
@@ -201,14 +241,13 @@ priv fn prepare_serve_config(opts: Options) -> Config needs { std.sys.Env, std.s
     cfg.server.secret_env = ""
     cfg
 }
-
 /// Runs the `serve` subcommand.
 pub fn cmd_serve(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     let cfg: Config = try {
         prepare_serve_config(opts)?
     } catch {
-        ConfigError { message } => {
-            say_error(message)
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             return 1u8
         },
     }
@@ -219,17 +258,14 @@ pub fn cmd_serve(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } 
 pub fn cmd_check(opts: Options) -> u8 needs { std.sys.Host } {
     let path: str = config_path(opts.config)
     try {
-        no_positionals("check", opts)?
-        if has_test_options(opts) || has_serve_options(opts) || opts.force {
-            fail ConfigError { message: "'check' only accepts --config and --help" }
-        }
+        reject_disallowed("check", opts, ["--config"])?
         let cfg: Config = load_config_file(path)?
         let addr: str = "http://${cfg.server.host}:${cfg.server.port}${cfg.server.path}"
         say("ok: $path is valid (${command_count(cfg)} command(s) in ${cfg.repositories.len()} repository scope(s), $addr)\n")
         0u8
     } catch {
-        ConfigError { message } => {
-            say_error(message)
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             1u8
         },
     }
@@ -239,10 +275,7 @@ pub fn cmd_check(opts: Options) -> u8 needs { std.sys.Host } {
 pub fn cmd_list(opts: Options) -> u8 needs { std.sys.Host } {
     let path: str = config_path(opts.config)
     try {
-        no_positionals("list", opts)?
-        if has_test_options(opts) || has_serve_options(opts) || opts.force {
-            fail ConfigError { message: "'list' only accepts --config and --help" }
-        }
+        reject_disallowed("list", opts, ["--config"])?
         let cfg: Config = load_config_file(path)?
         let addr: str = "http://${cfg.server.host}:${cfg.server.port}${cfg.server.path}"
         say("config: $path\n")
@@ -288,8 +321,8 @@ pub fn cmd_list(opts: Options) -> u8 needs { std.sys.Host } {
         }
         0u8
     } catch {
-        ConfigError { message } => {
-            say_error(message)
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             1u8
         },
     }
@@ -298,32 +331,49 @@ pub fn cmd_list(opts: Options) -> u8 needs { std.sys.Host } {
 /// Runs the `init` subcommand.
 pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
     try {
-        if has_test_options(opts) || has_serve_options(opts) {
-            fail ConfigError { message: "'init' only accepts [PATH], --force, --config and --help" }
+        reject_disallowed("init", opts, ["--config", "--force", "positional"])?
+        let positionals: Vec<ArgUse> = positional_uses(opts)
+        if positionals.len() > 1u64 {
+            let extra: ArgUse = positionals[1].clone()
+            fail cli_error_from_use(
+                extra, 
+                issue(ErrorCode.CliPositional, "'init' takes at most one path (got '${extra.value}')", "pass a single output path or omit it to use hookd.yaml"))
         }
-        if opts.positionals.len() > 1u64 {
-            fail ConfigError { message: "'init' takes at most one path" }
-        }
-        let target: str = if opts.positionals.len() == 1u64 {
-            opts.positionals[0].clone()
+        let target: str = if positionals.len() == 1u64 {
+            positionals[0].value.clone()
         } else {
             config_path(opts.config)
         }
         let exists: bool = std.sys.Fs.exists(target) ?? false
         if exists && !opts.force {
-            fail ConfigError { message: "'$target' already exists (use --force to overwrite)" }
+            let message: str = "'$target' already exists (use --force to overwrite)"
+            let hint: str = "pass --force to overwrite it or choose another path"
+            let err: ConfigError = if positionals.len() == 1u64 {
+                cli_error_from_use(positionals[0].clone(), issue(ErrorCode.IoAlreadyExists, message, hint))
+            } else {
+                cli_error_at(0u64,  "", issue(ErrorCode.IoAlreadyExists, message, hint))
+            }
+            fail err
         }
         try {
             std.sys.write_text(target, EXAMPLE_CONFIG)?
         } catch {
-            std.sys.IoError { kind, path } => fail ConfigError { message: "cannot write '$target': ${std.sys.IoKind.message(kind)}: $path" },
+            std.sys.IoError { kind, path } => {
+                let err: ConfigError = ConfigError {
+                    message: "cannot write '$target': ${std.sys.IoKind.message(kind)}: $path",
+                    code: ErrorCode.IoFile,
+                    hint: "check the target directory and its permissions, or choose another path",
+                    file: target.clone(),
+                }
+                fail err
+            },
         }
         say("wrote $target\n")
         say("next: edit the repository sections, then run 'hookd check --config $target'\n")
         0u8
     } catch {
-        ConfigError { message } => {
-            say_error(message)
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             1u8
         },
     }
@@ -337,19 +387,49 @@ priv fn read_test_payload(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
         let bytes = try {
             std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         } catch {
-            std.sys.IoError { kind, path: p } => fail ConfigError { message: "cannot read stdin: ${std.sys.IoKind.message(kind)}: $p" },
+            std.sys.IoError { kind, path: p } => {
+                let err: ConfigError = ConfigError {
+                    message: "cannot read stdin: ${std.sys.IoKind.message(kind)}: $p",
+                    code: ErrorCode.IoFile,
+                    hint: "check standard input, or pass --payload PATH with a JSON file",
+                }
+                fail err
+            },
         }
         try {
             std.bytes.to_str(bytes.view_of())?
         } catch {
-            std.Malformed { .. } => fail ConfigError { message: "stdin is not valid UTF-8" },
+            std.Malformed { .. } => {
+                let err: ConfigError = ConfigError {
+                    message: "stdin is not valid UTF-8",
+                    code: ErrorCode.IoEncoding,
+                    hint: "send UTF-8 JSON on standard input",
+                }
+                fail err
+            },
         }
     } else {
         try {
             std.sys.Fs.read_text(path)?
         } catch {
-            std.sys.IoError { kind, path: p } => fail ConfigError { message: "cannot read payload '$path': ${std.sys.IoKind.message(kind)}: $p" },
-            std.Malformed { .. } => fail ConfigError { message: "payload '$path' is not valid UTF-8" },
+            std.sys.IoError { kind, path: p } => {
+                let err: ConfigError = ConfigError {
+                    message: "cannot read payload '$path': ${std.sys.IoKind.message(kind)}: $p",
+                    code: ErrorCode.IoFile,
+                    hint: "check that the payload file exists and is readable",
+                    file: path.clone(),
+                }
+                fail err
+            },
+            std.Malformed { .. } => {
+                let err: ConfigError = ConfigError {
+                    message: "payload '$path' is not valid UTF-8",
+                    code: ErrorCode.IoEncoding,
+                    hint: "save the payload as UTF-8 JSON",
+                    file: path.clone(),
+                }
+                fail err
+            },
         }
     }
 }
@@ -365,14 +445,22 @@ priv fn print_block(label: str, text: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn parse_test_event(event: str, action_flag: str) -> (str, Option<str>) fails { ConfigError } {
+priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, Option<str>) fails { ConfigError } {
     let parts: Vec<str> = event.split(".")
     if parts.len() > 2u64 {
-        fail ConfigError { message: "invalid --event '$event': use EVENT or EVENT.ACTION, e.g. issues or issues.opened" }
+        let err: ConfigError = cli_error_for_option(
+            opts, 
+            "--event", 
+            issue(ErrorCode.CliInvalidValue, "invalid --event '$event': use EVENT or EVENT.ACTION, e.g. issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened"))
+        fail err
     }
     let name: str = parts[0].clone()
     if name.len() == 0u64 || !valid_event_pattern(event) || event.contains("*") {
-        fail ConfigError { message: "invalid --event '$event': use a concrete event like push, issues or issues.opened" }
+        let err: ConfigError = cli_error_for_option(
+            opts, 
+            "--event", 
+            issue(ErrorCode.CliInvalidValue, "invalid --event '$event': use a concrete event like push, issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened (wildcards are not allowed here)"))
+        fail err
     }
     let explicit_action: Option<str> = match parts.len() {
         2u64 => Option.Some(parts[1].clone()),
@@ -381,7 +469,11 @@ priv fn parse_test_event(event: str, action_flag: str) -> (str, Option<str>) fai
     let final_action: Option<str> = if action_flag.len() > 0u64 {
         let probe: str = "event.${action_flag}"
         if !valid_event_pattern(probe) || action_flag.contains(".") || action_flag.contains("*") {
-            fail ConfigError { message: "invalid --action '${action_flag}': use lowercase letters, digits and '_'" }
+            let err: ConfigError = cli_error_for_option(
+                opts, 
+                "--action", 
+                issue(ErrorCode.CliInvalidValue, "invalid --action '${action_flag}': use lowercase letters, digits and '_'", "pass an event action such as opened or published"))
+            fail err
         }
         Option.Some(action_flag.clone())
     } else {
@@ -394,22 +486,22 @@ priv fn parse_test_event(event: str, action_flag: str) -> (str, Option<str>) fai
 pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     defer Telemetry.flush()
     try {
-        no_positionals("test", opts)?
-        if has_serve_options(opts) {
-            fail ConfigError { message: "'test' does not accept --host, --port, --path, --secret or --secret-env" }
-        }
-        if opts.force {
-            fail ConfigError { message: "'test' does not accept --force" }
-        }
+        reject_disallowed("test", opts, ["--config", "--event", "--action", "--repository", "--payload", "--delivery", "--dry-run"])?
         if opts.event.len() == 0u64 {
-            fail ConfigError { message: "'test' requires --event EVENT (e.g. --event issues.opened)" }
+            let err: ConfigError = cli_error_for_command(
+                opts, 
+                "test", 
+                issue(ErrorCode.CliMissingRequired, "'test' requires --event EVENT (e.g. --event issues.opened)", "pass --event with a GitHub event name, for example --event issues.opened"))
+            fail err
         }
         let cfg: Config = load_config_for(opts)?
-        let (event_name, explicit_action) = parse_test_event(opts.event, opts.action)?
+        let (event_name, explicit_action) = parse_test_event(opts.event, opts.action, opts)?
         if opts.repository.len() > 0u64 && !valid_repository_name(opts.repository.trim()) {
-            fail ConfigError {
-                message: "invalid --repository '${opts.repository}': use a fully qualified name like octocat/hello-world (wildcards are not allowed here)",
-            }
+            let err: ConfigError = cli_error_for_option(
+                opts, 
+                "--repository", 
+                issue(ErrorCode.CliInvalidValue, "invalid --repository '${opts.repository}': use a fully qualified name like octocat/hello-world (wildcards are not allowed here)", "pass a repository name with at least two '/'-separated parts, for example octocat/hello-world"))
+            fail err
         }
         let payload: str = read_test_payload(opts.payload)?
         let fields: PayloadFields = parse_payload(payload)
@@ -507,8 +599,8 @@ pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
             0u8
         }
     } catch {
-        ConfigError { message } => {
-            say_error(message)
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             2u8
         },
     }

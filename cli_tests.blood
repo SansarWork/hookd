@@ -28,6 +28,7 @@ test "cli defaults describe an empty invocation" {
     assert !opts.help
     assert !opts.version
     assert opts.positionals.len() == 0
+    assert opts.arg_uses.len() == 0
 }
 
 test "cli parses serve options in short and inline forms" {
@@ -53,6 +54,13 @@ test "cli parses serve options in short and inline forms" {
     assert env_secret.secret_env == "SECRET"
     assert env_secret.port == Option.Some(65535u16)
     assert env_secret.secret is .None
+
+    let port_use = arg_use_by_name(opts, "--port") ?? ArgUse { name: "" }
+    assert port_use.position == 5u64
+    assert port_use.value == "9000"
+    let command_use = arg_use_by_name(opts, "command") ?? ArgUse { name: "" }
+    assert command_use.position == 3u64
+    assert command_use.value == "serve"
 }
 
 test "cli parses test options and aliases" {
@@ -75,6 +83,9 @@ test "cli parses test options and aliases" {
     assert opts.delivery == "d-1"
     assert opts.dry_run
     assert !opts.force
+    let repo_use = arg_use_by_name(opts, "--repository") ?? ArgUse { name: "" }
+    assert repo_use.position == 7u64
+    assert repo_use.value == "octocat/hello-world"
 
     let stdin_payload = parse_args(["trigger", "--event", "push", "--payload", "-"])?
     assert stdin_payload.command == "trigger"

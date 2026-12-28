@@ -19,6 +19,7 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
   raw JSON payload to a temporary file named by `HOOKD_PAYLOAD_PATH`.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Configured with YAML in `hookd.yaml` (or `hookd.yml`).
+- Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
 - Exports OpenTelemetry traces over OTLP/HTTP when standard `OTEL_*` environment variables are set.
 
 ## Build
@@ -517,7 +518,74 @@ cat issue.json | ./hookd test --event issues --payload -
 - `--dry-run`: prints matching commands and their effective settings without running them.
 
 `test` exits `0` when every matched command succeeded (or nothing matched), `1` when a command
-failed, and `2` for usage/config errors.
+failed, and `2` for usage or configuration errors (which print a `HOOKD-*` diagnostic to stderr).
+
+## Diagnostics and error codes
+
+Config and command-line validation errors are printed to standard error in a consistent
+multi-line form with:
+
+- an **error code** in square brackets (`[HOOKD-...]`), backed by the `ErrorCode` enum in
+  `diagnostics.blood`;
+- a **trace to the offending place**:
+  - configuration errors: `file:line:column` plus the YAML key path in parentheses, for example
+    `hookd.yaml:12:5 (server.port)` or `hookd.yaml:42:7 (octocat/hello-world[0].quadlet)`;
+  - CLI errors: the 1-based argument position after the program name (argument 1 is the first
+    subcommand or option), for example `argument 3 ('abc')`;
+- the **problem** in plain language;
+- a **hint** with a suggested fix whenever one applies (typos get a nearest-match suggestion).
+
+```text
+hookd: error [HOOKD-CFG002] hookd.yaml:2:3 (server.prot)
+  unknown key 'prot' in server
+  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes
+
+hookd: error [HOOKD-CLI003] at argument 3 ('abc')
+  invalid --port value 'abc': expected an integer 1..65535
+  hint: use an integer from 1 to 65535, for example --port 8787
+```
+
+### Error code reference
+
+#### Configuration and YAML
+
+| Code | Meaning |
+| --- | --- |
+| `HOOKD-CFG000` | Generic configuration error fallback (should not normally appear). |
+| `HOOKD-CFG001` | Wrong YAML shape or type: expected a mapping, list, string, boolean or integer. |
+| `HOOKD-CFG002` | Unknown key; for mistyped keys the hint suggests the nearest valid key, and top-level keys suggest repository names like `octocat/hello-world`. |
+| `HOOKD-CFG003` | Missing required section, field or choice: repository sections, `event`/`events`, `run`/`quadlet`, or a Quadlet `name`. |
+| `HOOKD-CFG004` | Duplicate repository scope (case-insensitive) or duplicate command name within a repository section. |
+| `HOOKD-CFG005` | Invalid value or format: host, port, path, event pattern, filter path, repository key, Quadlet name/extension/service/action, and similar. |
+| `HOOKD-CFG006` | Conflicting fields: `event` with `events`, `run` with `quadlet`, `secret` with `secret_env`, `file` with a type key, or multiple Quadlet type keys. |
+| `HOOKD-CFG007` | Removed or unsupported syntax: top-level `commands:`. |
+| `HOOKD-CFG008` | Empty required value, list, pattern, name or Quadlet content. |
+| `HOOKD-CFG009` | Environment variable named by `server.secret_env` is missing or empty at startup. |
+| `HOOKD-CFG010` | Cannot determine the home directory for user Quadlets; set `XDG_CONFIG_HOME`/`HOME` or `quadlet.dir`. |
+| `HOOKD-YAML001` | YAML syntax error (indentation, quotes, brackets, directives, trailing content, and so on) with the parser's line and column. |
+| `HOOKD-YAML002` | Invalid UTF-8 encountered while parsing YAML. |
+| `HOOKD-YAML003` | Duplicate YAML key; remove or rename it. |
+| `HOOKD-YAML004` | Undefined YAML alias; define the anchor with `&name` before `*name`. |
+| `HOOKD-YAML005` | Multiple YAML documents in one config file. |
+| `HOOKD-YAML006` | YAML size/complexity limit exceeded (depth, node count, aliases, decoded/input size, or implicit key length). |
+| `HOOKD-IO001` | Cannot read or write a file: config file, payload file, stdin, or `init` output; includes the path. |
+| `HOOKD-IO002` | Config, payload or stdin is not valid UTF-8. |
+| `HOOKD-IO003` | `hookd init` target already exists and `--force` was not given. |
+
+#### Command line
+
+| Code | Meaning |
+| --- | --- |
+| `HOOKD-CLI001` | Option requires a value (for example `--port` at the end of the command line). |
+| `HOOKD-CLI002` | Option requires a non-empty value. |
+| `HOOKD-CLI003` | Invalid option value: port number, host, route path, concrete event, action or repository name. |
+| `HOOKD-CLI004` | Unknown option; the hint suggests the nearest valid option when close enough. |
+| `HOOKD-CLI005` | Unknown command; suggests a close command name when applicable. |
+| `HOOKD-CLI006` | Option is not accepted by the selected subcommand; the hint lists valid options for it. |
+| `HOOKD-CLI007` | Positional argument error: extra path or positional argument given where none is accepted. |
+| `HOOKD-CLI008` | Conflicting options, such as `--secret` together with `--secret-env`. |
+| `HOOKD-CLI009` | Missing required option, such as `--event` for `hookd test`. |
+| `HOOKD-CLI010` | Unexpected empty command-line argument. |
 
 ## HTTP behavior
 
@@ -605,6 +673,8 @@ tracing without stopping the server.
 - `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.
+- `diagnostics.blood` — diagnostic struct, rendering, error code suggestions and typo matching.
+- `yaml_source.blood` — maps YAML nodes to source line/column and key-path traces.
 - `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
   layer, environment and temp payload file handling.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
@@ -612,10 +682,11 @@ tracing without stopping the server.
 - `server.blood` — `http.App` layer, webhook handler, HTTP responses, serve lifecycle.
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, span recording, OTLP flushing, and
   the `Telemetry` service (`Auto` / `Disabled` layers).
-- `cli_tests.blood`, `config_tests.blood`, `webhook_tests.blood`, `telemetry_tests.blood`,
-  `quadlet_tests.blood` — tests covering CLI parsing, config validation, matching, signatures,
-  payload parsing, shell execution, telemetry environment settings, Quadlet naming/execution,
-  and the HTTP handler through in-memory calls.
+- `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
+  `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood` — tests covering CLI
+  parsing, config validation, diagnostics and source locations, matching, signatures, payload
+  parsing, shell execution, telemetry environment settings, Quadlet naming/execution, and the
+  HTTP handler through in-memory calls.
 
 ## Notes and limits
 

@@ -37,10 +37,22 @@ pub fn resolve_secret(server: ServerConfig, override: Option<str>) -> str needs 
     }
     if server.secret_env.len() > 0u64 {
         let .Some(value) = std.sys.Env.var(server.secret_env) else {
-            fail ConfigError { message: "environment variable ${server.secret_env} (server.secret_env) is not set" }
+            let err: ConfigError = ConfigError {
+                message: "environment variable ${server.secret_env} (server.secret_env) is not set",
+                code: ErrorCode.CfgMissingEnv,
+                hint: "export ${server.secret_env} or set server.secret directly in the config",
+                trace: "server.secret_env",
+            }
+            fail err
         }
         if value.len() == 0u64 {
-            fail ConfigError { message: "environment variable ${server.secret_env} (server.secret_env) is empty" }
+            let err: ConfigError = ConfigError {
+                message: "environment variable ${server.secret_env} (server.secret_env) is empty",
+                code: ErrorCode.CfgMissingEnv,
+                hint: "set a non-empty secret in ${server.secret_env} or set server.secret in the config",
+                trace: "server.secret_env",
+            }
+            fail err
         }
         return value
     }
@@ -215,8 +227,8 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner, Teleme
         std.sys.Stdio.eprintln("hookd: stopped")
         0u8
     } catch {
-        ConfigError { message } => {
-            std.sys.Stdio.eprintln("hookd: $message")
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             1u8
         },
         std.sys.IoError { kind, path } => {

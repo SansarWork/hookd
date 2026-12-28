@@ -2,6 +2,16 @@ namespace hookd
 
 const VERSION: str = "0.1.0"
 
+const OPTION_CANDIDATES: [str; 15] = [
+    "--config", "--host", "--port", "--path", "--secret", "--secret-env",
+    "--event", "--action", "--repository", "--payload", "--delivery",
+    "--dry-run", "--force", "--help", "--version",
+]
+
+const COMMAND_CANDIDATES: [str; 10] = [
+    "serve", "test", "simulate", "trigger", "list", "check", "validate", "init", "help", "version",
+]
+
 const HELP_BODY: str = r#" - run commands when GitHub webhook events arrive
 
 USAGE:
@@ -114,6 +124,12 @@ EVENT ENVIRONMENT:
   HOOKD_DELIVERY, HOOKD_REPOSITORY, HOOKD_SENDER, HOOKD_REF and
   HOOKD_PAYLOAD_PATH (a temporary file holding the raw JSON payload).
 
+DIAGNOSTICS:
+  Errors include a code such as [HOOKD-CLI003] or [HOOKD-CFG005],
+  the 1-based CLI argument position or config file:line:column plus
+  YAML key path, the problem, and (when applicable) a suggested fix.
+  See README.md "Diagnostics and error codes" for the full code table.
+
 EXAMPLES:
   hookd init
   hookd check
@@ -122,6 +138,14 @@ EXAMPLES:
   hookd test --event issues.opened --payload issue.json --dry-run
   hookd serve --port 8787 --secret-env GITHUB_WEBHOOK_SECRET
 "#
+
+/// One occurrence on the command line, recorded so later validation can point at it.
+@derive(std.Eq, std.Show)
+pub struct ArgUse {
+    pub name: str
+    pub value: str = ""
+    pub position: u64 = 0u64
+}
 
 /// Parsed command-line arguments. Defaults describe an invocation with no arguments.
 pub struct Options {
@@ -142,6 +166,7 @@ pub struct Options {
     pub help: bool = false,
     pub version: bool = false,
     pub positionals: Vec<str> = [],
+    pub arg_uses: Vec<ArgUse> = [],
 }
 
 pub fn say(text: str) needs { std.sys.Stdio } {
@@ -150,6 +175,84 @@ pub fn say(text: str) needs { std.sys.Stdio } {
 
 pub fn say_error(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("hookd: $text")
+}
+
+/// Finds the last occurrence of a named option (repeated options keep the last value).
+pub fn arg_use_by_name(opts: Options, name: str) -> Option<ArgUse> {
+    let found: Option<ArgUse> = Option.None
+    for use in opts.arg_uses {
+        if use.name == name {
+            found = Option.Some(use.clone())
+        }
+    }
+    found
+}
+
+/// First argument occurrence whose canonical name is not in `allowed`.
+pub fn first_disallowed_arg(opts: Options, allowed: [str]) -> Option<ArgUse> {
+    for use in opts.arg_uses {
+        if use.name == "command" || use.name == "--help" || use.name == "--version" {
+            continue
+        }
+        let ok: bool = false
+        for name in allowed {
+            if use.name == name {
+                ok = true
+            }
+        }
+        if !ok {
+            return Option.Some(use.clone())
+        }
+    }
+    Option.None
+}
+
+/// All positional argument occurrences in command-line order.
+pub fn positional_uses(opts: Options) -> Vec<ArgUse> {
+    let out: Vec<ArgUse> = []
+    for use in opts.arg_uses {
+        if use.name == "positional" {
+            out.push(use.clone())
+        }
+    }
+    out
+}
+
+pub fn cli_error_from_use(use: ArgUse, spec: Issue) -> ConfigError {
+    let label: str = if use.name == "positional" || use.name == "command" {
+        use.value.clone()
+    } else {
+        use.name.clone()
+    }
+    cli_error_at(use.position, label, spec)
+}
+
+pub fn cli_error_for_option(opts: Options, name: str, spec: Issue) -> ConfigError {
+    match arg_use_by_name(opts, name) {
+        .Some(use) => cli_error_from_use(use, spec),
+        .None => cli_error_at(0u64, name, spec),
+    }
+}
+
+pub fn cli_error_for_command(opts: Options, name: str, spec: Issue) -> ConfigError {
+    match arg_use_by_name(opts, "command") {
+        .Some(use) => cli_error_from_use(use, spec),
+        .None => cli_error_at(0u64, name, spec),
+    }
+}
+
+pub fn disallowed_option_hint(allowed: [str]) -> str {
+    "valid options here: ${candidate_list(allowed)}"
+}
+
+pub fn unknown_command_hint(command: str) -> str {
+    let out: str = ""
+    match suggest_from(command, COMMAND_CANDIDATES) {
+        .Some(candidate) => out.push("did you mean '$candidate'? "),
+        .None => {},
+    }
+    out.push("valid commands: ${candidate_list(COMMAND_CANDIDATES)}")
+    out
 }
 
 pub fn print_help() needs { std.sys.Stdio } {
@@ -168,39 +271,94 @@ priv fn split_inline(arg: str) -> (str, Option<str>) {
     (arg.clone(), .None)
 }
 
-/// Returns an option's value and how many argv entries it consumed.
-priv fn option_value(args: Vec<str>, i: u64, flag: str, inline: Option<str>) -> (str, u64) fails { ConfigError } {
+priv fn option_value(args: Vec<str>, i: u64, flag: str, inline: Option<str>) -> (str, u64, u64) fails { ConfigError } {
     match inline {
-        .Some(value) => (value.clone(), 1u64),
+        .Some(value) => (value.clone(), 1u64, i + 1u64),
         .None => {
             if i + 1u64 >= args.len() {
-                fail ConfigError { message: "option '$flag' requires a value" }
+                fail cli_error_at(
+                    i + 1u64, 
+                    flag, 
+                    issue(ErrorCode.CliMissingValue, "option '$flag' requires a value", "pass a value after '$flag', e.g. '$flag VALUE', or use '$flag=VALUE'"))
             }
-            (args[i + 1u64].clone(), 2u64)
+            (args[i + 1u64].clone(), 2u64, i + 2u64)
         },
     }
 }
 
-priv fn non_empty_value(value: str, flag: str, kind: str) -> str fails { ConfigError } {
+priv fn arg_label_at(args: Vec<str>, position: u64, fallback: str) -> str {
+    if position >= 1u64 && position <= args.len() {
+        let raw: str = args[position - 1u64].trim()
+        if raw.len() > 0u64 {
+            return raw.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn non_empty_value(
+    value: str, flag: str, kind: str, position: u64, label: str,
+) -> str fails { ConfigError } {
     let trimmed: str = value.trim()
     if trimmed.len() == 0u64 {
-        fail ConfigError { message: "option '$flag' requires a non-empty $kind" }
+        fail cli_error_at(
+            position, 
+            label, 
+            issue(ErrorCode.CliEmptyValue, "option '$flag' requires a non-empty $kind", "pass a non-empty $kind for '$flag'"))
     }
     trimmed
 }
 
-priv fn parse_port(value: str) -> u16 fails { ConfigError } {
+priv fn parse_port(value: str, position: u64, label: str) -> u16 fails { ConfigError } {
     let text: str = value.trim()
+    let hint: str = "use an integer from 1 to 65535, for example --port 8787"
     let n: u64 = try {
         std.num.parse_u64(text)?
     } catch {
-        std.Malformed { .. } => fail ConfigError { message: "invalid --port value '$value': expected an integer 1..65535" },
-        std.Overflow { .. } => fail ConfigError { message: "invalid --port value '$value': expected an integer 1..65535" },
+        std.Malformed { .. } => fail cli_error_at(
+            position,  label,  issue(ErrorCode.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint)),
+        std.Overflow { .. } => fail cli_error_at(
+            position,  label,  issue(ErrorCode.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint)),
     }
     if n < 1u64 || n > 65535u64 {
-        fail ConfigError { message: "invalid --port value '$value': expected an integer 1..65535" }
+        fail cli_error_at(
+            position,  label,  issue(ErrorCode.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint))
     }
     n.to_u16()
+}
+
+priv fn validate_event_option(value: str, position: u64, label: str) -> str fails { ConfigError } {
+    let parts: Vec<str> = value.split(".")
+    let valid: bool = parts.len() <= 2u64 && !value.contains("*") && valid_event_pattern(value)
+        && parts.len() > 0u64 && parts[0].len() > 0u64
+    if !valid {
+        fail cli_error_at(
+            position, 
+            label, 
+            issue(ErrorCode.CliInvalidValue, "invalid --event '$value': use EVENT or EVENT.ACTION, e.g. issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened (wildcards are not allowed here)"))
+    }
+    value.clone()
+}
+
+priv fn validate_action_option(value: str, position: u64, label: str) -> str fails { ConfigError } {
+    let probe: str = "event.$value"
+    if !valid_event_pattern(probe) || value.contains(".") || value.contains("*") {
+        fail cli_error_at(
+            position, 
+            label, 
+            issue(ErrorCode.CliInvalidValue, "invalid --action '$value': use lowercase letters, digits and '_'", "pass an event action such as opened or published"))
+    }
+    value.clone()
+}
+
+priv fn validate_repository_option(value: str, position: u64, label: str) -> str fails { ConfigError } {
+    if !valid_repository_name(value) {
+        fail cli_error_at(
+            position, 
+            label, 
+            issue(ErrorCode.CliInvalidValue, "invalid --repository '$value': use a fully qualified name like octocat/hello-world", "pass a repository name with at least two '/'-separated parts, for example octocat/hello-world (wildcards are not allowed here)"))
+    }
+    value.clone()
 }
 
 /// Parses argv (without the program name) into [[Options]].
@@ -212,90 +370,155 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
         }
         let arg: str = args[i].clone()
         let (flag, inline) = split_inline(arg)
+        let position: u64 = i + 1u64
         let consumed: u64 = match flag {
             "-h" | "--help" => {
                 opts.help = true
+                opts.arg_uses.push(ArgUse { name: "--help", position })
                 1u64
             },
             "-V" | "--version" => {
                 opts.version = true
+                opts.arg_uses.push(ArgUse { name: "--version", position })
                 1u64
             },
             "--dry-run" => {
                 opts.dry_run = true
+                opts.arg_uses.push(ArgUse { name: "--dry-run", position })
                 1u64
             },
             "--force" => {
                 opts.force = true
+                opts.arg_uses.push(ArgUse { name: "--force", position })
                 1u64
             },
             "-c" | "--config" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.config = non_empty_value(value, flag, "path")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "path", value_pos, label)?
+                opts.config = clean.clone()
+                opts.arg_uses.push(ArgUse { name: "--config", value: clean, position })
                 used
             },
             "--host" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.host = non_empty_value(value, flag, "host")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "host", value_pos, label)?
+                let parsed_ok: bool = try {
+                    let _ = parse_host(clean)?
+                    true
+                } catch {
+                    ConfigError { message, code, hint, .. } => {
+                        fail cli_error_at(value_pos,  label, issue(ErrorCode.CliInvalidValue, message, hint))
+                    },
+                }
+                let _ = parsed_ok
+                opts.host = clean.clone()
+                opts.arg_uses.push(ArgUse { name: "--host", value: clean, position })
                 used
             },
             "--port" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.port = Option.Some(parse_port(value)?)
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let parsed: u16 = parse_port(value, value_pos, label)?
+                opts.port = Option.Some(parsed)
+                opts.arg_uses.push(ArgUse { name: "--port", value: "$parsed", position })
                 used
             },
             "--path" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.path = non_empty_value(value, flag, "path")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "path", value_pos, label)?
+                if !valid_route_path(clean) {
+                    fail cli_error_at(
+                        value_pos, 
+                        label, 
+                        issue(ErrorCode.CliInvalidValue, "invalid --path '$clean': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example /webhook"))
+                }
+                opts.path = clean.clone()
+                opts.arg_uses.push(ArgUse { name: "--path", value: clean, position })
                 used
             },
             "--secret" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.secret = Option.Some(value)
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                opts.secret = Option.Some(value.clone())
+                opts.arg_uses.push(ArgUse { name: "--secret", value, position })
                 used
             },
             "--secret-env" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.secret_env = non_empty_value(value, flag, "variable name")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "variable name", value_pos, label)?
+                opts.secret_env = clean.clone()
+                opts.arg_uses.push(ArgUse { name: "--secret-env", value: clean, position })
                 used
             },
             "-e" | "--event" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.event = non_empty_value(value, flag, "event name")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "event name", value_pos, label)?
+                let checked: str = validate_event_option(clean, value_pos, label)?
+                opts.event = checked.clone()
+                opts.arg_uses.push(ArgUse { name: "--event", value: checked, position })
                 used
             },
             "-a" | "--action" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.action = non_empty_value(value, flag, "action")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "action", value_pos, label)?
+                let checked: str = validate_action_option(clean, value_pos, label)?
+                opts.action = checked.clone()
+                opts.arg_uses.push(ArgUse { name: "--action", value: checked, position })
                 used
             },
             "-r" | "--repository" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.repository = non_empty_value(value, flag, "repository name")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "repository name", value_pos, label)?
+                let checked: str = validate_repository_option(clean, value_pos, label)?
+                opts.repository = checked.clone()
+                opts.arg_uses.push(ArgUse { name: "--repository", value: checked, position })
                 used
             },
             "-p" | "--payload" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.payload = value
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                opts.payload = value.clone()
+                opts.arg_uses.push(ArgUse { name: "--payload", value, position })
                 used
             },
             "--delivery" => {
-                let (value, used) = option_value(args, i, flag, inline)?
-                opts.delivery = non_empty_value(value, flag, "id")?
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "id", value_pos, label)?
+                opts.delivery = clean.clone()
+                opts.arg_uses.push(ArgUse { name: "--delivery", value: clean, position })
                 used
             },
             _ => {
                 if flag.starts_with("-") && flag != "-" {
-                    fail ConfigError { message: "unknown option '$arg' (try 'hookd --help')" }
+                    let hint: str = if flag.starts_with("--") {
+                        match suggest_from(flag, OPTION_CANDIDATES) {
+                            .Some(candidate) => "did you mean '$candidate'? valid options: ${candidate_list(OPTION_CANDIDATES)}",
+                            .None => "valid options: ${candidate_list(OPTION_CANDIDATES)}; run 'hookd --help' for usage",
+                        }
+                    } else {
+                        "run 'hookd --help' for usage; short options are -c, -h, -V, -e, -a, -r and -p"
+                    }
+                    fail cli_error_at(position,  arg, issue(ErrorCode.CliUnknownOption, "unknown option '$arg' (try 'hookd --help')", hint))
+                }
+                let positional: str = arg.trim()
+                if positional.len() == 0u64 {
+                    fail cli_error_at(
+                        position, 
+                        arg, 
+                        issue(ErrorCode.CliUnknownCommand, "unexpected empty argument", "pass a subcommand or option; run 'hookd --help' for usage"))
                 }
                 if opts.command.len() == 0u64 {
-                    let positional: str = arg.trim()
-                    if positional.len() == 0u64 {
-                        fail ConfigError { message: "unexpected empty argument" }
-                    }
-                    opts.command = positional
+                    opts.command = positional.clone()
+                    opts.arg_uses.push(ArgUse { name: "command", value: positional, position })
                 } else {
-                    opts.positionals.push(arg)
+                    opts.positionals.push(arg.clone())
+                    opts.arg_uses.push(ArgUse { name: "positional", value: arg, position })
                 }
                 1u64
             },
@@ -310,8 +533,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     let opts: Options = try {
         parse_args(args)?
     } catch {
-        ConfigError { message } => {
-            say_error(message)
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             return 2u8
         },
     }
@@ -335,7 +558,16 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner, Telemetry } {
         "check" | "validate" => cmd_check(opts),
         "init" => cmd_init(opts),
         other => {
-            say_error("unknown command '$other' (try 'hookd --help')")
+            let err: ConfigError = match arg_use_by_name(opts, "command") {
+                .Some(use) => cli_error_from_use(
+                    use, 
+                    issue(ErrorCode.CliUnknownCommand, "unknown command '$other' (try 'hookd --help')", unknown_command_hint(other))),
+                .None => cli_error_at(
+                    0u64, 
+                    other, 
+                    issue(ErrorCode.CliUnknownCommand, "unknown command '$other' (try 'hookd --help')", unknown_command_hint(other))),
+            }
+            say_diagnostic(err)
             2u8
         },
     }

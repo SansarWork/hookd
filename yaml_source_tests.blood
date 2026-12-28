@@ -1,0 +1,135 @@
+namespace hookd
+
+priv fn point_or_zero(src: YamlSource, id: yaml.NodeId) -> SourcePoint {
+    match src.point(id.idx.to_u64()) {
+        .Some(pt) => pt,
+        .None => SourcePoint { line: 0u64, col: 0u64 },
+    }
+}
+
+priv fn point_of_nodeAt(text: str, path: [str]) -> SourcePoint {
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { .. } => return SourcePoint { line: 0u64, col: 0u64 },
+    }
+    let root = match doc.root_id() {
+        .Some(id) => id,
+        .None => return SourcePoint { line: 0u64, col: 0u64 },
+    }
+    let id: yaml.NodeId = root
+    for part in path {
+        match doc.get(id, part) {
+            .Some(child) => {
+                id = doc.resolve(child) ?? child
+            },
+            .None => return SourcePoint { line: 0u64, col: 0u64 },
+        }
+    }
+    let src = YamlSource.build(doc, text)
+    point_or_zero(src, id)
+}
+
+priv fn child_or_root(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> yaml.NodeId {
+    match doc.get(parent, key) {
+        .Some(child) => doc.resolve(child) ?? child,
+        .None => parent,
+    }
+}
+
+priv fn child_index(doc: yaml.Doc, parent: yaml.NodeId, index: u64) -> yaml.NodeId {
+    match doc.at(parent, index) {
+        .Some(child) => child,
+        .None => parent,
+    }
+}
+
+test "yaml source tracks block, flow, block scalar, anchor and empty nodes" {
+    let text = r#"# comment
+server:
+  host: 127.0.0.1
+  port: 8787
+
+octocat/demo:
+  - name: deploy
+    event: push
+    when:
+      ref: "refs/tags/*"
+      release.draft: false
+    events: [issues.opened, issues.reopened]
+    run: |
+      echo one
+      echo two
+    quadlet:
+      container: |
+        [Container]
+        Image=example/app:latest
+      name: demo
+  - name: empty
+    event: &push_event push
+  - name: alias
+    event: *push_event
+    events:
+      release.released:
+"#
+    let server = point_of_nodeAt(text, ["server"])
+    assert server.line == 3u64 && server.col == 3u64
+    let host = point_of_nodeAt(text, ["server", "host"])
+    assert host.line == 3u64 && host.col == 9u64
+    let port = point_of_nodeAt(text, ["server", "port"])
+    assert port.line == 4u64 && port.col == 9u64
+
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        _ => { assert false; yaml.Doc.new() },
+    }
+    let src = YamlSource.build(doc, text)
+    let root = match doc.root_id() {
+        .Some(id) => id,
+        .None => root_fallback(),
+    }
+    let repo_val = doc.get(root, "octocat/demo") ?? root
+    let repo_id = doc.resolve(repo_val) ?? repo_val
+    let first_item = child_index(doc, repo_id, 0u64)
+    let first_key = child_index(doc, first_item, 0u64)
+    let first_key_pt = point_or_zero(src, first_key)
+    assert first_key_pt.line == 7u64 && first_key_pt.col == 5u64
+
+    let events_val = child_or_root(doc, first_item, "events")
+    let events_pt = point_or_zero(src, events_val)
+    assert events_pt.line == 12u64 && events_pt.col == 14u64
+
+    let run_val = child_or_root(doc, first_item, "run")
+    let run_pt = point_or_zero(src, run_val)
+    assert run_pt.line == 13u64 && run_pt.col == 10u64
+
+    let container_val = child_or_root(doc, child_or_root(doc, first_item, "quadlet"), "container")
+    let container_pt = point_or_zero(src, container_val)
+    assert container_pt.line == 17u64 && container_pt.col == 18u64
+
+    let second_item = child_index(doc, repo_id, 1u64)
+    let event_val = child_or_root(doc, second_item, "event")
+    let event_pt = point_or_zero(src, event_val)
+    assert event_pt.line == 22u64 && event_pt.col == 24u64
+
+    let third_item = child_index(doc, repo_id, 2u64)
+    let alias_val = match doc.get(third_item, "event") {
+        .Some(child) => child,
+        .None => third_item,
+    }
+    let alias_pt = point_or_zero(src, alias_val)
+    assert alias_pt.line == 24u64 && alias_pt.col == 12u64
+
+    let events_map = child_or_root(doc, third_item, "events")
+    let release_key = child_index(doc, events_map, 0u64)
+    let release_pt = point_or_zero(src, release_key)
+    assert release_pt.line == 26u64 && release_pt.col == 7u64
+    let empty_value = child_or_root(doc, events_map, "release.released")
+    let empty_pt = point_or_zero(src, empty_value)
+    assert empty_pt.line == 26u64
+}
+
+priv fn root_fallback() -> yaml.NodeId {
+    yaml.NodeId { idx: 0u32 }
+}

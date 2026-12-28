@@ -1,0 +1,562 @@
+namespace hookd
+
+/// 1-based line and Unicode-scalar column in a YAML source file.
+@derive(Copy, std.Eq, std.Show)
+pub struct SourcePoint {
+    pub line: u64
+    pub col: u64
+}
+
+/// Maps `yaml.Doc` node ids to source byte offsets so validation errors can report
+/// `file:line:column` and a key path.
+pub struct YamlSource {
+    priv text: str
+    priv offsets: Vec<u64>
+}
+
+const NO_OFFSET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@derive(Copy)
+priv struct LineInfo {
+    priv start: u64
+    priv end: u64
+    priv indent: u64
+    priv content: u64
+}
+
+@derive(Copy)
+priv struct ScanResult {
+    priv pos: u64
+    priv block_scalar: bool
+    priv absent: bool
+}
+
+priv fn is_horiz_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_line_break(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+priv fn line_end_at(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = start
+    while i < n && !is_line_break(bytes[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn next_line_start(bytes: [u8], end: u64) -> u64 {
+    let n: u64 = bytes.len
+    if end >= n {
+        return n
+    }
+    if bytes[end] == '\r' {
+        if end + 1u64 < n && bytes[end + 1u64] == '\n' {
+            return end + 2u64
+        }
+        return end + 1u64
+    }
+    if bytes[end] == '\n' {
+        return end + 1u64
+    }
+    end
+}
+
+priv fn skip_inline_space(bytes: [u8], p: u64, end: u64) -> u64 {
+    let cur: u64 = p
+    while cur < end && is_horiz_space(bytes[cur]) {
+        cur += 1u64
+    }
+    cur
+}
+
+priv fn skip_props(bytes: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    let done: bool = false
+    while !done {
+        let q: u64 = skip_inline_space(bytes, p, end)
+        if q >= end {
+            return q
+        }
+        let b: u8 = bytes[q]
+        if b != '&' && b != '!' {
+            return q
+        }
+        let r: u64 = q + 1u64
+        while r < end && !is_horiz_space(bytes[r]) && bytes[r] != ','
+            && bytes[r] != ']' && bytes[r] != '}' && bytes[r] != '[' && bytes[r] != '{' {
+            r += 1u64
+        }
+        if r == q + 1u64 {
+            return q
+        }
+        p = r
+    }
+    p
+}
+
+priv fn quote_end(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let quote: u8 = bytes[start]
+    let i: u64 = start + 1u64
+    while i < n {
+        let c: u8 = bytes[i]
+        if quote == '"' {
+            if c == '\\' && i + 1u64 < n {
+                i += 2u64
+            } else if c == '"' {
+                return i + 1u64
+            } else {
+                i += 1u64
+            }
+        } else if c == '\'' {
+            if i + 1u64 < n && bytes[i + 1u64] == '\'' {
+                i += 2u64
+            } else {
+                return i + 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn skip_flow_space(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    let p: u64 = start
+    let done: bool = false
+    while !done && p < n {
+        let b: u8 = bytes[p]
+        if is_horiz_space(b) || is_line_break(b) {
+            p += 1u64
+        } else if b == '#' {
+            p = next_line_start(bytes, line_end_at(bytes, p))
+        } else {
+            done = true
+        }
+    }
+    p
+}
+
+priv fn scan_flow(bytes: [u8], start: u64, mut offsets: Vec<u64>) -> u64 {
+    let n: u64 = bytes.len
+    let closers: Vec<u8> = []
+    let p: u64 = start
+    if p >= n {
+        return p
+    }
+    let first: u8 = bytes[p]
+    if first == '[' {
+        closers.push(']')
+    } else if first == '{' {
+        closers.push('}')
+    } else {
+        return p
+    }
+    p += 1u64
+    while p < n && closers.len() > 0u64 {
+        p = skip_flow_space(bytes, p)
+        if p >= n {
+            break
+        }
+        let b: u8 = bytes[p]
+        if b == '[' || b == '{' {
+            closers.push(if b == '[' { ']' } else { '}' })
+            p += 1u64
+        } else if b == ']' || b == '}' {
+            if closers.len() > 0u64 {
+                closers.truncate(closers.len() - 1u64)
+            }
+            p += 1u64
+        } else if b == ',' || b == ':' {
+            p += 1u64
+        } else if b == '\'' || b == '"' {
+            offsets.push(p)
+            p = quote_end(bytes, p)
+        } else if b == '&' || b == '!' {
+            let r: u64 = p + 1u64
+            while r < n && !is_horiz_space(bytes[r]) && !is_line_break(bytes[r])
+                && bytes[r] != ',' && bytes[r] != ']' && bytes[r] != '}'
+                && bytes[r] != '[' && bytes[r] != '{' && bytes[r] != ':' {
+                r += 1u64
+            }
+            p = if r == p + 1u64 { p + 1u64 } else { r }
+        } else if b == '*' {
+            offsets.push(p)
+            p += 1u64
+            while p < n && !is_horiz_space(bytes[p]) && !is_line_break(bytes[p])
+                && bytes[p] != ',' && bytes[p] != ']' && bytes[p] != '}' && bytes[p] != ':' {
+                p += 1u64
+            }
+        } else {
+            offsets.push(p)
+            let r: u64 = p
+            while r < n {
+                let c: u8 = bytes[r]
+                if c == ',' || c == ']' || c == '}' || c == '[' || c == '{' || c == ':' || is_line_break(c) {
+                    break
+                }
+                if c == '#' && (r == p || is_horiz_space(bytes[r - 1u64])) {
+                    break
+                }
+                r += 1u64
+            }
+            if r == p {
+                p += 1u64
+            } else {
+                p = r
+            }
+        }
+    }
+    p
+}
+
+priv fn find_top_colon(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let i: u64 = start
+    let depth: u64 = 0u64
+    while i < end {
+        let c: u8 = bytes[i]
+        if c == '\'' || c == '"' {
+            let e: u64 = quote_end(bytes, i)
+            i = if e > end { end } else { e }
+        } else if c == '[' || c == '{' {
+            depth += 1u64
+            i += 1u64
+        } else if c == ']' || c == '}' {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            i += 1u64
+        } else if depth == 0u64 && c == ':' {
+            let next_ok: bool = i + 1u64 >= end || is_horiz_space(bytes[i + 1u64])
+                || bytes[i + 1u64] == '#' || is_line_break(bytes[i + 1u64])
+            if next_ok {
+                return Option.Some(i)
+            }
+            i += 1u64
+        } else if depth == 0u64 && c == '#' && (i == start || is_horiz_space(bytes[i - 1u64])) {
+            break
+        } else {
+            i += 1u64
+        }
+    }
+    Option.None
+}
+
+priv fn scan_inline_node(bytes: [u8], start: u64, line_end: u64, mut offsets: Vec<u64>) -> ScanResult {
+    let p: u64 = skip_props(bytes, start, line_end)
+    if p >= line_end || bytes[p] == '#' {
+        return ScanResult { pos: p, block_scalar: false, absent: true }
+    }
+    let b: u8 = bytes[p]
+    if b == '|' || b == '>' {
+        offsets.push(p)
+        return ScanResult { pos: line_end, block_scalar: true, absent: false }
+    }
+    if b == '[' || b == '{' {
+        let e: u64 = scan_flow(bytes, p, mut offsets)
+        return ScanResult { pos: e, block_scalar: false, absent: false }
+    }
+    if b == '\'' || b == '"' {
+        offsets.push(p)
+        let e: u64 = quote_end(bytes, p)
+        return ScanResult { pos: e, block_scalar: false, absent: false }
+    }
+    if b == '*' {
+        offsets.push(p)
+        let r: u64 = p + 1u64
+        while r < line_end && !is_horiz_space(bytes[r]) && bytes[r] != '#' {
+            r += 1u64
+        }
+        return ScanResult { pos: r, block_scalar: false, absent: false }
+    }
+    offsets.push(p)
+    ScanResult { pos: line_end, block_scalar: false, absent: false }
+}
+
+priv fn next_content_line(bytes: [u8], start: u64) -> Option<LineInfo> {
+    let n: u64 = bytes.len
+    let q: u64 = start
+    while q < n {
+        let le: u64 = line_end_at(bytes, q)
+        let k: u64 = q
+        while k < le && is_horiz_space(bytes[k]) {
+            k += 1u64
+        }
+        if k < le && bytes[k] != '#' {
+            return Option.Some(LineInfo { start: q, end: le, indent: k - q, content: k })
+        }
+        q = next_line_start(bytes, le)
+    }
+    Option.None
+}
+
+priv fn is_sequence_dash(bytes: [u8], info: LineInfo) -> bool {
+    if info.content >= info.end || bytes[info.content] != '-' {
+        return false
+    }
+    if info.content + 1u64 >= info.end {
+        return true
+    }
+    let next: u8 = bytes[info.content + 1u64]
+    is_horiz_space(next) || next == '#' || is_line_break(next)
+}
+
+priv fn map_value_has_nested_block(bytes: [u8], line_end: u64, key_indent: u64) -> bool {
+    match next_content_line(bytes, next_line_start(bytes, line_end)) {
+        .Some(info) => {
+            info.indent > key_indent
+                || (info.indent == key_indent && is_sequence_dash(bytes, info))
+        },
+        .None => false,
+    }
+}
+
+priv fn item_has_nested_block(bytes: [u8], line_end: u64, dash_indent: u64) -> bool {
+    match next_content_line(bytes, next_line_start(bytes, line_end)) {
+        .Some(info) => info.indent > dash_indent,
+        .None => false,
+    }
+}
+
+priv fn scan_mapping_entry(
+    bytes: [u8],
+    start: u64,
+    line_end: u64,
+    key_indent: u64,
+    key_pos_hint: u64,
+    mut offsets: Vec<u64>,
+) -> ScanResult {
+    let p: u64 = skip_props(bytes, start, line_end)
+    match find_top_colon(bytes, p, line_end) {
+        .Some(colon) => {
+            if p < colon && bytes[p] != '#' {
+                offsets.push(p)
+            } else {
+                offsets.push(key_pos_hint)
+            }
+            let result: ScanResult = scan_inline_node(bytes, colon + 1u64, line_end, mut offsets)
+            if result.absent {
+                let nested: bool = map_value_has_nested_block(bytes, line_end, key_indent)
+                if !nested {
+                    offsets.push(colon + 1u64)
+                }
+                return ScanResult { pos: line_end, block_scalar: false, absent: !nested }
+            }
+            result
+        },
+        .None => {
+            if p < line_end && bytes[p] != '#' {
+                offsets.push(p)
+            }
+            ScanResult { pos: line_end, block_scalar: false, absent: false }
+        },
+    }
+}
+
+priv fn skip_block_scalar(bytes: [u8], line_end: u64, base_indent: u64) -> u64 {
+    let n: u64 = bytes.len
+    let q: u64 = next_line_start(bytes, line_end)
+    while q < n {
+        let le: u64 = line_end_at(bytes, q)
+        let k: u64 = q
+        while k < le && is_horiz_space(bytes[k]) {
+            k += 1u64
+        }
+        if k >= le {
+            q = next_line_start(bytes, le)
+            continue
+        }
+        let indent: u64 = k - q
+        if indent > base_indent {
+            q = next_line_start(bytes, le)
+            continue
+        }
+        return q
+    }
+    n
+}
+
+priv fn scan_all_tokens(bytes: [u8]) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let n: u64 = bytes.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        let line_end: u64 = line_end_at(bytes, pos)
+        let p: u64 = line_start
+        while p < line_end && is_horiz_space(bytes[p]) {
+            p += 1u64
+        }
+        if p >= line_end || bytes[p] == '#' {
+            pos = next_line_start(bytes, line_end)
+            continue
+        }
+        let line_indent: u64 = p - line_start
+        if line_indent == 0u64 && (bytes[p] == '%' || bytes[p] == '-' && p + 2u64 < line_end && bytes[p + 1u64] == '-' && bytes[p + 2u64] == '-'
+            || bytes[p] == '.' && p + 2u64 < line_end && bytes[p + 1u64] == '.' && bytes[p + 2u64] == '.') {
+            pos = next_line_start(bytes, line_end)
+            continue
+        }
+
+        let is_dash: bool = false
+        if bytes[p] == '-' && (p + 1u64 >= line_end || is_horiz_space(bytes[p + 1u64]) || bytes[p + 1u64] == '#') {
+            is_dash = true
+        }
+
+        let result: ScanResult = ScanResult { pos: line_end, block_scalar: false, absent: false }
+        if is_dash {
+            let dash_pos: u64 = p
+            p += 1u64
+            let after_dash: u64 = skip_props(bytes, p, line_end)
+            if after_dash >= line_end || bytes[after_dash] == '#' {
+                let nested: bool = item_has_nested_block(bytes, line_end, line_indent)
+                if !nested {
+                    offsets.push(dash_pos)
+                }
+                result = ScanResult { pos: line_end, block_scalar: false, absent: !nested }
+            } else {
+                match find_top_colon(bytes, after_dash, line_end) {
+                    .Some(_) => {
+                        let key_indent: u64 = after_dash - line_start
+                        result = scan_mapping_entry(bytes, after_dash, line_end, key_indent, after_dash, mut offsets)
+                    },
+                    .None => {
+                        result = scan_inline_node(bytes, after_dash, line_end, mut offsets)
+                        if result.absent {
+                            let nested: bool = item_has_nested_block(bytes, line_end, line_indent)
+                            if !nested {
+                                offsets.push(dash_pos)
+                            }
+                            result = ScanResult { pos: line_end, block_scalar: false, absent: !nested }
+                        }
+                    },
+                }
+            }
+        } else {
+            match find_top_colon(bytes, p, line_end) {
+                .Some(_) => {
+                    result = scan_mapping_entry(bytes, p, line_end, line_indent, p, mut offsets)
+                },
+                .None => {
+                    result = scan_inline_node(bytes, p, line_end, mut offsets)
+                },
+            }
+        }
+
+        if result.block_scalar {
+            let base_indent: u64 = if is_dash { line_indent } else { p - line_start }
+            pos = skip_block_scalar(bytes, line_end, base_indent)
+        } else {
+            let consumed_end: u64 = if result.pos > line_end { result.pos } else { line_end }
+            let end_of_consumed_line: u64 = line_end_at(bytes, consumed_end)
+            pos = next_line_start(bytes, end_of_consumed_line)
+        }
+    }
+    offsets
+}
+
+pub fn YamlSource.build(doc: yaml.Doc, text: str) -> YamlSource {
+    let bytes: [u8] = text
+    let tokens: Vec<u64> = scan_all_tokens(bytes)
+    let count: u64 = doc.node_count()
+    let offsets: Vec<u64> = []
+    for _ in 0..count {
+        offsets.push(NO_OFFSET)
+    }
+    let token_i: u64 = 0u64
+    for idx in 0..count {
+        let id: yaml.NodeId = yaml.NodeId { idx: idx.to_u32() }
+        match doc.kind(id) {
+            .Scalar | .Alias => {
+                if token_i < tokens.len() {
+                    offsets[idx] = tokens[token_i]
+                    token_i += 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+    // Containers take the offset of their first child node.
+    let idx: u64 = count
+    while idx > 0u64 {
+        idx -= 1u64
+        if offsets[idx] == NO_OFFSET {
+            let id: yaml.NodeId = yaml.NodeId { idx: idx.to_u32() }
+            let end: u64 = doc.subtree_end(id).to_u64()
+            if idx + 1u64 < end && offsets[idx + 1u64] != NO_OFFSET {
+                offsets[idx] = offsets[idx + 1u64]
+            }
+        }
+    }
+    // Empty containers inherit the closest preceding token so their line is still useful.
+    let last_known: u64 = NO_OFFSET
+    for idx2 in 0..count {
+        if offsets[idx2] != NO_OFFSET {
+            last_known = offsets[idx2]
+        } else if last_known != NO_OFFSET {
+            offsets[idx2] = last_known
+        }
+    }
+    YamlSource { text: text.clone(), offsets }
+}
+
+pub fn YamlSource.offset(src: YamlSource, node_idx: u64) -> Option<u64> {
+    if node_idx >= src.offsets.len() {
+        return Option.None
+    }
+    let value: u64 = src.offsets[node_idx]
+    if value == NO_OFFSET {
+        Option.None
+    } else {
+        Option.Some(value)
+    }
+}
+
+pub fn YamlSource.point_at(src: YamlSource, offset: u64) -> SourcePoint {
+    let bytes: [u8] = src.text
+    let n: u64 = bytes.len
+    let limit: u64 = if offset > n { n } else { offset }
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = bytes[i]
+        if b == '\r' {
+            if i + 1u64 < limit && bytes[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            line += 1u64
+            line_start = i
+        } else if b == '\n' {
+            i += 1u64
+            line += 1u64
+            line_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    let col: u64 = 1u64
+    let j: u64 = line_start
+    while j < limit {
+        let b: u8 = bytes[j]
+        if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        j += 1u64
+    }
+    SourcePoint { line, col }
+}
+
+pub fn YamlSource.point(src: YamlSource, node_idx: u64) -> Option<SourcePoint> {
+    match src.offset(node_idx) {
+        .Some(off) => Option.Some(src.point_at(off)),
+        .None => Option.None,
+    }
+}

@@ -87,8 +87,14 @@ pub fn quadlet_target_dir(q: QuadletConfig, default_user_mode: bool) -> str need
         }
         match std.sys.home_dir() {
             .Some(home) => return std.path.join(home, ".config/containers/systemd"),
-            .None => fail ConfigError {
-                message: "cannot determine the home directory for user quadlets; set quadlet 'dir' explicitly",
+            .None => {
+                let err: ConfigError = ConfigError {
+                    message: "cannot determine the home directory for user quadlets; set quadlet 'dir' explicitly",
+                    code: ErrorCode.CfgMissingHome,
+                    hint: "set XDG_CONFIG_HOME or HOME, or add 'dir: /path/to/quadlets' under quadlet:",
+                    trace: "quadlet.dir",
+                }
+                fail err
             },
         }
     }
@@ -232,7 +238,10 @@ pub fn execute_quadlet(server: ServerConfig, cmd: CommandConfig, default_user_mo
     let dir: str = try {
         quadlet_target_dir(q, default_user_mode)?
     } catch {
-        ConfigError { message } => return quadlet_error_result(cmd.name, started_ms, message),
+        ConfigError { message, hint, .. } => {
+            let detail: str = if hint.len() > 0u64 { "$message (hint: $hint)" } else { message }
+            return quadlet_error_result(cmd.name, started_ms, detail)
+        },
     }
     let target_path: str = std.path.join(dir, quadlet_file_name(q))
     try {

@@ -1,0 +1,271 @@
+namespace hookd
+
+/// Typed error codes for every diagnostic emitted by hookd.
+@derive(Copy, std.Eq, std.Show)
+pub enum ErrorCode {
+    CfgGeneric,
+    CfgType,
+    CfgUnknownKey,
+    CfgMissingField,
+    CfgDuplicate,
+    CfgInvalidValue,
+    CfgConflict,
+    CfgUnsupportedSyntax,
+    CfgEmptyValue,
+    CfgMissingEnv,
+    CfgMissingHome,
+    YamlSyntax,
+    YamlEncoding,
+    YamlDuplicateKey,
+    YamlUndefinedAlias,
+    YamlMultipleDocuments,
+    YamlLimit,
+    IoFile,
+    IoEncoding,
+    IoAlreadyExists,
+    CliMissingValue,
+    CliEmptyValue,
+    CliInvalidValue,
+    CliUnknownOption,
+    CliUnknownCommand,
+    CliDisallowedOption,
+    CliPositional,
+    CliConflict,
+    CliMissingRequired,
+    CliUnexpectedArgument,
+}
+
+/// Stable `HOOKD-*` code string for an [[ErrorCode]].
+pub fn ErrorCode.label(code: ErrorCode) -> str {
+    match code {
+        .CfgGeneric => "HOOKD-CFG000",
+        .CfgType => "HOOKD-CFG001",
+        .CfgUnknownKey => "HOOKD-CFG002",
+        .CfgMissingField => "HOOKD-CFG003",
+        .CfgDuplicate => "HOOKD-CFG004",
+        .CfgInvalidValue => "HOOKD-CFG005",
+        .CfgConflict => "HOOKD-CFG006",
+        .CfgUnsupportedSyntax => "HOOKD-CFG007",
+        .CfgEmptyValue => "HOOKD-CFG008",
+        .CfgMissingEnv => "HOOKD-CFG009",
+        .CfgMissingHome => "HOOKD-CFG010",
+        .YamlSyntax => "HOOKD-YAML001",
+        .YamlEncoding => "HOOKD-YAML002",
+        .YamlDuplicateKey => "HOOKD-YAML003",
+        .YamlUndefinedAlias => "HOOKD-YAML004",
+        .YamlMultipleDocuments => "HOOKD-YAML005",
+        .YamlLimit => "HOOKD-YAML006",
+        .IoFile => "HOOKD-IO001",
+        .IoEncoding => "HOOKD-IO002",
+        .IoAlreadyExists => "HOOKD-IO003",
+        .CliMissingValue => "HOOKD-CLI001",
+        .CliEmptyValue => "HOOKD-CLI002",
+        .CliInvalidValue => "HOOKD-CLI003",
+        .CliUnknownOption => "HOOKD-CLI004",
+        .CliUnknownCommand => "HOOKD-CLI005",
+        .CliDisallowedOption => "HOOKD-CLI006",
+        .CliPositional => "HOOKD-CLI007",
+        .CliConflict => "HOOKD-CLI008",
+        .CliMissingRequired => "HOOKD-CLI009",
+        .CliUnexpectedArgument => "HOOKD-CLI010",
+    }
+}
+
+/// Error code, message and optional fix hint passed to diagnostic helpers.
+pub struct Issue {
+    pub code: ErrorCode
+    pub message: str
+    pub hint: str
+}
+
+pub fn issue(code: ErrorCode, message: str, hint: str) -> Issue {
+    Issue { code, message: message.clone(), hint: hint.clone() }
+}
+
+/// One diagnostic for CLI or YAML configuration errors.
+/// `node_idx` points at a `yaml.Doc` node and is resolved to `file:line:col` and a key path
+/// by `parse_config`; CLI errors carry a 1-based `arg_index` and a human-readable `trace`.
+pub struct ConfigError {
+    pub message: str
+    pub code: ErrorCode = ErrorCode.CfgGeneric
+    pub hint: str = ""
+    pub file: str = ""
+    pub line: u64 = 0u64
+    pub col: u64 = 0u64
+    pub trace: str = ""
+    pub arg_index: u64 = 0u64
+    pub node_idx: Option<u32> = Option.None
+}
+
+pub fn say_diagnostic(err: ConfigError) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(render_error(err))
+}
+
+pub fn cfg_error(code: ErrorCode, message: str, hint: str) -> ConfigError {
+    ConfigError { message: message.clone(), code, hint: hint.clone() }
+}
+
+pub fn cfg_error_at(node: yaml.NodeId, code: ErrorCode, message: str, hint: str) -> ConfigError {
+    ConfigError {
+        message: message.clone(),
+        code,
+        hint: hint.clone(),
+        node_idx: Option.Some(node.idx),
+    }
+}
+
+/// Builds a CLI error traced to the 1-based CLI argument position `position`.
+pub fn cli_error_at(position: u64, flag: str, spec: Issue) -> ConfigError {
+    let trace: str = if position > 0u64 && flag.len() > 0u64 {
+        "argument $position ('$flag')"
+    } else if position > 0u64 {
+        "argument $position"
+    } else if flag.len() > 0u64 {
+        "option '$flag'"
+    } else {
+        "command line"
+    }
+    ConfigError {
+        message: spec.message.clone(),
+        code: spec.code,
+        hint: spec.hint.clone(),
+        trace,
+        arg_index: position,
+    }
+}
+
+/// Formats an error as a multi-line diagnostic with code, source location/trace and hint.
+pub fn render_error(err: ConfigError) -> str {
+    let out: str = "hookd: error [${err.code.label()}]"
+    let has_loc: bool = err.line > 0u64
+    if has_loc {
+        if err.file.len() > 0u64 {
+            out.push(" ${err.file}:${err.line}:${err.col}")
+        } else {
+            out.push(" ${err.line}:${err.col}")
+        }
+    } else if err.file.len() > 0u64 {
+        out.push(" ${err.file}")
+    }
+    if err.trace.len() > 0u64 {
+        if has_loc {
+            out.push(" (${err.trace})")
+        } else {
+            out.push(" at ${err.trace}")
+        }
+    }
+    out.push("\n  ${err.message}")
+    if err.hint.len() > 0u64 {
+        out.push("\n  hint: ${err.hint}")
+    }
+    out
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Levenshtein edit distance, used for "did you mean" suggestions.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let na: u64 = ab.len
+    let nb: u64 = bb.len
+    if na == 0u64 {
+        return nb
+    }
+    if nb == 0u64 {
+        return na
+    }
+    let prev: Vec<u64> = []
+    let cur: Vec<u64> = []
+    for j in 0..(nb + 1u64) {
+        prev.push(j)
+        cur.push(0u64)
+    }
+    for i in 1..(na + 1u64) {
+        cur[0] = i
+        for j in 1..nb + 1u64 {
+            let cost: u64 = if lower_ascii(ab[i - 1u64]) == lower_ascii(bb[j - 1u64]) {
+                0u64
+            } else {
+                1u64
+            }
+            let best: u64 = prev[j] + 1u64
+            let ins: u64 = cur[j - 1u64] + 1u64
+            let sub: u64 = prev[j - 1u64] + cost
+            if ins < best {
+                best = ins
+            }
+            if sub < best {
+                best = sub
+            }
+            cur[j] = best
+        }
+        for j in 0..(nb + 1u64) {
+            prev[j] = cur[j]
+        }
+    }
+    prev[nb]
+}
+
+/// Returns the closest candidate if it is close enough to plausibly be a typo.
+pub fn suggest_from(input: str, candidates: [str]) -> Option<str> {
+    let trimmed: str = input.trim()
+    if trimmed.len() == 0u64 {
+        return Option.None
+    }
+    let best: Option<str> = Option.None
+    let best_score: u64 = 1000000u64
+    for cand in candidates {
+        let score: u64 = edit_distance(trimmed, cand)
+        if trimmed.len() >= 2u64 && cand.starts_with(trimmed) {
+            score = 1u64
+        }
+        if score < best_score {
+            best_score = score
+            best = Option.Some(cand.clone())
+        }
+    }
+    let threshold: u64 = if trimmed.len() <= 3u64 {
+        1u64
+    } else if trimmed.len() <= 6u64 {
+        2u64
+    } else {
+        3u64
+    }
+    if best_score <= threshold {
+        best
+    } else {
+        Option.None
+    }
+}
+
+pub fn candidate_list(candidates: [str]) -> str {
+    let out: str = ""
+    let first: bool = true
+    for cand in candidates {
+        if !first {
+            out.push(", ")
+        }
+        out.push(cand)
+        first = false
+    }
+    out
+}
+
+pub fn unknown_key_hint(input: str, allowed: [str]) -> str {
+    let out: str = ""
+    match suggest_from(input, allowed) {
+        .Some(candidate) => {
+            out.push("did you mean '$candidate'? ")
+        },
+        .None => {},
+    }
+    out.push("valid keys: ${candidate_list(allowed)}")
+    out
+}

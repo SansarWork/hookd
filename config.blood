@@ -1,11 +1,5 @@
 namespace hookd
 
-/// A configuration problem with a message that names the file or field at fault.
-@derive(std.Eq, std.Show)
-pub struct ConfigError {
-    pub message: str,
-}
-
 pub const DEFAULT_HOST: str = "127.0.0.1"
 pub const DEFAULT_PORT: u16 = 8787
 pub const DEFAULT_PATH: str = "/webhook"
@@ -79,9 +73,9 @@ pub struct Config {
     pub repositories: Vec<RepositoryConfig>
 }
 
-priv fn ensure(ok: bool, message: str) fails { ConfigError } {
+priv fn ensure_at(id: yaml.NodeId, ok: bool, code: ErrorCode, message: str, hint: str) fails { ConfigError } {
     if !ok {
-        fail ConfigError { message: message.clone() }
+        fail cfg_error_at(id, code, message, hint)
     }
 }
 
@@ -251,26 +245,27 @@ pub fn wildcard_match(pattern: str, text: str) -> bool {
 /// Parses an IPv4 address or `localhost` into the host-order integer `http.listen_on` wants.
 pub fn parse_host(host: str) -> u32 fails { ConfigError } {
     let h: str = host.trim()
+    let hint: str = "use an IPv4 address like 127.0.0.1 or 0.0.0.0, or localhost"
     if h == "localhost" {
         return 2130706433u32
     }
     let parts: Vec<str> = h.split(".")
     if parts.len() != 4 {
-        fail ConfigError { message: "invalid host '$h': expected an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0) or localhost" }
+        fail cfg_error(ErrorCode.CfgInvalidValue, "invalid host '$h': expected an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0) or localhost", hint)
     }
     let addr: u32 = 0u32
     for part in parts {
         if part.len() == 0 || part.len() > 3 {
-            fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" }
+            fail cfg_error(ErrorCode.CfgInvalidValue, "invalid host '$h': each IPv4 part must be 0..255", hint)
         }
         let n: u64 = try {
             std.num.parse_u64(part)?
         } catch {
-            std.Malformed { .. } => fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" },
-            std.Overflow { .. } => fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" },
+            std.Malformed { .. } => fail cfg_error(ErrorCode.CfgInvalidValue, "invalid host '$h': each IPv4 part must be 0..255", hint),
+            std.Overflow { .. } => fail cfg_error(ErrorCode.CfgInvalidValue, "invalid host '$h': each IPv4 part must be 0..255", hint),
         }
         if n > 255u64 {
-            fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" }
+            fail cfg_error(ErrorCode.CfgInvalidValue, "invalid host '$h': each IPv4 part must be 0..255", hint)
         }
         addr = (addr << 8u32) | n.to_u32()
     }
@@ -285,7 +280,8 @@ priv fn check_keys(doc: yaml.Doc, map: yaml.NodeId, allowed: [str], what: str) f
     for i in 0..doc.pair_count(map) {
         match doc.at(map, i * 2u64) {
             .Some(key_id) => {
-                let key_name: str = doc.as_str(resolved(doc, key_id)) ?? ""
+                let key_node: yaml.NodeId = resolved(doc, key_id)
+                let key_name: str = doc.as_str(key_node) ?? ""
                 let known: bool = false
                 for name in allowed {
                     if key_name == name {
@@ -293,7 +289,12 @@ priv fn check_keys(doc: yaml.Doc, map: yaml.NodeId, allowed: [str], what: str) f
                     }
                 }
                 if !known {
-                    fail ConfigError { message: "unknown key '$key_name' in $what" }
+                    fail cfg_error_at(
+                        key_node,
+                        ErrorCode.CfgUnknownKey,
+                        "unknown key '$key_name' in $what",
+                        unknown_key_hint(key_name, allowed),
+                    )
                 }
             },
             .None => {},
@@ -309,6 +310,10 @@ priv fn map_value(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<yaml.Node
     }
 }
 
+priv fn field_node(doc: yaml.Doc, map: yaml.NodeId, key: str) -> yaml.NodeId {
+    map_value(doc, map, key) ?? map
+}
+
 priv fn optional_str(doc: yaml.Doc, map: yaml.NodeId, key: str, what: str) -> Option<str> fails { ConfigError } {
     let .Some(id) = map_value(doc, map, key) else { return .None }
     if doc.is_null(id) {
@@ -316,7 +321,12 @@ priv fn optional_str(doc: yaml.Doc, map: yaml.NodeId, key: str, what: str) -> Op
     }
     match doc.as_str(id) {
         .Some(text) => .Some(text),
-        .None => fail ConfigError { message: "'$key' in $what must be a string" },
+        .None => fail cfg_error_at(
+            id,
+            ErrorCode.CfgType,
+            "'$key' in $what must be a string",
+            "use a plain or quoted string for '$key'",
+        ),
     }
 }
 
@@ -330,34 +340,77 @@ priv fn optional_uint(doc: yaml.Doc, map: yaml.NodeId, key: str, what: str) -> O
     }
     if doc.as_i64(id) is .Some(n) {
         if n < 0i64 {
-            fail ConfigError { message: "'$key' in $what must not be negative" }
+            fail cfg_error_at(
+                id,
+                ErrorCode.CfgInvalidValue,
+                "'$key' in $what must not be negative",
+                "use a non-negative integer for '$key'",
+            )
         }
         return .Some(n.to_u64())
     }
-    fail ConfigError { message: "'$key' in $what must be an integer" }
+    fail cfg_error_at(
+        id,
+        ErrorCode.CfgType,
+        "'$key' in $what must be an integer",
+        "use an integer value such as 0 or 60 for '$key'",
+    )
 }
 
 priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fails { ConfigError } {
     let out: ServerConfig = ServerConfig {}
     let .Some(id) = opt else { return out }
     if doc.kind(id) != yaml.NodeKind.Map {
-        fail ConfigError { message: "'server' must be a mapping" }
+        fail cfg_error_at(
+            id,
+            ErrorCode.CfgType,
+            "'server' must be a mapping",
+            "list server settings as indented 'key: value' lines under 'server:'",
+        )
     }
     check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
-        ensure(trimmed.len() > 0u64, "'host' in server must not be empty")?
-        let _ = parse_host(trimmed)?
+        let host_id: yaml.NodeId = field_node(doc, id, "host")
+        ensure_at(
+            host_id,
+            trimmed.len() > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'host' in server must not be empty",
+            "set host to an IPv4 address like 127.0.0.1 or 0.0.0.0",
+        )?
+        let parsed_ok: bool = try {
+            let _ = parse_host(trimmed)?
+            true
+        } catch {
+            ConfigError { message, code, hint, .. } => {
+                fail cfg_error_at(host_id, code, message, hint)
+                false
+            },
+        }
+        let _ = parsed_ok
         out.host = trimmed
     }
     if optional_uint(doc, id, "port", "server")? is .Some(port) {
-        ensure(port >= 1u64 && port <= 65535u64, "'port' in server must be 1..65535")?
+        ensure_at(
+            field_node(doc, id, "port"),
+            port >= 1u64 && port <= 65535u64,
+            ErrorCode.CfgInvalidValue,
+            "'port' in server must be 1..65535",
+            "use a port number between 1 and 65535, e.g. 8787",
+        )?
         out.port = port.to_u16()
     }
     if optional_str(doc, id, "path", "server")? is .Some(path) {
         let trimmed: str = path.trim()
-        ensure(valid_route_path(trimmed), "'path' in server must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'")?
+        ensure_at(
+            field_node(doc, id, "path"),
+            valid_route_path(trimmed),
+            ErrorCode.CfgInvalidValue,
+            "'path' in server must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'",
+            "use a path starting with '/', for example /webhook",
+        )?
         out.path = trimmed
     }
     if optional_str(doc, id, "secret", "server")? is .Some(secret) {
@@ -365,10 +418,22 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
     }
     if optional_str(doc, id, "secret_env", "server")? is .Some(secret_env) {
         let trimmed: str = secret_env.trim()
-        ensure(trimmed.len() > 0u64, "'secret_env' in server must not be empty")?
+        ensure_at(
+            field_node(doc, id, "secret_env"),
+            trimmed.len() > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'secret_env' in server must not be empty",
+            "set secret_env to an environment variable name, e.g. GITHUB_WEBHOOK_SECRET",
+        )?
         out.secret_env = trimmed
     }
-    ensure(out.secret.len() == 0 || out.secret_env.len() == 0, "server must set only one of 'secret' and 'secret_env'")?
+    ensure_at(
+        field_node(doc, id, "secret_env"),
+        out.secret.len() == 0 || out.secret_env.len() == 0,
+        ErrorCode.CfgConflict,
+        "server must set only one of 'secret' and 'secret_env'",
+        "keep either 'secret' or 'secret_env' and remove the other",
+    )?
     if optional_str(doc, id, "cwd", "server")? is .Some(cwd) {
         out.cwd = cwd
     }
@@ -376,31 +441,27 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
         out.timeout_secs = secs
     }
     if optional_uint(doc, id, "max_body_bytes", "server")? is .Some(n) {
-        ensure(n >= 1u64, "'max_body_bytes' in server must be greater than 0")?
+        ensure_at(
+            field_node(doc, id, "max_body_bytes"),
+            n >= 1u64,
+            ErrorCode.CfgInvalidValue,
+            "'max_body_bytes' in server must be greater than 0",
+            "use a positive byte limit, for example 10485760",
+        )?
         out.max_body_bytes = n
     }
     out
 }
 
-priv fn pattern_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails { ConfigError } {
-    let node: yaml.NodeId = resolved(doc, id)
-    if doc.is_null(node) {
-        fail ConfigError { message: message.clone() }
-    }
-    match doc.as_str(node) {
-        .Some(text) => text.trim(),
-        .None => fail ConfigError { message: message.clone() },
-    }
-}
-
 priv fn filter_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails { ConfigError } {
     let node: yaml.NodeId = resolved(doc, id)
+    let hint: str = "use a scalar string, number or boolean such as true or \"refs/tags/*\""
     if doc.is_null(node) {
-        fail ConfigError { message: message.clone() }
+        fail cfg_error_at(node, ErrorCode.CfgType, message, hint)
     }
     match doc.as_str(node) {
         .Some(text) => text,
-        .None => fail ConfigError { message: message.clone() },
+        .None => fail cfg_error_at(node, ErrorCode.CfgType, message, hint),
     }
 }
 
@@ -409,7 +470,13 @@ priv fn parse_filter_values(doc: yaml.Doc, value_id: yaml.NodeId, path: str, lab
     let values: Vec<str> = []
     if doc.kind(value_node) == yaml.NodeKind.Seq {
         let count: u64 = doc.child_count(value_node)
-        ensure(count > 0u64, "'$path' filter in $label must list at least one value")?
+        ensure_at(
+            value_node,
+            count > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'$path' filter in $label must list at least one value",
+            "add at least one expected value inside [ ... ], or remove the filter",
+        )?
         for j in 0..count {
             match doc.at(value_node, j) {
                 .Some(item_id) => values.push(filter_text(
@@ -437,16 +504,29 @@ priv fn parse_condition_entry(
     value_id: yaml.NodeId,
     label: str,
 ) -> Condition fails { ConfigError } {
-    let key: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+    let key_node: yaml.NodeId = resolved(doc, key_id)
+    let raw_key: str = match doc.as_str(key_node) {
+        .Some(text) => text,
+        .None => fail cfg_error_at(
+            key_node,
+            ErrorCode.CfgType,
+            "condition key in $label must be a string",
+            "use a dotted JSON field path like ref_type or release.draft",
+        ),
+    }
+    let key: str = raw_key.trim()
     match key {
         "and" => Condition.And { children: parse_condition_operands(doc, value_id, "and", label)? },
         "or" => Condition.Or { children: parse_condition_operands(doc, value_id, "or", label)? },
         "xor" => Condition.Xor { children: parse_condition_operands(doc, value_id, "xor", label)? },
         "not" => Condition.Not { child: parse_condition(doc, value_id, label)? },
         _ => {
-            ensure(
+            ensure_at(
+                key_node,
                 valid_filter_path(key),
+                ErrorCode.CfgInvalidValue,
                 "invalid filter path '$key' in $label: use dotted keys like ref_type, release.draft or package.package_type",
+                "use a dotted JSON path such as ref_type or release.draft (letters, digits, '_' or '-')",
             )?
             let values: Vec<str> = parse_filter_values(doc, value_id, key, label)?
             Condition.Field { path: key, values }
@@ -458,10 +538,21 @@ priv fn parse_condition_entry(
 priv fn parse_condition_mapping(doc: yaml.Doc, map_id: yaml.NodeId, label: str) -> Condition fails { ConfigError } {
     let node: yaml.NodeId = resolved(doc, map_id)
     if doc.kind(node) != yaml.NodeKind.Map {
-        fail ConfigError { message: "a condition in $label must be a mapping" }
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "a condition in $label must be a mapping",
+            "write conditions as 'field: value' mappings, for example ref_type: tag or and: { ... }",
+        )
     }
     let pairs: u64 = doc.pair_count(node)
-    ensure(pairs > 0u64, "a condition mapping in $label must not be empty")?
+    ensure_at(
+        node,
+        pairs > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "a condition mapping in $label must not be empty",
+        "add at least one field condition, for example ref_type: tag, or remove the empty mapping",
+    )?
     let children: Vec<Condition> = []
     for i in 0..pairs {
         match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
@@ -471,7 +562,13 @@ priv fn parse_condition_mapping(doc: yaml.Doc, map_id: yaml.NodeId, label: str) 
             _ => {},
         }
     }
-    ensure(children.len() > 0u64, "a condition mapping in $label must not be empty")?
+    ensure_at(
+        node,
+        children.len() > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "a condition mapping in $label must not be empty",
+        "add at least one field condition, for example ref_type: tag",
+    )?
     Condition.And { children }
 }
 
@@ -486,7 +583,13 @@ priv fn parse_condition_operands(
     let children: Vec<Condition> = []
     if doc.kind(node) == yaml.NodeKind.Map {
         let pairs: u64 = doc.pair_count(node)
-        ensure(pairs > 0u64, "'$op' in $label must not be empty")?
+        ensure_at(
+            node,
+            pairs > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'$op' in $label must not be empty",
+            "add at least one condition operand under '$op:' or remove '$op:'",
+        )?
         for i in 0..pairs {
             match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
                 (.Some(key_id), .Some(val_id)) => {
@@ -497,7 +600,13 @@ priv fn parse_condition_operands(
         }
     } else if doc.kind(node) == yaml.NodeKind.Seq {
         let count: u64 = doc.child_count(node)
-        ensure(count > 0u64, "'$op' in $label must list at least one condition")?
+        ensure_at(
+            node,
+            count > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'$op' in $label must list at least one condition",
+            "add at least one condition mapping under '$op:' or remove '$op:'",
+        )?
         for i in 0..count {
             match doc.at(node, i) {
                 .Some(item_id) => children.push(parse_condition_mapping(doc, item_id, label)?),
@@ -505,9 +614,20 @@ priv fn parse_condition_operands(
             }
         }
     } else {
-        fail ConfigError { message: "'$op' in $label must be a mapping or a list of condition mappings" }
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "'$op' in $label must be a mapping or a list of condition mappings",
+            "write '$op:' with nested conditions, for example '$op: { ref_type: tag }' or a list of mappings",
+        )
     }
-    ensure(children.len() > 0u64, "'$op' in $label must not be empty")?
+    ensure_at(
+        node,
+        children.len() > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "'$op' in $label must not be empty",
+        "add at least one condition operand under '$op:'",
+    )?
     children
 }
 
@@ -519,7 +639,13 @@ pub fn parse_condition(doc: yaml.Doc, id: yaml.NodeId, label: str) -> Condition 
     }
     if doc.kind(node) == yaml.NodeKind.Seq {
         let count: u64 = doc.child_count(node)
-        ensure(count > 0u64, "'when' in $label must list at least one condition mapping")?
+        ensure_at(
+            node,
+            count > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'when' in $label must list at least one condition mapping",
+            "add at least one condition mapping under 'when:', or use a single mapping",
+        )?
         let children: Vec<Condition> = []
         for i in 0..count {
             match doc.at(node, i) {
@@ -529,7 +655,12 @@ pub fn parse_condition(doc: yaml.Doc, id: yaml.NodeId, label: str) -> Condition 
         }
         return Condition.Or { children }
     }
-    fail ConfigError { message: "'when' in $label must be a mapping of conditions or a list of condition mappings" }
+    fail cfg_error_at(
+        node,
+        ErrorCode.CfgType,
+        "'when' in $label must be a mapping of conditions or a list of condition mappings",
+        "write when: { field: value } or a list of condition mappings, for example when: { ref_type: tag }",
+    )
 }
 
 priv fn parse_when_condition(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Option<Condition> fails { ConfigError } {
@@ -552,13 +683,21 @@ priv fn parse_event_condition(
         return Option.None
     }
     if doc.kind(node) != yaml.NodeKind.Map {
-        fail ConfigError { message: "event '$pattern' in $label must be empty, a 'when' mapping, or a condition mapping" }
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "event '$pattern' in $label must be empty, a 'when' mapping, or a condition mapping",
+            "leave the event entry empty, write 'when: { field: value }', or put the condition fields directly under it",
+        )
     }
     match map_value(doc, node, "when") {
         .Some(when_id) => {
-            ensure(
+            ensure_at(
+                node,
                 doc.pair_count(node) == 1u64,
+                ErrorCode.CfgType,
                 "event '$pattern' in $label accepts only a 'when' key at this level",
+                "put all conditions inside the 'when:' mapping and remove sibling keys",
             )?
             if doc.is_null(resolved(doc, when_id)) {
                 return Option.None
@@ -569,25 +708,69 @@ priv fn parse_event_condition(
     }
 }
 
+priv fn parse_event_pattern(doc: yaml.Doc, id: yaml.NodeId, what: str, type_message: str) -> str fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    let hint: str = "use an event pattern string such as push or issues.opened"
+    if doc.is_null(node) {
+        fail cfg_error_at(node, ErrorCode.CfgType, type_message, hint)
+    }
+    let raw: str = match doc.as_str(node) {
+        .Some(value) => value,
+        .None => fail cfg_error_at(node, ErrorCode.CfgType, type_message, hint),
+    }
+    let pattern: str = raw.trim()
+    ensure_at(
+        node,
+        pattern.len() > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "$what has an empty event pattern",
+        "use an event pattern such as push or issues.opened",
+    )?
+    ensure_at(
+        node,
+        valid_event_pattern(pattern),
+        ErrorCode.CfgInvalidValue,
+        "invalid event pattern '$pattern' in $what: use lowercase names like 'push', 'issues.opened', 'issues.*' or '*'",
+        "use lowercase event/action names separated by '.', for example issues.opened, issues.* or *",
+    )?
+    pattern
+}
+
 priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<EventRule> fails { ConfigError } {
     let single: Option<yaml.NodeId> = map_value(doc, map, "event")
     let many: Option<yaml.NodeId> = map_value(doc, map, "events")
     let rules: Vec<EventRule> = []
     match (single, many) {
-        (.Some(_), .Some(_)) => fail ConfigError { message: "$what must set only one of 'event' and 'events'" },
+        (.Some(_), .Some(many_id)) => fail cfg_error_at(
+            many_id,
+            ErrorCode.CfgConflict,
+            "$what must set only one of 'event' and 'events'",
+            "keep one of 'event:' or 'events:' and remove the other",
+        ),
         (.Some(id), .None) => {
-            let pattern: str = pattern_text(doc, id, "'event' in $what must be a string")?
+            let pattern: str = parse_event_pattern(doc, id, what, "'event' in $what must be a string")?
             rules.push(EventRule.new(pattern))
         },
         (.None, .Some(id)) => {
             let node: yaml.NodeId = resolved(doc, id)
             if doc.kind(node) == yaml.NodeKind.Seq {
                 let count: u64 = doc.child_count(node)
-                ensure(count > 0u64, "'events' in $what must list at least one event")?
+                ensure_at(
+                    node,
+                    count > 0u64,
+                    ErrorCode.CfgEmptyValue,
+                    "'events' in $what must list at least one event",
+                    "add at least one event pattern such as push or issues.opened",
+                )?
                 for i in 0..count {
                     match doc.at(node, i) {
                         .Some(item_id) => {
-                            let pattern: str = pattern_text(doc, item_id, "'events' in $what must contain only strings")?
+                            let pattern: str = parse_event_pattern(
+                                doc,
+                                item_id,
+                                what,
+                                "'events' in $what must contain only strings",
+                            )?
                             rules.push(EventRule.new(pattern))
                         },
                         .None => {},
@@ -595,11 +778,43 @@ priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<EventRul
                 }
             } else if doc.kind(node) == yaml.NodeKind.Map {
                 let pairs: u64 = doc.pair_count(node)
-                ensure(pairs > 0u64, "'events' in $what must list at least one event")?
+                ensure_at(
+                    node,
+                    pairs > 0u64,
+                    ErrorCode.CfgEmptyValue,
+                    "'events' in $what must list at least one event",
+                    "add at least one event pattern such as push or issues.opened",
+                )?
                 for i in 0..pairs {
                     match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
                         (.Some(key_id), .Some(value_id)) => {
-                            let pattern: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+                            let key_node: yaml.NodeId = resolved(doc, key_id)
+                            let pattern: str = match doc.as_str(key_node) {
+                                .Some(raw_key) => {
+                                    let candidate: str = raw_key.trim()
+                                    ensure_at(
+                                        key_node,
+                                        candidate.len() > 0u64,
+                                        ErrorCode.CfgEmptyValue,
+                                        "$what has an empty event pattern",
+                                        "use an event pattern such as push or issues.opened",
+                                    )?
+                                    ensure_at(
+                                        key_node,
+                                        valid_event_pattern(candidate),
+                                        ErrorCode.CfgInvalidValue,
+                                        "invalid event pattern '$candidate' in $what: use lowercase names like 'push', 'issues.opened', 'issues.*' or '*'",
+                                        "use lowercase event/action names separated by '.', for example issues.opened, issues.* or *",
+                                    )?
+                                    candidate
+                                },
+                                .None => fail cfg_error_at(
+                                    key_node,
+                                    ErrorCode.CfgType,
+                                    "event pattern in $what must be a string",
+                                    "use a string event pattern such as release.published as the mapping key",
+                                ),
+                            }
                             let when: Option<Condition> = parse_event_condition(doc, value_id, pattern, what)?
                             rules.push(EventRule { pattern, when })
                         },
@@ -607,25 +822,29 @@ priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<EventRul
                     }
                 }
             } else {
-                fail ConfigError {
-                    message: "'events' in $what must be a list of event patterns or a mapping of event patterns to conditions",
-                }
+                fail cfg_error_at(
+                    node,
+                    ErrorCode.CfgType,
+                    "'events' in $what must be a list of event patterns or a mapping of event patterns to conditions",
+                    "write events: [issues.opened, push] or a mapping of event patterns to optional conditions",
+                )
             }
         },
-        (.None, .None) => fail ConfigError { message: "$what must define 'event' or 'events'" },
-    }
-    ensure(rules.len() > 0u64, "$what must list at least one event")?
-    for rule in rules {
-        ensure(rule.pattern.len() > 0u64, "$what has an empty event pattern")?
-        ensure(
-            valid_event_pattern(rule.pattern),
-            "invalid event pattern '${rule.pattern}' in $what: use lowercase names like 'push', 'issues.opened', 'issues.*' or '*'",
-        )?
+        (.None, .None) => fail cfg_error_at(
+            map,
+            ErrorCode.CfgMissingField,
+            "$what must define 'event' or 'events'",
+            "add 'event: push' for one event or 'events: [issues.opened, push]' for several",
+        ),
     }
     rules
 }
 
 const QUADLET_KINDS: [str; 8] = ["container", "pod", "volume", "network", "image", "build", "kube", "artifact"]
+const QUADLET_CONFIG_KEYS: [str; 14] = [
+    "file", "container", "pod", "volume", "network", "image", "build", "kube", "artifact",
+    "name", "dir", "service", "user", "action",
+]
 
 /// Whether `name` is a safe systemd unit base name (letters, digits, `_`, `-`, `.`, `@`).
 pub fn valid_unit_name(name: str) -> bool {
@@ -659,7 +878,12 @@ priv fn node_optional_str(doc: yaml.Doc, id: yaml.NodeId, key: str, what: str) -
     }
     match doc.as_str(node) {
         .Some(text) => Option.Some(text),
-        .None => fail ConfigError { message: "'$key' in $what must be a string" },
+        .None => fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "'$key' in $what must be a string",
+            "use a plain or quoted string value for '$key'",
+        ),
     }
 }
 
@@ -670,26 +894,46 @@ priv fn node_optional_bool(doc: yaml.Doc, id: yaml.NodeId, key: str, what: str) 
     }
     match doc.as_bool(node) {
         .Some(value) => Option.Some(value),
-        .None => fail ConfigError { message: "'$key' in $what must be a boolean" },
+        .None => fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "'$key' in $what must be a boolean",
+            "use true or false for '$key'",
+        ),
     }
 }
 
-priv fn validate_quadlet_name(name: str, label: str) -> str fails { ConfigError } {
+priv fn validate_quadlet_name(name: str, label: str, node: yaml.NodeId) -> str fails { ConfigError } {
     let trimmed: str = name.trim()
-    ensure(trimmed.len() > 0u64, "quadlet 'name' in $label must not be empty")?
-    ensure(
+    ensure_at(
+        node,
+        trimmed.len() > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "quadlet 'name' in $label must not be empty",
+        "set name to a base unit name such as demo-app",
+    )?
+    ensure_at(
+        node,
         valid_unit_name(trimmed),
+        ErrorCode.CfgInvalidValue,
         "invalid quadlet name '$trimmed' in $label: use letters, digits, '_', '-', '.' or '@' without path separators or '..'",
+        "use only letters, digits, '_', '-', '.' or '@' in the name, with no path separators",
     )?
     for known_kind in QUADLET_KINDS {
-        ensure(
+        ensure_at(
+            node,
             !trimmed.ends_with(".$known_kind"),
+            ErrorCode.CfgInvalidValue,
             "quadlet 'name' in $label must be the base name without '.$known_kind' (got '$trimmed')",
+            "remove the '.$known_kind' suffix; the type key or file extension chooses the unit type",
         )?
     }
-    ensure(
+    ensure_at(
+        node,
         !trimmed.ends_with(".service"),
+        ErrorCode.CfgInvalidValue,
         "quadlet 'name' in $label must be the base name without '.service' (got '$trimmed')",
+        "remove the '.service' suffix; hookd derives the service name from the unit name",
     )?
     trimmed
 }
@@ -731,46 +975,74 @@ priv fn parse_quadlet(doc: yaml.Doc, id: yaml.NodeId, label: str) -> QuadletConf
     let what: str = "quadlet of $label"
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Map {
-        fail ConfigError { message: "'quadlet' in $label must be a mapping" }
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "'quadlet' in $label must be a mapping",
+            "write 'quadlet:' as a mapping with 'file:' or an inline type key such as 'container: |'",
+        )
     }
 
     let name_field: Option<str> = Option.None
+    let name_node: Option<yaml.NodeId> = Option.None
     let dir_field: Option<str> = Option.None
     let service_field: Option<str> = Option.None
+    let service_node: Option<yaml.NodeId> = Option.None
     let user_field: Option<bool> = Option.None
     let action_field: Option<str> = Option.None
+    let action_node: Option<yaml.NodeId> = Option.None
     let file_node: Option<yaml.NodeId> = Option.None
+    let file_key_node: Option<yaml.NodeId> = Option.None
     let inline_kind: str = ""
     let inline_node: Option<yaml.NodeId> = Option.None
+    let inline_key_node: Option<yaml.NodeId> = Option.None
 
     for i in 0..doc.pair_count(node) {
         match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
             (.Some(key_id), .Some(value_id)) => {
-                let key: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+                let key_node: yaml.NodeId = resolved(doc, key_id)
+                let key: str = (doc.as_str(key_node) ?? "").trim()
                 if key == "file" {
-                    ensure(file_node is .None, "$label quadlet must define only one 'file'")?
+                    ensure_at(
+                        key_node,
+                        file_node is .None,
+                        ErrorCode.CfgConflict,
+                        "$label quadlet must define only one 'file'",
+                        "keep a single 'file:' entry",
+                    )?
                     file_node = Option.Some(value_id)
+                    file_key_node = Option.Some(key_node)
                 } else if valid_quadlet_kind(key) {
-                    ensure(
+                    ensure_at(
+                        key_node,
                         inline_kind.len() == 0u64,
+                        ErrorCode.CfgConflict,
                         "$label quadlet must define only one type key (got '$inline_kind' and '$key')",
+                        "keep only one type key such as 'container:' or 'pod:'",
                     )?
                     inline_kind = key.clone()
                     inline_node = Option.Some(value_id)
+                    inline_key_node = Option.Some(key_node)
                 } else if key == "name" {
+                    name_node = Option.Some(value_id)
                     name_field = node_optional_str(doc, value_id, "name", what)?
                 } else if key == "dir" {
                     dir_field = node_optional_str(doc, value_id, "dir", what)?
                 } else if key == "service" {
+                    service_node = Option.Some(value_id)
                     service_field = node_optional_str(doc, value_id, "service", what)?
                 } else if key == "user" {
                     user_field = node_optional_bool(doc, value_id, "user", what)?
                 } else if key == "action" {
+                    action_node = Option.Some(value_id)
                     action_field = node_optional_str(doc, value_id, "action", what)?
                 } else {
-                    fail ConfigError {
-                        message: "unknown key '$key' in $what; use 'file' or a type key (container, pod, volume, network, image, build, kube, artifact) plus name, dir, service, user and action",
-                    }
+                    fail cfg_error_at(
+                        key_node,
+                        ErrorCode.CfgUnknownKey,
+                        "unknown key '$key' in $what; use 'file' or a type key (container, pod, volume, network, image, build, kube, artifact) plus name, dir, service, user and action",
+                        unknown_key_hint(key, QUADLET_CONFIG_KEYS),
+                    )
                 }
             },
             _ => {},
@@ -779,13 +1051,19 @@ priv fn parse_quadlet(doc: yaml.Doc, id: yaml.NodeId, label: str) -> QuadletConf
 
     let has_file: bool = file_node is .Some(_)
     let has_inline: bool = inline_kind.len() > 0u64
-    ensure(
+    ensure_at(
+        node,
         has_file || has_inline,
+        ErrorCode.CfgMissingField,
         "$label quadlet must define 'file' (a Quadlet file path) or an inline type key: container, pod, volume, network, image, build, kube or artifact",
+        "add 'file: ./unit.pod' or an inline type key with content and 'name', for example container: |",
     )?
-    ensure(
+    ensure_at(
+        inline_key_node ?? node,
         !(has_file && has_inline),
+        ErrorCode.CfgConflict,
         "$label quadlet must set only one of 'file' and a type key (got 'file' and '$inline_kind')",
+        "use either 'file:' or one inline type key, not both",
     )?
 
     let name_value: str = ""
@@ -795,66 +1073,104 @@ priv fn parse_quadlet(doc: yaml.Doc, id: yaml.NodeId, label: str) -> QuadletConf
     if has_file {
         let raw_file_id: yaml.NodeId = match file_node {
             .Some(found) => found,
-            .None => fail ConfigError { message: "$label quadlet is missing its 'file' value" },
+            .None => fail cfg_error_at(
+                file_key_node ?? node,
+                ErrorCode.CfgMissingField,
+                "$label quadlet is missing its 'file' value",
+                "set 'file:' to a path ending in .container, .pod, .volume, .network, .image, .build, .kube or .artifact",
+            ),
         }
         let file_id: yaml.NodeId = resolved(doc, raw_file_id)
+        let file_message: str = "'file' in $what must be a path to a Quadlet file ending in .container, .pod, .volume, .network, .image, .build, .kube or .artifact"
+        let file_hint: str = "set 'file:' to a path like ./quadlets/app.container (or use the type key directly for inline content)"
         if doc.is_null(file_id) {
-            fail ConfigError {
-                message: "'file' in $what must be a path to a Quadlet file ending in .container, .pod, .volume, .network, .image, .build, .kube or .artifact",
-            }
+            fail cfg_error_at(file_id, ErrorCode.CfgType, file_message, file_hint)
         }
         let raw_path: str = match doc.as_str(file_id) {
             .Some(text) => text,
-            .None => fail ConfigError {
-                message: "'file' in $what must be a path to a Quadlet file ending in .container, .pod, .volume, .network, .image, .build, .kube or .artifact",
-            },
+            .None => fail cfg_error_at(file_id, ErrorCode.CfgType, file_message, file_hint),
         }
         let path: str = raw_path.trim()
-        ensure(path.len() > 0u64, "'file' in $what must not be empty")?
+        ensure_at(
+            file_id,
+            path.len() > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'file' in $what must not be empty",
+            "set 'file:' to a path like ./quadlets/app.container",
+        )?
         let detected_kind: str = match quadlet_file_kind(path) {
             .Some(found) => found,
-            .None => fail ConfigError {
-                message: "'file' in $what must have a Quadlet extension (.container, .pod, .volume, .network, .image, .build, .kube or .artifact); got '$path'",
-            },
+            .None => fail cfg_error_at(
+                file_id,
+                ErrorCode.CfgInvalidValue,
+                "'file' in $what must have a Quadlet extension (.container, .pod, .volume, .network, .image, .build, .kube or .artifact); got '$path'",
+                "rename the file with a Quadlet extension such as .container or .pod",
+            ),
         }
         kind = detected_kind
         source = path.clone()
         name_value = match name_field {
-            .Some(provided) => validate_quadlet_name(provided, label)?,
+            .Some(provided) => validate_quadlet_name(provided, label, name_node ?? file_id)?,
             .None => match quadlet_file_stem(path, kind) {
-                .Some(stem) => validate_quadlet_name(stem, label)?,
-                .None => fail ConfigError { message: "cannot derive a quadlet name from '$path'; set 'name'" },
+                .Some(stem) => validate_quadlet_name(stem, label, file_id)?,
+                .None => fail cfg_error_at(
+                    file_id,
+                    ErrorCode.CfgInvalidValue,
+                    "cannot derive a quadlet name from '$path'; set 'name'",
+                    "add 'name: <unit-base-name>' to the quadlet mapping or use a filename with a non-empty stem",
+                ),
             },
         }
     } else {
         kind = inline_kind
         let raw_inline_id: yaml.NodeId = match inline_node {
             .Some(found) => found,
-            .None => fail ConfigError { message: "$label quadlet is missing its '$kind' content" },
+            .None => fail cfg_error_at(
+                inline_key_node ?? node,
+                ErrorCode.CfgMissingField,
+                "$label quadlet is missing its '$kind' content",
+                "add inline Quadlet content under '$kind: |'",
+            ),
         }
         let inline_id: yaml.NodeId = resolved(doc, raw_inline_id)
+        let inline_message: str = "'$kind' in $what must contain inline Quadlet content"
+        let inline_hint: str = "put Quadlet file lines under '$kind: |' or use 'file: ./unit.$kind' for a file"
         if doc.is_null(inline_id) {
-            fail ConfigError { message: "'$kind' in $what must contain inline Quadlet content" }
+            fail cfg_error_at(inline_id, ErrorCode.CfgType, inline_message, inline_hint)
         }
         let raw_value: str = match doc.as_str(inline_id) {
             .Some(text) => text,
-            .None => fail ConfigError { message: "'$kind' in $what must contain inline Quadlet content" },
+            .None => fail cfg_error_at(inline_id, ErrorCode.CfgType, inline_message, inline_hint),
         }
         let trimmed_value: str = raw_value.trim()
         let looks_like_path: bool = !trimmed_value.contains("\n")
             && (trimmed_value.starts_with("/") || trimmed_value.starts_with("./")
                 || trimmed_value.starts_with("../") || trimmed_value.starts_with("~/")
                 || quadlet_file_kind(trimmed_value) is .Some(_))
-        ensure(
+        ensure_at(
+            inline_id,
             !looks_like_path,
+            ErrorCode.CfgInvalidValue,
             "'$kind' in $what is for inline content; use 'file: $trimmed_value' for a Quadlet file",
+            "keep '$kind:' for inline content and move the path to 'file: $trimmed_value'",
         )?
-        ensure(trimmed_value.len() > 0u64, "'$kind' in $what must not be empty")?
+        ensure_at(
+            inline_id,
+            trimmed_value.len() > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'$kind' in $what must not be empty",
+            "add Quadlet content under '$kind: |' or use 'file:'",
+        )?
         content = raw_value
         let .Some(provided) = name_field else {
-            fail ConfigError { message: "$label quadlet with inline '$kind' content must define 'name'" }
+            fail cfg_error_at(
+                node,
+                ErrorCode.CfgMissingField,
+                "$label quadlet with inline '$kind' content must define 'name'",
+                "add 'name: <unit-base-name>' beside the inline '$kind' content",
+            )
         }
-        name_value = validate_quadlet_name(provided, label)?
+        name_value = validate_quadlet_name(provided, label, name_node ?? inline_id)?
     }
 
     let dir: str = dir_field ?? ""
@@ -866,9 +1182,12 @@ priv fn parse_quadlet(doc: yaml.Doc, id: yaml.NodeId, label: str) -> QuadletConf
         } else {
             s.clone()
         }
-        ensure(
+        ensure_at(
+            service_node ?? node,
             valid_unit_name(base),
+            ErrorCode.CfgInvalidValue,
             "invalid quadlet 'service' '$service_raw' in $label: use a systemd unit base name",
+            "use a systemd unit base name such as api-pod (letters, digits, '_', '-', '.' or '@')",
         )?
         base
     } else {
@@ -877,7 +1196,13 @@ priv fn parse_quadlet(doc: yaml.Doc, id: yaml.NodeId, label: str) -> QuadletConf
     let action: str = match action_field {
         .Some(a) => {
             let trimmed: str = a.trim()
-            ensure(trimmed == "start" || trimmed == "restart", "'action' in $what must be 'start' or 'restart'")?
+            ensure_at(
+                action_node ?? node,
+                trimmed == "start" || trimmed == "restart",
+                ErrorCode.CfgInvalidValue,
+                "'action' in $what must be 'start' or 'restart'",
+                "set action to 'start' or 'restart' (default: restart)",
+            )?
             trimmed
         },
         .None => "restart",
@@ -906,14 +1231,25 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
     let what: str = "command #${index + 1} in repository '$repository'"
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Map {
-        fail ConfigError { message: "$what must be a mapping" }
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "$what must be a mapping",
+            "write each command as a '- name: ...' mapping with event/events and run/quadlet",
+        )
     }
     check_keys(doc, node, ["name", "event", "events", "run", "quadlet", "cwd", "timeout_secs", "when"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
         .Some(n) => {
             let trimmed: str = n.trim()
-            ensure(trimmed.len() > 0u64, "'name' in $what must not be empty")?
+            ensure_at(
+                field_node(doc, node, "name"),
+                trimmed.len() > 0u64,
+                ErrorCode.CfgEmptyValue,
+                "'name' in $what must not be empty",
+                "give the command a non-empty name or remove 'name:' to use the default",
+            )?
             trimmed
         },
         .None => "command-${index + 1}",
@@ -925,14 +1261,30 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
     let quadlet: Option<QuadletConfig> = Option.None
     match (run_field, quadlet_field) {
         (.Some(script), .None) => {
-            ensure(script.trim().len() > 0u64, "'run' in $label must not be empty")?
+            ensure_at(
+                field_node(doc, node, "run"),
+                script.trim().len() > 0u64,
+                ErrorCode.CfgEmptyValue,
+                "'run' in $label must not be empty",
+                "provide a shell command for 'run:' or use 'quadlet:' instead",
+            )?
             run = script
         },
         (.None, .Some(parsed)) => {
             quadlet = Option.Some(parsed)
         },
-        (.Some(_), .Some(_)) => fail ConfigError { message: "$label must set only one of 'run' and 'quadlet'" },
-        (.None, .None) => fail ConfigError { message: "$label must define 'run' (a shell command) or 'quadlet'" },
+        (.Some(_), .Some(_)) => fail cfg_error_at(
+            field_node(doc, node, "run"),
+            ErrorCode.CfgConflict,
+            "$label must set only one of 'run' and 'quadlet'",
+            "keep either 'run:' for a shell command or 'quadlet:' for a Podman/Systemd unit",
+        ),
+        (.None, .None) => fail cfg_error_at(
+            node,
+            ErrorCode.CfgMissingField,
+            "$label must define 'run' (a shell command) or 'quadlet'",
+            "add 'run: ./script.sh' or a 'quadlet:' mapping",
+        ),
     }
     let events: Vec<EventRule> = parse_events(doc, node, label)?
     let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
@@ -944,10 +1296,21 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
 priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> RepositoryConfig fails { ConfigError } {
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Seq {
-        fail ConfigError { message: "repository '$name' must map to a list of command mappings" }
+        fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "repository '$name' must map to a list of command mappings",
+            "list commands as '- name: ...' items under '$name:'",
+        )
     }
     let count: u64 = doc.child_count(node)
-    ensure(count > 0u64, "repository '$name' must define at least one command")?
+    ensure_at(
+        node,
+        count > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "repository '$name' must define at least one command",
+        "add at least one command item under '$name:'",
+    )?
     let commands: Vec<CommandConfig> = []
     for i in 0..count {
         match doc.at(node, i) {
@@ -957,30 +1320,106 @@ priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> Repositor
     }
     for i in 0..commands.len() {
         for j in 0..i {
-            ensure(
-                commands[i].name != commands[j].name,
-                "duplicate command name '${commands[i].name}' in repository '$name'",
-            )?
+            if commands[i].name == commands[j].name {
+                let item_id: yaml.NodeId = doc.at(node, i) ?? node
+                fail cfg_error_at(
+                    item_id,
+                    ErrorCode.CfgDuplicate,
+                    "duplicate command name '${commands[i].name}' in repository '$name'",
+                    "rename or remove the duplicate command; command names must be unique within a repository section",
+                )
+            }
         }
     }
     RepositoryConfig { name: name.clone(), commands }
 }
 
-/// Parses and validates a `hookd.yaml` document.
-/// Top-level keys are `server` and repository scope keys such as `octocat/hello-world`.
-pub fn parse_config(text: str) -> Config fails { ConfigError } {
-    let options: yaml.Options = yaml.Options { allow_duplicate_keys: false }
-    let doc: yaml.Doc = try {
-        yaml.parse_with(text, options)?
-    } catch {
-        yaml.Error { line, col, msg, .. } => fail ConfigError { message: "YAML error at line $line, column $col: $msg" },
+priv fn append_yaml_path(segments: Vec<str>) -> str {
+    let out: str = ""
+    for seg in segments {
+        if seg.starts_with("[") {
+            out.push(seg)
+        } else {
+            if out.len() > 0u64 {
+                out.push(".")
+            }
+            out.push(seg)
+        }
     }
-    let .Some(root_raw) = doc.root_id() else {
-        fail ConfigError { message: "config is empty; define 'server' and at least one repository section like 'octocat/hello-world:'" }
+    out
+}
+
+pub fn yaml_node_path(doc: yaml.Doc, root: yaml.NodeId, target: u64) -> str {
+    let segments: Vec<str> = []
+    let current: yaml.NodeId = root
+    let searching: bool = true
+    while searching {
+        if current.idx.to_u64() == target {
+            return append_yaml_path(segments)
+        }
+        let kind: yaml.NodeKind = doc.kind(current)
+        let next_raw: Option<yaml.NodeId> = Option.None
+        if kind == yaml.NodeKind.Map {
+            let pairs: u64 = doc.pair_count(current)
+            let i: u64 = 0u64
+            let found: bool = false
+            while i < pairs && !found {
+                match (doc.at(current, i * 2u64), doc.at(current, i * 2u64 + 1u64)) {
+                    (.Some(key_raw), .Some(value_raw)) => {
+                        let key_id: yaml.NodeId = resolved(doc, key_raw)
+                        let key_name: str = doc.as_str(key_id) ?? "?"
+                        if key_id.idx.to_u64() == target {
+                            segments.push(key_name.clone())
+                            return append_yaml_path(segments)
+                        }
+                        let value_end: u64 = doc.subtree_end(value_raw).to_u64()
+                        if target >= value_raw.idx.to_u64() && target < value_end {
+                            segments.push(key_name.clone())
+                            next_raw = Option.Some(value_raw)
+                            found = true
+                        }
+                    },
+                    _ => {},
+                }
+                i += 1u64
+            }
+        } else if kind == yaml.NodeKind.Seq {
+            let count: u64 = doc.child_count(current)
+            let i: u64 = 0u64
+            let found: bool = false
+            while i < count && !found {
+                match doc.at(current, i) {
+                    .Some(item_raw) => {
+                        let item_end: u64 = doc.subtree_end(item_raw).to_u64()
+                        if target >= item_raw.idx.to_u64() && target < item_end {
+                            segments.push("[$i]")
+                            next_raw = Option.Some(item_raw)
+                            found = true
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+        }
+        match next_raw {
+            .Some(raw) => {
+                current = resolved(doc, raw)
+            },
+            .None => return "",
+        }
     }
-    let root: yaml.NodeId = resolved(doc, root_raw)
+    ""
+}
+
+priv fn parse_config_doc(doc: yaml.Doc, root: yaml.NodeId) -> Config fails { ConfigError } {
     if doc.kind(root) != yaml.NodeKind.Map {
-        fail ConfigError { message: "config root must be a mapping" }
+        fail cfg_error_at(
+            root,
+            ErrorCode.CfgType,
+            "config root must be a mapping",
+            "start the file with a mapping containing 'server:' and repository keys like 'octocat/hello-world:'",
+        )
     }
 
     let server: ServerConfig = parse_server(doc, map_value(doc, root, "server"))?
@@ -992,24 +1431,36 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
                 let key_node: yaml.NodeId = resolved(doc, key_id)
                 let key: str = match doc.as_str(key_node) {
                     .Some(raw_key) => raw_key.trim(),
-                    .None => fail ConfigError {
-                        message: "config keys must be strings: 'server' or repository names like 'octocat/hello-world'",
-                    },
+                    .None => fail cfg_error_at(
+                        key_node,
+                        ErrorCode.CfgType,
+                        "config keys must be strings: 'server' or repository names like 'octocat/hello-world'",
+                        "quote top-level keys or write repository names like octocat/hello-world",
+                    ),
                 }
                 match key {
                     "server" => {},
-                    "commands" => fail ConfigError {
-                        message: "top-level 'commands' is not supported; scope commands under repository keys such as 'octocat/hello-world:'",
-                    },
+                    "commands" => fail cfg_error_at(
+                        key_node,
+                        ErrorCode.CfgUnsupportedSyntax,
+                        "top-level 'commands' is not supported; scope commands under repository keys such as 'octocat/hello-world:'",
+                        "move the command list under a repository key like 'octocat/hello-world:' (or a nested name like 'group/sub/repo:')",
+                    ),
                     _ => {
-                        ensure(
+                        ensure_at(
+                            key_node,
                             valid_repository_key(key),
+                            ErrorCode.CfgUnknownKey,
                             "unknown key '$key' in config: top-level keys are 'server' and repository names like 'octocat/hello-world' or 'group/sub/repo'",
+                            "use a fully qualified repository name with at least two '/'-separated parts, e.g. octocat/hello-world (letters, digits, '_', '-', '.' and '*' allowed)",
                         )?
                         for seen in seen_repositories {
-                            ensure(
+                            ensure_at(
+                                key_node,
                                 !ascii_eq_ci(seen, key),
+                                ErrorCode.CfgDuplicate,
                                 "duplicate repository '$key' (repository keys are case-insensitive)",
+                                "remove or rename the duplicate repository section; '$seen' is already defined",
                             )?
                         }
                         seen_repositories.push(key.clone())
@@ -1020,11 +1471,114 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
             _ => {},
         }
     }
-    ensure(
+    ensure_at(
+        root,
         repositories.len() > 0u64,
+        ErrorCode.CfgMissingField,
         "config must define at least one repository section (e.g. 'octocat/hello-world:' with a list of commands)",
+        "add a top-level repository key like 'octocat/hello-world:' with at least one command item",
     )?
     Config { server, repositories }
+}
+
+/// Parses and validates a `hookd.yaml` document.
+/// Top-level keys are `server` and repository scope keys such as `octocat/hello-world`.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let options: yaml.Options = yaml.Options { allow_duplicate_keys: false }
+    let doc: yaml.Doc = try {
+        yaml.parse_with(text, options)?
+    } catch {
+        yaml.Error { kind, line, col, offset, msg } => {
+            let parsed_err: yaml.Error = yaml.Error { kind, line, col, offset, msg }
+            fail yaml_error_diag(parsed_err)
+        },
+    }
+    let root_raw: yaml.NodeId = match doc.root_id() {
+        .Some(id) => id,
+        .None => {
+            let err: ConfigError = ConfigError {
+                message: "config is empty; define 'server' and at least one repository section like 'octocat/hello-world:'",
+                code: ErrorCode.CfgMissingField,
+                hint: "add 'server:' settings and a repository section such as 'octocat/hello-world:' with a command list",
+                line: 1u64,
+                col: 1u64,
+            }
+            fail err
+        },
+    }
+    let root: yaml.NodeId = resolved(doc, root_raw)
+    let src: YamlSource = YamlSource.build(doc, text)
+    let cfg: Config = try {
+        parse_config_doc(doc, root)?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            let out_line: u64 = line
+            let out_col: u64 = col
+            let out_trace: str = trace
+            if out_line == 0u64 {
+                match node_idx {
+                    .Some(idx) => {
+                        match src.point(idx.to_u64()) {
+                            .Some(pt) => {
+                                out_line = pt.line
+                                out_col = pt.col
+                            },
+                            .None => {},
+                        }
+                        if out_trace.len() == 0u64 {
+                            out_trace = yaml_node_path(doc, root, idx.to_u64())
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let enriched: ConfigError = ConfigError {
+                message,
+                code,
+                hint,
+                file,
+                line: out_line,
+                col: out_col,
+                trace: out_trace,
+                arg_index,
+                node_idx,
+            }
+            fail enriched
+        },
+    }
+    cfg
+}
+
+priv fn yaml_error_diag(err: yaml.Error) -> ConfigError {
+    let code: ErrorCode = match err.kind {
+        yaml.ErrorKind.DuplicateKey => ErrorCode.YamlDuplicateKey,
+        yaml.ErrorKind.InvalidUtf8 => ErrorCode.YamlEncoding,
+        yaml.ErrorKind.UndefinedAlias => ErrorCode.YamlUndefinedAlias,
+        yaml.ErrorKind.MultipleDocuments => ErrorCode.YamlMultipleDocuments,
+        yaml.ErrorKind.ImplicitKeyTooLong | yaml.ErrorKind.DepthLimit | yaml.ErrorKind.NodeLimit
+            | yaml.ErrorKind.AliasLimit | yaml.ErrorKind.DecodedLimit | yaml.ErrorKind.InputTooLarge => ErrorCode.YamlLimit,
+        _ => ErrorCode.YamlSyntax,
+    }
+    let hint: str = match err.kind {
+        yaml.ErrorKind.DuplicateKey => "remove or rename the duplicate key",
+        yaml.ErrorKind.InvalidUtf8 => "save the config file as UTF-8",
+        yaml.ErrorKind.UndefinedAlias => "define the anchor with '&name' before referencing it with '*name'",
+        yaml.ErrorKind.MultipleDocuments => "keep a single YAML document; remove '---' document separators",
+        yaml.ErrorKind.InvalidTab => "indent with spaces instead of tabs",
+        yaml.ErrorKind.UnexpectedEof => "close quotes and brackets, and check the indentation near the reported line",
+        yaml.ErrorKind.InvalidIndent => "align mapping keys and list items consistently with spaces",
+        yaml.ErrorKind.ImplicitKeyTooLong | yaml.ErrorKind.DepthLimit | yaml.ErrorKind.NodeLimit
+            | yaml.ErrorKind.AliasLimit | yaml.ErrorKind.DecodedLimit | yaml.ErrorKind.InputTooLarge =>
+            "reduce the config size, nesting depth or alias expansion",
+        _ => "fix the YAML syntax near the reported line and column",
+    }
+    ConfigError {
+        message: "YAML error: ${err.msg}",
+        code,
+        hint,
+        line: err.line,
+        col: err.col,
+    }
 }
 
 /// Resolves the config path: an explicit `--config`, then `$HOOKD_CONFIG`, then `hookd.yaml`
@@ -1055,15 +1609,47 @@ pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { Config
     } catch {
         std.sys.IoError { kind, path: p } => {
             let hint: str = if kind is std.sys.IoKind.NotFound && p == path {
-                " (run 'hookd init' to create a starter config)"
+                "run 'hookd init' to create a starter config"
             } else {
-                ""
+                "check the config path and its file permissions"
             }
-            fail ConfigError { message: "cannot read config '$path': ${std.sys.IoKind.message(kind)}: $p$hint" }
+            let err: ConfigError = ConfigError {
+                message: "cannot read config '$path': ${std.sys.IoKind.message(kind)}: $p",
+                code: ErrorCode.IoFile,
+                hint,
+                file: path.clone(),
+            }
+            fail err
         },
-        std.Malformed { .. } => fail ConfigError { message: "config '$path' is not valid UTF-8" },
+        std.Malformed { .. } => {
+            let err: ConfigError = ConfigError {
+                message: "config '$path' is not valid UTF-8",
+                code: ErrorCode.IoEncoding,
+                hint: "save the config file as UTF-8",
+                file: path.clone(),
+            }
+            fail err
+        },
     }
-    parse_config(text)?
+    let cfg: Config = try {
+        parse_config(text)?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            let err: ConfigError = ConfigError {
+                message,
+                code,
+                hint,
+                file: path.clone(),
+                line,
+                col,
+                trace,
+                arg_index,
+                node_idx,
+            }
+            fail err
+        },
+    }
+    cfg
 }
 
 /// Whether `pattern` matches an incoming event name and action.
