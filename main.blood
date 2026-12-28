@@ -12,6 +12,6 @@ pub fn main() -> u8 {
         Runner.Shell(default_user_mode),
         Telemetry.Auto,
     } {
-        run_cli(std.os.args())
+        run_cli(std.os.args(), default_user_mode)
     }
 }

@@ -140,9 +140,9 @@ octocat/hello-world:
 #     run: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'
 "#
 
-priv fn load_config_for(opts: Options) -> Config needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+priv fn load_config_for(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {
     let path: str = config_path(opts.config)
-    load_config_file(path)?
+    load_config_file_for_host(path, default_user_mode)?
 }
 
 priv fn no_positionals(cmd: str, opts: Options) fails { ConfigError } {
@@ -181,9 +181,9 @@ priv fn has_serve_options(opts: Options) -> bool {
         || opts.secret is .Some(_) || opts.secret_env.len() > 0u64
 }
 
-priv fn prepare_serve_config(opts: Options) -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
     reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--secret", "--secret-env"])?
-    let cfg: Config = load_config_for(opts)?
+    let cfg: Config = load_config_for(opts, default_user_mode)?
     if opts.host.len() > 0u64 {
         let host: str = opts.host.trim()
         let parsed_ok: bool = try {
@@ -242,9 +242,9 @@ priv fn prepare_serve_config(opts: Options) -> Config needs { std.sys.Env, std.s
     cfg
 }
 /// Runs the `serve` subcommand.
-pub fn cmd_serve(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     let cfg: Config = try {
-        prepare_serve_config(opts)?
+        prepare_serve_config(opts, default_user_mode)?
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
@@ -255,11 +255,11 @@ pub fn cmd_serve(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } 
 }
 
 /// Runs the `check` subcommand.
-pub fn cmd_check(opts: Options) -> u8 needs { std.sys.Host } {
+pub fn cmd_check(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host } {
     let path: str = config_path(opts.config)
     try {
         reject_disallowed("check", opts, ["--config"])?
-        let cfg: Config = load_config_file(path)?
+        let cfg: Config = load_config_file_for_host(path, default_user_mode)?
         let addr: str = "http://${cfg.server.host}:${cfg.server.port}${cfg.server.path}"
         say("ok: $path is valid (${command_count(cfg)} command(s) in ${cfg.repositories.len()} repository scope(s), $addr)\n")
         0u8
@@ -272,11 +272,11 @@ pub fn cmd_check(opts: Options) -> u8 needs { std.sys.Host } {
 }
 
 /// Runs the `list` subcommand.
-pub fn cmd_list(opts: Options) -> u8 needs { std.sys.Host } {
+pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host } {
     let path: str = config_path(opts.config)
     try {
         reject_disallowed("list", opts, ["--config"])?
-        let cfg: Config = load_config_file(path)?
+        let cfg: Config = load_config_file_for_host(path, default_user_mode)?
         let addr: str = "http://${cfg.server.host}:${cfg.server.port}${cfg.server.path}"
         say("config: $path\n")
         say("server: $addr\n")
@@ -483,7 +483,7 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
 }
 
 /// Runs the `test` subcommand.
-pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+pub fn cmd_test(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     defer Telemetry.flush()
     try {
         reject_disallowed("test", opts, ["--config", "--event", "--action", "--repository", "--payload", "--delivery", "--dry-run"])?
@@ -494,7 +494,7 @@ pub fn cmd_test(opts: Options) -> u8 needs { std.sys.Host, Runner, Telemetry } {
                 issue(ErrorCode.CliMissingRequired, "'test' requires --event EVENT (e.g. --event issues.opened)", "pass --event with a GitHub event name, for example --event issues.opened"))
             fail err
         }
-        let cfg: Config = load_config_for(opts)?
+        let cfg: Config = load_config_for(opts, default_user_mode)?
         let (event_name, explicit_action) = parse_test_event(opts.event, opts.action, opts)?
         if opts.repository.len() > 0u64 && !valid_repository_name(opts.repository.trim()) {
             let err: ConfigError = cli_error_for_option(

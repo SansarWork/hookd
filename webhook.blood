@@ -249,7 +249,7 @@ pub layer Runner.Shell(default_user_mode: bool): Runner needs { std.sys.Process,
         if cmds.len() == 0u64 {
             return results
         }
-        let tmpdir: str = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+        let tmpdir: str = std.sys.temp_dir()
         let pid: u32 = std.sys.Process.pid()
         let stamp: u64 = std.sys.Clock.now()
         let payload_path: str = std.path.join(tmpdir, "hookd-$pid-$stamp.json")

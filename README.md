@@ -20,6 +20,8 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Configured with YAML in `hookd.yaml` (or `hookd.yml`).
 - Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
+- Checks environment-specific config up front: Quadlet requires Linux with a healthy systemd manager, and
+  non-Linux hosts reject Quadlet commands before validating/starting other work.
 - Exports OpenTelemetry traces over OTLP/HTTP when standard `OTEL_*` environment variables are set.
 
 ## Build
@@ -445,6 +447,33 @@ Both calls use the command's or server's timeout and are reported like shell com
 stdout/stderr, trace span). A failure in `daemon-reload` stops before the service action. The
 systemd/Podman Quadlet generator must be available on the host; Podman Quadlets are Linux-only.
 
+**Environment validation.** Because Quadlet commands are systemd-specific, `hookd check`, `list`,
+`serve`, and `test` validate the host before using a config that contains any `quadlet:` command:
+
+- On Windows, macOS or Wasm, a Quadlet command is rejected at its YAML location with
+  `HOOKD-CFG011` and a hint to run on Linux with systemd or remove the Quadlet.
+- On Linux, `hookd` probes the systemd manager that each Quadlet targets (`systemctl is-system-running`
+  or `systemctl --user is-system-running`, chosen from `quadlet.user` and the root/non-root default).
+  - `systemctl` absent, systemd not running as init (for example OpenRC/SysVinit), a stopped user
+    manager, degraded/maintenance state, or a timeout is rejected with `HOOKD-CFG012` and the
+    offending command's file/line/column and `...quadlet` key path.
+  - Servers therefore refuse to start when a configured Quadlet cannot run on the host.
+  - Configs without Quadlet commands do not run `systemctl` at all.
+
+### Windows support
+
+`hookd` supports Windows for webhook serving, shell commands, and the rest of the CLI/config except
+Quadlet commands:
+
+- `run:` commands execute through `cmd.exe` (`std.sys.shell_command` uses the host shell), so
+  Windows batch syntax and `%HOOKD_*%` variables work.
+- Windows-style paths are accepted for `--config`, `--payload`, `server.cwd`, command `cwd`, and
+  other path fields; CLI values are not Unix-path-normalized.
+- Payload temp files use the host temp directory (`TEMP`, `TMP`, `TMPDIR`, then
+  `%SystemRoot%\Temp` on Windows) instead of a hard-coded `/tmp`.
+- Quadlet configs and their systemd-only options (`file`, `container`, `pod`, ..., `user`, `dir`,
+  `service`, `action`) are rejected on Windows with `HOOKD-CFG011`.
+
 ### Environment passed to commands
 
 Commands inherit the server's environment plus these overrides:
@@ -482,8 +511,8 @@ hookd <command> [options]
 | --- | --- |
 | `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Stops cleanly on `SIGINT`/`SIGTERM`. |
 | `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
-| `list` | Prints the server settings, secret source (never the secret itself), and repository sections with their commands. |
-| `check` (alias: `validate`) | Parses and validates the config file and exits non-zero on errors. |
+| `list` | Validates the config and host environment, then prints the server settings, secret source (never the secret itself), and repository sections with their commands. |
+| `check` (alias: `validate`) | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
 | `init [PATH]` | Writes the starter config (default `hookd.yaml`); `--force` overwrites. |
 | `help`, `version` | Print help or the version. |
 
@@ -562,6 +591,8 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | `HOOKD-CFG008` | Empty required value, list, pattern, name or Quadlet content. |
 | `HOOKD-CFG009` | Environment variable named by `server.secret_env` is missing or empty at startup. |
 | `HOOKD-CFG010` | Cannot determine the home directory for user Quadlets; set `XDG_CONFIG_HOME`/`HOME` or `quadlet.dir`. |
+| `HOOKD-CFG011` | Environment-specific feature is not supported on this OS: Quadlet commands require Linux with systemd (rejected on Windows, macOS and Wasm). |
+| `HOOKD-CFG012` | Required systemd manager is unavailable for a Quadlet command: `systemctl` absent, systemd not running/another init implementation, user/system manager stopped, degraded/broken state, or probe timeout. |
 | `HOOKD-YAML001` | YAML syntax error (indentation, quotes, brackets, directives, trailing content, and so on) with the parser's line and column. |
 | `HOOKD-YAML002` | Invalid UTF-8 encountered while parsing YAML. |
 | `HOOKD-YAML003` | Duplicate YAML key; remove or rename it. |

@@ -1,0 +1,215 @@
+namespace hookd
+
+/// Whether a systemd manager needed by a Quadlet command is usable on this host.
+@derive(Copy, std.Eq, std.Show)
+pub enum SystemdState {
+    Ready,
+    Absent,
+    Stopped,
+    Broken,
+}
+
+/// Result of probing one systemd manager (`systemctl [--user] is-system-running`).
+pub struct SystemdProbe {
+    pub state: SystemdState
+    pub detail: str = ""
+}
+
+/// Host capabilities relevant to environment-specific configuration features.
+pub struct RuntimeSupport {
+    pub os: std.os.Os
+    pub systemd_system: SystemdState = SystemdState.Absent
+    pub systemd_user: SystemdState = SystemdState.Absent
+    pub systemd_system_detail: str = ""
+    pub systemd_user_detail: str = ""
+}
+
+/// Environment validation attached to config parsing.
+pub struct EnvironmentCheck {
+    pub support: RuntimeSupport
+    pub default_user_mode: bool
+}
+
+pub fn platform_name(os: std.os.Os) -> str {
+    match os {
+        .Linux => "Linux",
+        .MacOs => "macOS",
+        .Windows => "Windows",
+        .Wasm => "Wasm",
+    }
+}
+
+priv fn first_line(text: str) -> str {
+    let trimmed: str = text.trim()
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len {
+        if bytes[i] == '\n' || bytes[i] == '\r' {
+            return trimmed[..i].trim()
+        }
+    }
+    trimmed
+}
+
+/// Classifies the result of `systemctl [--user] is-system-running`.
+/// Acceptance is strict: only a healthy, running manager is considered ready.
+priv fn interpret_systemctl_probe(
+    user_mode: bool,
+    stdout_text: str,
+    stderr_text: str,
+    exit_code: i64,
+    timed_out: bool,
+) -> SystemdProbe {
+    if timed_out {
+        return SystemdProbe { state: SystemdState.Broken, detail: "systemctl is-system-running timed out" }
+    }
+    let state: str = first_line(stdout_text)
+    let err: str = first_line(stderr_text)
+    if exit_code == 0i64 {
+        if state.len() == 0u64 || state == "running" {
+            return SystemdProbe { state: SystemdState.Ready, detail: "" }
+        }
+        return SystemdProbe { state: SystemdState.Broken, detail: "systemd reports state '$state'" }
+    }
+    if err.contains("not been booted with systemd") || err.contains("not running systemd")
+        || state.contains("not been booted with systemd") || state.contains("not running systemd") {
+        return SystemdProbe {
+            state: SystemdState.Stopped,
+            detail: "systemd is not the init system (another init implementation may be running)",
+        }
+    }
+    if err.contains("Failed to connect to bus") || err.contains("No medium found")
+        || err.contains("Transport endpoint is not connected")
+        || state.contains("Failed to connect to bus") || state.contains("No medium found")
+        || state.contains("Transport endpoint is not connected") {
+        let detail: str = if user_mode {
+            "user systemd manager is not running"
+        } else {
+            "system systemd manager is not running"
+        }
+        return SystemdProbe { state: SystemdState.Stopped, detail }
+    }
+    if state == "degraded" || state == "maintenance" || state == "starting"
+        || state == "initializing" || state == "stopping" {
+        return SystemdProbe { state: SystemdState.Broken, detail: "systemd reports state '$state'" }
+    }
+    if state == "offline" || state == "unknown" {
+        return SystemdProbe { state: SystemdState.Stopped, detail: "systemd reports state '$state'" }
+    }
+    if err.len() > 0u64 {
+        return SystemdProbe { state: SystemdState.Stopped, detail: err }
+    }
+    let scope: str = if user_mode { "systemd user manager" } else { "systemd" }
+    SystemdProbe {
+        state: SystemdState.Stopped,
+        detail: "$scope is not running (systemctl exited $exit_code)",
+    }
+}
+
+/// Probes systemd through `systemctl [--user] is-system-running` with a short timeout.
+pub fn probe_systemd(user: bool) -> SystemdProbe needs { std.sys.Process } {
+    let command: std.sys.Command = std.sys.command("systemctl")
+    if user {
+        std.sys.arg(mut command, "--user")
+    }
+    std.sys.arg(mut command, "is-system-running")
+    std.sys.timeout(mut command, 5_000_000_000u64)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(command)?
+        let exit_code: i64 = match out.status {
+            std.sys.Exit.Code { code } => code.to_i64(),
+            std.sys.Exit.Signal { .. } => -1i64,
+            std.sys.Exit.Unknown => -1i64,
+        }
+        interpret_systemctl_probe(user, out.stdout, out.stderr, exit_code, out.timed_out)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                SystemdProbe { state: SystemdState.Absent, detail: "systemctl was not found in PATH" }
+            } else if kind is std.sys.IoKind.TimedOut {
+                SystemdProbe { state: SystemdState.Broken, detail: "systemctl is-system-running timed out" }
+            } else {
+                SystemdProbe {
+                    state: SystemdState.Broken,
+                    detail: "could not run systemctl: ${std.sys.IoKind.message(kind)}",
+                }
+            }
+        },
+    }
+}
+
+/// Detects the current OS and systemd manager availability. Non-Linux targets never spawn
+/// `systemctl`.
+pub fn detect_runtime_support() -> RuntimeSupport needs { std.sys.Process } {
+    let os: std.os.Os = std.os.target()
+    if os != std.os.Os.Linux {
+        let detail: str = "systemd is only available on Linux"
+        return RuntimeSupport {
+            os,
+            systemd_system: SystemdState.Absent,
+            systemd_user: SystemdState.Absent,
+            systemd_system_detail: detail.clone(),
+            systemd_user_detail: detail,
+        }
+    }
+    let system: SystemdProbe = probe_systemd(false)
+    let user: SystemdProbe = probe_systemd(true)
+    RuntimeSupport {
+        os,
+        systemd_system: system.state,
+        systemd_user: user.state,
+        systemd_system_detail: system.detail,
+        systemd_user_detail: user.detail,
+    }
+}
+
+/// Returns a configuration diagnostic if the host cannot satisfy a Quadlet command's
+/// environment requirements, or `None` when it can.
+pub fn quadlet_environment_error(
+    node: yaml.NodeId,
+    support: RuntimeSupport,
+    user_mode: bool,
+) -> Option<ConfigError> {
+    if support.os != std.os.Os.Linux {
+        let os_name: str = platform_name(support.os)
+        let err: ConfigError = cfg_error_at(
+            node,
+            ErrorCode.CfgUnsupportedPlatform,
+            "quadlet commands require Linux with systemd, but this host is $os_name",
+            "remove the quadlet command or run hookd on Linux with systemd",
+        )
+        return Option.Some(err)
+    }
+    let state: SystemdState = if user_mode { support.systemd_user } else { support.systemd_system }
+    let stored_detail: str = if user_mode {
+        support.systemd_user_detail
+    } else {
+        support.systemd_system_detail
+    }
+    if state is SystemdState.Ready {
+        return Option.None
+    }
+    let scope: str = if user_mode { "systemd user manager" } else { "systemd system manager" }
+    let detail: str = if stored_detail.len() > 0u64 {
+        stored_detail.clone()
+    } else {
+        match state {
+            .Absent => "systemctl is not available",
+            .Stopped => "$scope is not running",
+            .Broken => "$scope is broken or unhealthy",
+            .Ready => "",
+        }
+    }
+    let hint: str = match state {
+        .Absent => "install systemd and make systemctl available on PATH, or remove quadlet commands",
+        .Stopped => "start $scope or run hookd on a host booted with systemd, or remove quadlet commands",
+        .Broken => "check systemd with 'systemctl status' and 'systemctl --failed', repair or restart it, or remove quadlet commands",
+        .Ready => "",
+    }
+    let err: ConfigError = cfg_error_at(
+        node,
+        ErrorCode.CfgSystemdUnavailable,
+        "quadlet commands cannot run: $scope is unavailable: $detail",
+        hint,
+    )
+    Option.Some(err)
+}

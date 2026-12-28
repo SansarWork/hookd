@@ -118,6 +118,8 @@ QUADLET COMMANDS:
       service: api-pod         # optional generated-service name override
   hookd writes <name>.<type> to the quadlet directory, runs
   `systemctl [--user] daemon-reload`, then `systemctl [--user] start|restart <unit>`.
+  Quadlets require Linux with a running systemd manager; check/list/serve/test reject
+  them early on Windows/macOS or when systemd is absent, stopped or degraded.
 
 EVENT ENVIRONMENT:
   Commands receive HOOKD_EVENT, HOOKD_EVENT_NAME, HOOKD_ACTION,
@@ -529,7 +531,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
 }
 
 /// Entry point for the CLI: parses argv and dispatches to the selected subcommand.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+pub fn run_cli(args: Vec<str>, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     let opts: Options = try {
         parse_args(args)?
     } catch {
@@ -552,10 +554,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner, Telemetry } {
             print_help()
             0u8
         },
-        "serve" => cmd_serve(opts),
-        "test" | "simulate" | "trigger" => cmd_test(opts),
-        "list" => cmd_list(opts),
-        "check" | "validate" => cmd_check(opts),
+        "serve" => cmd_serve(opts, default_user_mode),
+        "test" | "simulate" | "trigger" => cmd_test(opts, default_user_mode),
+        "list" => cmd_list(opts, default_user_mode),
+        "check" | "validate" => cmd_check(opts, default_user_mode),
         "init" => cmd_init(opts),
         other => {
             let err: ConfigError = match arg_use_by_name(opts, "command") {

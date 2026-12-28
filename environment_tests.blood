@@ -1,0 +1,194 @@
+namespace hookd
+
+priv fn environment_error(
+    text: str, support: RuntimeSupport, default_user_mode: bool,
+) -> Option<ConfigError> {
+    try {
+        let _cfg = parse_config_with_environment(text, support, default_user_mode)?
+        Option.None
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            Option.Some(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+        },
+    }
+}
+
+priv fn quadlet_config_text(user: str) -> str {
+    if user.len() > 0u64 {
+        "server:\n  port: 8787\noctocat/demo:\n  - name: deploy\n    event: push\n    quadlet:\n      user: $user\n      name: demo\n      container: |\n        [Container]\n"
+    } else {
+        "server:\n  port: 8787\noctocat/demo:\n  - name: deploy\n    event: push\n    quadlet:\n      name: demo\n      container: |\n        [Container]\n"
+    }
+}
+
+test "quadlet configs are rejected on non-Linux platforms with location" {
+    let text = quadlet_config_text("")
+    let windows = environment_error(text, RuntimeSupport { os: .Windows }, false)
+    match windows {
+        .Some(err) => {
+            assert err.code == ErrorCode.CfgUnsupportedPlatform
+            assert err.line == 6u64
+            assert err.col == 5u64
+            assert err.trace == "octocat/demo[0].quadlet"
+            assert err.message.contains("Windows")
+            assert err.hint.contains("Linux with systemd")
+        },
+        .None => assert false,
+    }
+
+    let macos = environment_error(text, RuntimeSupport { os: .MacOs }, false)
+    match macos {
+        .Some(err) => {
+            assert err.code == ErrorCode.CfgUnsupportedPlatform
+            assert err.message.contains("macOS")
+        },
+        .None => assert false,
+    }
+
+    let wasm = environment_error(text, RuntimeSupport { os: .Wasm }, false)
+    match wasm {
+        .Some(err) => assert err.message.contains("Wasm"),
+        .None => assert false,
+    }
+}
+
+test "non-quadlet configs do not need systemd and work on Windows paths" {
+    let text = r#"server:
+  port: 8787
+  cwd: 'C:\work\repo'
+octocat/demo:
+  - name: build
+    event: push
+    run: 'echo %HOOKD_EVENT%'
+    cwd: 'C:\work\repo\scripts'
+"#
+    let cfg = parse_config(text)?
+    assert cfg.server.cwd == r#"C:\work\repo"#
+    assert cfg.repositories[0].commands[0].cwd == r#"C:\work\repo\scripts"#
+    assert cfg.repositories[0].commands[0].run == "echo %HOOKD_EVENT%"
+    assert environment_error(text, RuntimeSupport { os: .Windows }, true) is .None
+    assert environment_error(text, RuntimeSupport { os: .Linux }, true) is .None
+}
+
+test "quadlet configs require the systemd manager they target" {
+    let system_only = RuntimeSupport {
+        os: .Linux,
+        systemd_system: SystemdState.Ready,
+        systemd_user: SystemdState.Absent,
+        systemd_user_detail: "systemctl was not found in PATH",
+    }
+    assert environment_error(quadlet_config_text(""), system_only, false) is .None
+    assert environment_error(quadlet_config_text("false"), system_only, true) is .None
+
+    let user_missing = environment_error(quadlet_config_text(""), system_only, true)
+    match user_missing {
+        .Some(err) => {
+            assert err.code == ErrorCode.CfgSystemdUnavailable
+            assert err.trace == "octocat/demo[0].quadlet"
+            assert err.message.contains("systemd user manager")
+            assert err.message.contains("systemctl was not found in PATH")
+            assert err.hint.contains("remove quadlet commands")
+        },
+        .None => assert false,
+    }
+
+    let user_only = RuntimeSupport {
+        os: .Linux,
+        systemd_system: SystemdState.Stopped,
+        systemd_user: SystemdState.Ready,
+        systemd_system_detail: "systemd is not the init system (another init implementation may be running)",
+    }
+    assert environment_error(quadlet_config_text(""), user_only, true) is .None
+    assert environment_error(quadlet_config_text("true"), user_only, false) is .None
+
+    let system_missing = environment_error(quadlet_config_text("false"), user_only, true)
+    match system_missing {
+        .Some(err) => {
+            assert err.code == ErrorCode.CfgSystemdUnavailable
+            assert err.message.contains("systemd system manager")
+            assert err.message.contains("another init implementation")
+            assert err.hint.contains("start systemd system manager")
+        },
+        .None => assert false,
+    }
+
+    let broken = RuntimeSupport {
+        os: .Linux,
+        systemd_system: SystemdState.Broken,
+        systemd_system_detail: "systemd reports state 'degraded'",
+    }
+    match environment_error(quadlet_config_text(""), broken, false) {
+        .Some(err) => {
+            assert err.code == ErrorCode.CfgSystemdUnavailable
+            assert err.message.contains("degraded")
+            assert err.hint.contains("systemctl --failed")
+        },
+        .None => assert false,
+    }
+}
+
+test "systemctl probe classifies running, absent, stopped and broken states" {
+    let running = interpret_systemctl_probe(false, "running\n", "", 0i64, false)
+    assert running.state is SystemdState.Ready
+    assert running.detail == ""
+
+    let empty_ok = interpret_systemctl_probe(false, "", "", 0i64, false)
+    assert empty_ok.state is SystemdState.Ready
+
+    let degraded = interpret_systemctl_probe(false, "degraded\n", "", 1i64, false)
+    assert degraded.state is SystemdState.Broken
+    assert degraded.detail.contains("degraded")
+
+    let other_init = interpret_systemctl_probe(
+        false,
+        "",
+        "System has not been booted with systemd as init system (PID 1). Can't operate.",
+        1i64,
+        false,
+    )
+    assert other_init.state is SystemdState.Stopped
+    assert other_init.detail.contains("another init implementation")
+
+    let no_user_bus = interpret_systemctl_probe(true, "", "Failed to connect to bus: No medium found", 1i64, false)
+    assert no_user_bus.state is SystemdState.Stopped
+    assert no_user_bus.detail == "user systemd manager is not running"
+
+    let offline = interpret_systemctl_probe(false, "offline", "", 1i64, false)
+    assert offline.state is SystemdState.Stopped
+    assert offline.detail.contains("offline")
+
+    let timed_out = interpret_systemctl_probe(false, "", "", 0i64, true)
+    assert timed_out.state is SystemdState.Broken
+    assert timed_out.detail.contains("timed out")
+
+    let failure = interpret_systemctl_probe(false, "", "permission denied", 1i64, false)
+    assert failure.state is SystemdState.Stopped
+    assert failure.detail == "permission denied"
+}
+
+test "runtime support probing and Windows CLI paths" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.empty()
+    provide { std.sys.Process.Test, std.sys.Env.Fixed(move map) } {
+        let probe = probe_systemd(false)
+        assert probe.state is SystemdState.Ready
+        let support: RuntimeSupport = detect_runtime_support()
+        assert support.os == std.os.target()
+        if std.os.target() is .Linux {
+            assert support.systemd_system is SystemdState.Ready
+            assert support.systemd_user is SystemdState.Ready
+        } else {
+            assert support.systemd_system is SystemdState.Absent
+        }
+    }
+
+    let opts = parse_args([
+        "test",
+        "--event", "push",
+        "--config", r#"C:\Users\ada\hookd.yaml"#,
+        "--payload", r#"C:\Users\ada\payload.json"#,
+        "--repository", "ada/demo",
+    ])?
+    assert opts.config == r#"C:\Users\ada\hookd.yaml"#
+    assert opts.payload == r#"C:\Users\ada\payload.json"#
+    assert opts.repository == "ada/demo"
+}

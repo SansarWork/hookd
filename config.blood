@@ -1519,9 +1519,37 @@ priv fn parse_config_doc(doc: yaml.Doc, root: yaml.NodeId) -> Config fails { Con
     Config { server, repositories }
 }
 
+/// Whether any command uses a Podlet/Systemd Quadlet.
+pub fn config_has_quadlet(cfg: Config) -> bool {
+    for repo in cfg.repositories {
+        for cmd in repo.commands {
+            if cmd.quadlet is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Parses and validates a `hookd.yaml` document.
 /// Top-level keys are `server` and repository scope keys such as `octocat/hello-world`.
+/// This syntax/schema pass does not inspect the host OS or systemd; use
+/// [[parse_config_with_environment]] or [[load_config_file_for_host]] for that.
 pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    parse_config_inner(text, Option.None)?
+}
+
+/// Parses a config and validates environment-specific features (Quadlet/systemd) against
+/// `support` and the CLI's `default_user_mode`.
+pub fn parse_config_with_environment(
+    text: str, support: RuntimeSupport, default_user_mode: bool,
+) -> Config fails { ConfigError } {
+    parse_config_inner(text, Option.Some(EnvironmentCheck { support: support.clone(), default_user_mode }))?
+}
+
+priv fn parse_config_inner(
+    text: str, check: Option<EnvironmentCheck>,
+) -> Config fails { ConfigError } {
     let options: yaml.Options = yaml.Options { allow_duplicate_keys: false }
     let doc: yaml.Doc = try {
         yaml.parse_with(text, options)?
@@ -1547,7 +1575,11 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     let root: yaml.NodeId = resolved(doc, root_raw)
     let src: YamlSource = YamlSource.build(doc, text)
     let cfg: Config = try {
-        parse_config_doc(doc, root)?
+        let parsed: Config = parse_config_doc(doc, root)?
+        if check is .Some(env_check) {
+            validate_environment_in_doc(doc, root, parsed, env_check.support, env_check.default_user_mode)?
+        }
+        parsed
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             let out_line: u64 = line
@@ -1585,6 +1617,77 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         },
     }
     cfg
+}
+
+priv fn quadlet_key_node_in_command(doc: yaml.Doc, item: yaml.NodeId) -> Option<yaml.NodeId> {
+    for i in 0..doc.pair_count(item) {
+        match doc.at(item, i * 2u64) {
+            .Some(key_raw) => {
+                let key_node: yaml.NodeId = resolved(doc, key_raw)
+                if (doc.as_str(key_node) ?? "").trim() == "quadlet" {
+                    return Option.Some(key_node)
+                }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn validate_environment_in_doc(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    cfg: Config,
+    support: RuntimeSupport,
+    default_user_mode: bool,
+) fails { ConfigError } {
+    let repo_index: u64 = 0u64
+    for i in 0..doc.pair_count(root) {
+        match (doc.at(root, i * 2u64), doc.at(root, i * 2u64 + 1u64)) {
+            (.Some(key_raw), .Some(value_raw)) => {
+                let key_node: yaml.NodeId = resolved(doc, key_raw)
+                let key: str = (doc.as_str(key_node) ?? "").trim()
+                if key != "server" && key != "commands" && key.len() > 0u64 {
+                    if repo_index < cfg.repositories.len() {
+                        let repo = cfg.repositories[repo_index]
+                        let repo_node: yaml.NodeId = resolved(doc, value_raw)
+                        if doc.kind(repo_node) == yaml.NodeKind.Seq {
+                            let count: u64 = doc.child_count(repo_node)
+                            for j in 0..count {
+                                if j < repo.commands.len() {
+                                    match repo.commands[j].quadlet {
+                                        .Some(q) => {
+                                            match doc.at(repo_node, j) {
+                                                .Some(item_raw) => {
+                                                    let item: yaml.NodeId = resolved(doc, item_raw)
+                                                    if doc.kind(item) == yaml.NodeKind.Map {
+                                                        match quadlet_key_node_in_command(doc, item) {
+                                                            .Some(q_node) => {
+                                                                let user_mode: bool = quadlet_use_user_manager(q, default_user_mode)
+                                                                match quadlet_environment_error(q_node, support, user_mode) {
+                                                                    .Some(err) => fail err,
+                                                                    .None => {},
+                                                                }
+                                                            },
+                                                            .None => {},
+                                                        }
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    repo_index += 1u64
+                }
+            },
+            _ => {},
+        }
+    }
 }
 
 priv fn yaml_error_diag(err: yaml.Error) -> ConfigError {
@@ -1640,9 +1743,8 @@ pub fn config_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     "hookd.yaml"
 }
 
-/// Reads and validates a config file.
-pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
-    let text: str = try {
+priv fn read_config_text(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try {
         std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { kind, path: p } => {
@@ -1669,6 +1771,11 @@ pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { Config
             fail err
         },
     }
+}
+
+/// Reads and validates a config file (syntax and schema only).
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = read_config_text(path)?
     let cfg: Config = try {
         parse_config(text)?
     } catch {
@@ -1688,6 +1795,55 @@ pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { Config
         },
     }
     cfg
+}
+
+/// Reads a config file and validates environment-specific features (Quadlet/systemd) against
+/// the current host. Configs without Quadlets do not spawn `systemctl`.
+pub fn load_config_file_for_host(
+    path: str, default_user_mode: bool,
+) -> Config needs { std.sys.Fs, std.sys.Process } fails { ConfigError } {
+    let text: str = read_config_text(path)?
+    let cfg: Config = try {
+        parse_config(text)?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            let err: ConfigError = ConfigError {
+                message,
+                code,
+                hint,
+                file: path.clone(),
+                line,
+                col,
+                trace,
+                arg_index,
+                node_idx,
+            }
+            fail err
+        },
+    }
+    if !config_has_quadlet(cfg) {
+        return cfg
+    }
+    let support: RuntimeSupport = detect_runtime_support()
+    let checked: Config = try {
+        parse_config_with_environment(text, support, default_user_mode)?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            let err: ConfigError = ConfigError {
+                message,
+                code,
+                hint,
+                file: path.clone(),
+                line,
+                col,
+                trace,
+                arg_index,
+                node_idx,
+            }
+            fail err
+        },
+    }
+    checked
 }
 
 /// Whether `pattern` matches an incoming event name and action.
