@@ -1238,6 +1238,34 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
             "write each command as a '- name: ...' mapping with event/events and run/quadlet",
         )
     }
+    let run_declared: bool = map_value(doc, node, "run") is .Some(_)
+    for i in 0..doc.pair_count(node) {
+        match doc.at(node, i * 2u64) {
+            .Some(key_raw) => {
+                let key_node: yaml.NodeId = resolved(doc, key_raw)
+                let key: str = (doc.as_str(key_node) ?? "").trim()
+                let quadlet_only: bool = valid_quadlet_kind(key) || key == "file" || key == "dir"
+                    || key == "service" || key == "user" || key == "action"
+                if quadlet_only {
+                    if run_declared {
+                        fail cfg_error_at(
+                            key_node,
+                            ErrorCode.CfgConflict,
+                            "Quadlet option '$key' cannot be combined with 'run' in $what",
+                            "put Quadlet options under 'quadlet:' and remove 'run:', or remove '$key'",
+                        )
+                    }
+                    fail cfg_error_at(
+                        key_node,
+                        ErrorCode.CfgUnknownKey,
+                        "Quadlet option '$key' in $what must be nested under 'quadlet:'",
+                        "add a 'quadlet:' mapping and indent '$key:' underneath it",
+                    )
+                }
+            },
+            .None => {},
+        }
+    }
     check_keys(doc, node, ["name", "event", "events", "run", "quadlet", "cwd", "timeout_secs", "when"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
@@ -1256,6 +1284,16 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
     }
     let label: str = "command '$name'"
     let run_field: Option<str> = optional_str(doc, node, "run", label)?
+    if run_field is .Some(_) && run_declared {
+        if map_value(doc, node, "quadlet") is .Some(quadlet_id) && !doc.is_null(quadlet_id) {
+            fail cfg_error_at(
+                field_node(doc, node, "run"),
+                ErrorCode.CfgConflict,
+                "$label must set only one of 'run' and 'quadlet'",
+                "keep either 'run:' for a shell command or 'quadlet:' for a Podman/Systemd unit",
+            )
+        }
+    }
     let quadlet_field: Option<QuadletConfig> = parse_quadlet_field(doc, node, label)?
     let run: str = ""
     let quadlet: Option<QuadletConfig> = Option.None

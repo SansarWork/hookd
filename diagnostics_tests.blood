@@ -107,14 +107,16 @@ octocat/demo:
     run: |
       echo one
       echo two
+  - name: deploy2
+    event: push
     quadlet:
       container: |
         [Container]
         Image=example/app:latest
 "#)
     assert quadlet_after_block.code == ErrorCode.CfgMissingField
-    assert quadlet_after_block.line == 10u64
-    assert quadlet_after_block.trace == "octocat/demo[0].quadlet"
+    assert quadlet_after_block.line == 12u64
+    assert quadlet_after_block.trace == "octocat/demo[1].quadlet"
     assert quadlet_after_block.hint.contains("name:")
 
     let rendered = render_error(ConfigError {
@@ -129,6 +131,68 @@ octocat/demo:
     })
     assert rendered.contains("[HOOKD-CFG002] hookd.yaml:2:3 (server.prot)")
     assert rendered.contains("hint: did you mean 'port'?")
+}
+
+test "conflict diagnostics point at the conflicting option" {
+    let run_quad = config_diagnostic(r#"server:
+  port: 8787
+octocat/demo:
+  - name: deploy
+    event: push
+    run: echo hi
+    quadlet:
+      pod: |
+        [Pod]
+"#)
+    assert run_quad.code == ErrorCode.CfgConflict
+    assert run_quad.line == 6u64
+    assert run_quad.trace == "octocat/demo[0].run"
+    assert run_quad.hint.contains("keep either 'run:'")
+    assert run_quad.hint.contains("'quadlet:'")
+
+    let run_quadlet_option = config_diagnostic(r#"server:
+  port: 8787
+octocat/demo:
+  - name: deploy
+    event: push
+    run: echo hi
+    file: ./demo.container
+"#)
+    assert run_quadlet_option.code == ErrorCode.CfgConflict
+    assert run_quadlet_option.line == 7u64
+    assert run_quadlet_option.trace == "octocat/demo[0].file"
+    assert run_quadlet_option.hint.contains("remove 'run:'")
+
+    let file_and_type = config_diagnostic(r#"server:
+  port: 8787
+octocat/demo:
+  - name: deploy
+    event: push
+    quadlet:
+      file: ./api.pod
+      container: |
+        [Container]
+"#)
+    assert file_and_type.code == ErrorCode.CfgConflict
+    assert file_and_type.line == 8u64
+    assert file_and_type.trace == "octocat/demo[0].quadlet.container"
+    assert file_and_type.hint.contains("not both")
+
+    let two_types = config_diagnostic(r#"server:
+  port: 8787
+octocat/demo:
+  - name: deploy
+    event: push
+    quadlet:
+      container: |
+        [Container]
+      pod: |
+        [Pod]
+"#)
+    assert two_types.code == ErrorCode.CfgConflict
+    assert two_types.line == 9u64
+    assert two_types.trace == "octocat/demo[0].quadlet.pod"
+    assert two_types.hint.contains("only one type key")
 }
 
 test "yaml syntax diagnostics carry code, line, column and hint" {
