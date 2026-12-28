@@ -47,8 +47,23 @@ EVENT PATTERNS:
   pull_request.closed   only the closed action of pull_request
   *.opened              any event whose action is opened
 
+Any GitHub webhook event works: create/delete (branches and tags), release,
+package, registry_package, workflow_run, check_run, discussion, and so on.
 Each entry under `commands` can list many patterns in `events`, so one command
 can run for one or many events.
+
+PAYLOAD FILTERS:
+  Add a `when` mapping to match values in the JSON payload. All keys in one
+  mapping must match; a list of mappings is OR; a value may be a scalar, a
+  list of alternatives, or a `*` wildcard.
+  Examples:
+    event: create            when: { ref_type: tag }
+    event: push              when: { ref: "refs/tags/*" }
+    event: release.created   when: { release.draft: true }
+    events: [package.published, registry_package.published]
+    when:
+      - package.package_type: [container, docker]
+      - registry_package.package_type: [container, docker]
 
 EVENT ENVIRONMENT:
   Commands receive HOOKD_EVENT, HOOKD_EVENT_NAME, HOOKD_ACTION,

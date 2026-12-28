@@ -248,3 +248,46 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
         }
     }
 }
+
+test "webhook handler applies payload filters" {
+    provide { std.sys.Host, Runner.Shell } {
+        let cfg = Config {
+            server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
+            commands: [
+                CommandConfig {
+                    name: "tag-only"
+                    events: ["create"]
+                    run: r#"printf '%s' "$HOOKD_REF""#
+                    when: [
+                        FilterGroup {
+                            conditions: [PayloadFilter { path: "ref_type", values: ["tag"] }]
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move cfg) } {
+            let tag_body = r#"{"ref":"v1.0.0","ref_type":"tag"}"#
+            let tag = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: create", tag_body)
+            assert tag.status == 200u16
+            match tag.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"matched\":1")
+                    assert text.contains("\"succeeded\":1")
+                },
+                _ => assert false,
+            }
+
+            let branch_body = r#"{"ref":"main","ref_type":"branch"}"#
+            let branch = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: create", branch_body)
+            assert branch.status == 200u16
+            match branch.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"matched\":0")
+                    assert text.contains("\"ok\":true")
+                },
+                _ => assert false,
+            }
+        }
+    }
+}

@@ -18,6 +18,14 @@ priv fn host_error_of(text: str) -> str {
     }
 }
 
+priv fn matched_names(cfg: Config, event_name: str, action: str, payload: str) -> str {
+    let names: Vec<str> = []
+    for cmd in matching_commands(cfg, event_name, action, payload) {
+        names.push(cmd.name.clone())
+    }
+    std.text.join(names, ",")
+}
+
 test "config reads server fields and one-or-many events" {
     let cfg = parse_config(r#"
 server:
@@ -217,6 +225,133 @@ test "config reports useful YAML errors" {
     assert null_event.contains("'event' in command 'command-1' must be a string")
 }
 
+test "wildcard_match supports '*' and ignores ASCII case" {
+    assert wildcard_match("refs/tags/*", "refs/tags/v1.2.3")
+    assert wildcard_match("refs/tags/*", "refs/tags/")
+    assert !wildcard_match("refs/tags/*", "refs/heads/main")
+    assert wildcard_match("refs/*/v*", "refs/tags/v1")
+    assert wildcard_match("CONTAINER", "container")
+    assert wildcard_match("container", "CONTAINER")
+    assert wildcard_match("a*b*c", "aXXbYYc")
+    assert !wildcard_match("a*b*c", "aXXbYY")
+    assert wildcard_match("*", "anything")
+    assert wildcard_match("*", "")
+    assert wildcard_match("", "")
+    assert !wildcard_match("", "x")
+    assert wildcard_match("v1.0.*", "V1.0.0")
+    assert wildcard_match("a**b", "ab")
+    assert wildcard_match("release/*", "release/")
+}
+
+test "filter paths accept dotted JSON keys only" {
+    assert valid_filter_path("ref_type")
+    assert valid_filter_path("release.draft")
+    assert valid_filter_path("package.package_type")
+    assert valid_filter_path("a-b.c_1")
+    assert !valid_filter_path("")
+    assert !valid_filter_path(".ref")
+    assert !valid_filter_path("ref.")
+    assert !valid_filter_path("release..draft")
+    assert !valid_filter_path("bad path")
+    assert !valid_filter_path("refs/tags")
+    assert !valid_filter_path("release.*")
+}
+
+test "when filters parse and match tags, releases, packages and containers" {
+    let cfg = parse_config(r#"
+commands:
+  - name: tag-created
+    event: create
+    when:
+      ref_type: tag
+    run: echo tag
+
+  - name: tag-pushed
+    event: push
+    when:
+      ref: "refs/tags/*"
+    run: echo tag-push
+
+  - name: draft-release
+    event: release.created
+    when:
+      release.draft: true
+    run: echo draft
+
+  - name: stable-release
+    events: [release.published, release.released]
+    when:
+      release.draft: false
+    run: echo stable
+
+  - name: container-published
+    events: [package.published, registry_package.published]
+    when:
+      - package.package_type: [container, docker]
+      - registry_package.package_type: [container, docker]
+    run: echo container
+
+  - name: scoped
+    event: push
+    when:
+      repository.full_name: octocat/*
+    run: echo scoped
+
+  - name: unfiltered
+    event: "*"
+    run: echo any
+"#)?
+    assert cfg.commands.len() == 7
+    assert cfg.commands[0].when.len() == 1
+    assert cfg.commands[0].when[0].conditions.len() == 1
+    assert cfg.commands[0].when[0].conditions[0].path == "ref_type"
+    assert cfg.commands[0].when[0].conditions[0].values.len() == 1
+    assert cfg.commands[0].when[0].conditions[0].values[0] == "tag"
+    assert cfg.commands[4].when.len() == 2
+    assert cfg.commands[4].when[0].conditions[0].values.len() == 2
+    assert cfg.commands[5].when[0].conditions[0].path == "repository.full_name"
+
+    let tag_created = r#"{"ref":"v1.2.3","ref_type":"tag","repository":{"full_name":"octocat/demo"}}"#
+    assert matched_names(cfg, "create", "", tag_created) == "tag-created,unfiltered"
+    let branch_created = r#"{"ref":"feature","ref_type":"branch","repository":{"full_name":"octocat/demo"}}"#
+    assert matched_names(cfg, "create", "", branch_created) == "unfiltered"
+
+    let tag_push = r#"{"ref":"refs/tags/v1.2.3","repository":{"full_name":"octocat/demo"}}"#
+    assert matched_names(cfg, "push", "", tag_push) == "tag-pushed,scoped,unfiltered"
+    let other_repo_tag_push = r#"{"ref":"refs/tags/v1.2.3","repository":{"full_name":"other/demo"}}"#
+    assert matched_names(cfg, "push", "", other_repo_tag_push) == "tag-pushed,unfiltered"
+    let branch_push = r#"{"ref":"refs/heads/main","repository":{"full_name":"octocat/demo"}}"#
+    assert matched_names(cfg, "push", "", branch_push) == "scoped,unfiltered"
+
+    let draft_created = r#"{"action":"created","release":{"draft":true,"prerelease":false,"tag_name":"v0.1.0"}}"#
+    assert matched_names(cfg, "release", "created", draft_created) == "draft-release,unfiltered"
+    let release_published = r#"{"action":"published","release":{"draft":false,"prerelease":true,"tag_name":"v1.0.0-rc1"}}"#
+    assert matched_names(cfg, "release", "published", release_published) == "stable-release,unfiltered"
+
+    let container_pkg = r#"{"action":"published","package":{"package_type":"container","name":"app"}}"#
+    assert matched_names(cfg, "package", "published", container_pkg) == "container-published,unfiltered"
+    let registry_container = r#"{"action":"published","registry_package":{"package_type":"CONTAINER","name":"app"}}"#
+    assert matched_names(cfg, "registry_package", "published", registry_container) == "container-published,unfiltered"
+    let npm_pkg = r#"{"action":"published","package":{"package_type":"npm","name":"lib"}}"#
+    assert matched_names(cfg, "package", "published", npm_pkg) == "unfiltered"
+
+    assert matched_names(cfg, "create", "", "") == "unfiltered"
+    assert matched_names(cfg, "issues", "opened", r#"{"action":"opened"}"#) == "unfiltered"
+}
+
+test "when filters report invalid shapes" {
+    assert config_error_of("commands:\n  - event: push\n    when: []\n    run: x\n").contains("must list at least one condition mapping")
+    assert config_error_of("commands:\n  - event: push\n    when: {}\n    run: x\n").contains("must not be empty")
+    assert config_error_of("commands:\n  - event: push\n    when: hello\n    run: x\n").contains("must be a mapping of payload fields or a list")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      - hello\n    run: x\n").contains("each 'when' entry in command 'command-1' must be a mapping")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      bad path: x\n    run: x\n").contains("invalid filter path 'bad path'")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      'release..draft': true\n    run: x\n").contains("invalid filter path 'release..draft'")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      ref: {a: b}\n    run: x\n").contains("must be a scalar or a list of scalars")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      ref: [a, [b]]\n    run: x\n").contains("must contain only scalar values")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      ref: []\n    run: x\n").contains("must list at least one value")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      ref: null\n    run: x\n").contains("must be a scalar or a list of scalars")
+}
+
 test "event patterns match bare, action, wildcard and wildcard action" {
     assert pattern_matches("*", "push", "")
     assert pattern_matches("*", "issues", "opened")
@@ -274,17 +409,17 @@ test "matching_commands keeps config order and handles many events" {
             CommandConfig { name: "third", events: ["*"], run: "c" },
         ],
     }
-    let opened = matching_commands(cfg, "issues", "opened")
+    let opened = matching_commands(cfg, "issues", "opened", "")
     assert opened.len() == 2
     assert opened[0].name == "first"
     assert opened[1].name == "third"
-    let reopened = matching_commands(cfg, "issues", "reopened")
+    let reopened = matching_commands(cfg, "issues", "reopened", "")
     assert reopened.len() == 2
     assert reopened[0].name == "first"
-    let closed = matching_commands(cfg, "issues", "closed")
+    let closed = matching_commands(cfg, "issues", "closed", "")
     assert closed.len() == 1
     assert closed[0].name == "third"
-    let pushed = matching_commands(cfg, "push", "")
+    let pushed = matching_commands(cfg, "push", "", "")
     assert pushed.len() == 2
     assert pushed[0].name == "second"
     assert pushed[1].name == "third"

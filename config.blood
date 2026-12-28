@@ -23,6 +23,18 @@ pub struct ServerConfig {
     pub max_body_bytes: u64 = 10485760
 }
 
+/// One payload condition: a dotted JSON field path and the values it may have.
+/// Values may contain `*`, which matches any run of characters (ASCII case-insensitive).
+pub struct PayloadFilter {
+    pub path: str
+    pub values: Vec<str>
+}
+
+/// A group of payload conditions that must all hold. A command matches when any group matches.
+pub struct FilterGroup {
+    pub conditions: Vec<PayloadFilter>
+}
+
 /// One command and the GitHub event patterns that trigger it.
 pub struct CommandConfig {
     pub name: str
@@ -30,6 +42,7 @@ pub struct CommandConfig {
     pub run: str
     pub cwd: str = ""
     pub timeout_secs: u64 = 0
+    pub when: Vec<FilterGroup> = []
 }
 
 /// A parsed and validated `hookd.yaml`.
@@ -94,6 +107,67 @@ pub fn valid_route_path(path: str) -> bool {
         }
     }
     true
+}
+
+/// Whether `path` is a dotted JSON field path such as `ref_type` or `release.draft`.
+pub fn valid_filter_path(path: str) -> bool {
+    if path.len() == 0u64 || path.starts_with(".") || path.ends_with(".") || path.contains("..") {
+        return false
+    }
+    for part in path.split(".") {
+        if part.len() == 0u64 {
+            return false
+        }
+        let bytes: [u8] = part
+        for b in bytes {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9') || b == '_' || b == '-'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// ASCII case-insensitive match where `*` in `pattern` matches any run of characters.
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pos: u64 = 0u64
+    let resume_at: u64 = 0u64
+    let has_star: bool = false
+    while ti < t.len {
+        if pi < p.len && p[pi] == '*' {
+            has_star = true
+            star_pos = pi
+            pi += 1u64
+            resume_at = ti
+        } else if pi < p.len && ascii_lower_byte(p[pi]) == ascii_lower_byte(t[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if has_star {
+            resume_at += 1u64
+            ti = resume_at
+            pi = star_pos + 1u64
+        } else {
+            return false
+        }
+    }
+    while pi < p.len && p[pi] == '*' {
+        pi += 1u64
+    }
+    pi == p.len
 }
 
 /// Parses an IPv4 address or `localhost` into the host-order integer `http.listen_on` wants.
@@ -276,13 +350,94 @@ priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<str> fai
     patterns
 }
 
+priv fn filter_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.is_null(node) {
+        fail ConfigError { message: message.clone() }
+    }
+    match doc.as_str(node) {
+        .Some(text) => text,
+        .None => fail ConfigError { message: message.clone() },
+    }
+}
+
+priv fn parse_filter_group(doc: yaml.Doc, id: yaml.NodeId, label: str) -> FilterGroup fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.kind(node) != yaml.NodeKind.Map {
+        fail ConfigError { message: "each 'when' entry in $label must be a mapping of payload fields" }
+    }
+    let pairs: u64 = doc.pair_count(node)
+    ensure(pairs > 0u64, "a 'when' entry in $label must not be empty")?
+    let conditions: Vec<PayloadFilter> = []
+    for i in 0..pairs {
+        match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
+            (.Some(key_id), .Some(value_id)) => {
+                let path: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+                ensure(
+                    valid_filter_path(path),
+                    "invalid filter path '$path' in $label: use dotted keys like ref_type, release.draft or package.package_type",
+                )?
+                let value_node: yaml.NodeId = resolved(doc, value_id)
+                let values: Vec<str> = []
+                if doc.kind(value_node) == yaml.NodeKind.Seq {
+                    let count: u64 = doc.child_count(value_node)
+                    ensure(count > 0u64, "'$path' filter in $label must list at least one value")?
+                    for j in 0..count {
+                        match doc.at(value_node, j) {
+                            .Some(item_id) => values.push(filter_text(
+                                doc,
+                                item_id,
+                                "'$path' filter in $label must contain only scalar values",
+                            )?),
+                            .None => {},
+                        }
+                    }
+                } else {
+                    values.push(filter_text(
+                        doc,
+                        value_node,
+                        "'$path' filter in $label must be a scalar or a list of scalars",
+                    )?)
+                }
+                conditions.push(PayloadFilter { path, values })
+            },
+            _ => {},
+        }
+    }
+    FilterGroup { conditions }
+}
+
+priv fn parse_when(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Vec<FilterGroup> fails { ConfigError } {
+    let groups: Vec<FilterGroup> = []
+    let .Some(id) = map_value(doc, map, "when") else { return groups }
+    if doc.is_null(id) {
+        return groups
+    }
+    if doc.kind(id) == yaml.NodeKind.Map {
+        groups.push(parse_filter_group(doc, id, label)?)
+        return groups
+    }
+    if doc.kind(id) == yaml.NodeKind.Seq {
+        let count: u64 = doc.child_count(id)
+        ensure(count > 0u64, "'when' in $label must list at least one condition mapping")?
+        for i in 0..count {
+            match doc.at(id, i) {
+                .Some(item_id) => groups.push(parse_filter_group(doc, item_id, label)?),
+                .None => {},
+            }
+        }
+        return groups
+    }
+    fail ConfigError { message: "'when' in $label must be a mapping of payload fields or a list of such mappings" }
+}
+
 priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConfig fails { ConfigError } {
     let what: str = "command #${index + 1}"
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Map {
         fail ConfigError { message: "$what must be a mapping (an item under 'commands')" }
     }
-    check_keys(doc, node, ["name", "event", "events", "run", "cwd", "timeout_secs"], what)?
+    check_keys(doc, node, ["name", "event", "events", "run", "cwd", "timeout_secs", "when"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
         .Some(n) => {
@@ -303,7 +458,8 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConf
     let events: Vec<str> = parse_events(doc, node, label)?
     let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
     let timeout_secs: u64 = optional_uint(doc, node, "timeout_secs", label)? ?? 0u64
-    CommandConfig { name, events, run, cwd, timeout_secs }
+    let when: Vec<FilterGroup> = parse_when(doc, node, label)?
+    CommandConfig { name, events, run, cwd, timeout_secs, when }
 }
 
 /// Parses and validates a `hookd.yaml` document.
@@ -409,21 +565,89 @@ pub fn pattern_matches(pattern: str, event_name: str, action: str) -> bool {
     name_ok && action_ok
 }
 
-/// Whether any event pattern on `cmd` matches the event.
-pub fn command_matches(cmd: CommandConfig, event_name: str, action: str) -> bool {
-    for pattern in cmd.events {
-        if pattern_matches(pattern, event_name, action) {
+priv fn json_cursor_text(cursor: std.json.Cursor) -> Option<str> {
+    try {
+        match cursor.kind()? {
+            std.json.Kind.Str => Option.Some(cursor.as_str()?),
+            std.json.Kind.Bool => {
+                if cursor.as_bool()? {
+                    Option.Some("true")
+                } else {
+                    Option.Some("false")
+                }
+            },
+            std.json.Kind.Number => {
+                let raw: [u8] = cursor.raw()?
+                Option.Some(std.bytes.to_str(raw)?)
+            },
+            std.json.Kind.Null => Option.Some("null"),
+            std.json.Kind.Array | std.json.Kind.Object => Option.None,
+        }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn json_path_text(body: [u8], path: str) -> Option<str> {
+    try {
+        let parts: Vec<str> = path.split(".")
+        let cursor: std.json.Cursor = std.json.Cursor.new(body)
+        for i in 0..parts.len() {
+            cursor = cursor.field(parts[i])?
+        }
+        json_cursor_text(cursor)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// Whether every condition in `group` holds against the JSON `payload`.
+pub fn filter_group_matches(group: FilterGroup, payload: str) -> bool {
+    let body: [u8] = payload
+    for filter in group.conditions {
+        let .Some(actual) = json_path_text(body, filter.path) else { return false }
+        let matched: bool = false
+        for expected in filter.values {
+            if wildcard_match(expected, actual) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether any `when` group matches the payload. No groups means no filter.
+pub fn filters_match(when: Vec<FilterGroup>, payload: str) -> bool {
+    if when.len() == 0u64 {
+        return true
+    }
+    for group in when {
+        if filter_group_matches(group, payload) {
             return true
         }
     }
     false
 }
 
-/// The configured commands matching an event, cloned in configuration order.
-pub fn matching_commands(cfg: Config, event_name: str, action: str) -> Vec<CommandConfig> {
+/// Whether `cmd` matches the event and its payload filters.
+pub fn command_matches(cmd: CommandConfig, event_name: str, action: str, payload: str) -> bool {
+    for pattern in cmd.events {
+        if pattern_matches(pattern, event_name, action) {
+            return filters_match(cmd.when, payload)
+        }
+    }
+    false
+}
+
+/// The configured commands matching an event and payload, cloned in configuration order.
+pub fn matching_commands(cfg: Config, event_name: str, action: str, payload: str) -> Vec<CommandConfig> {
     let out: Vec<CommandConfig> = []
     for cmd in cfg.commands {
-        if command_matches(cmd, event_name, action) {
+        if command_matches(cmd, event_name, action, payload) {
             out.push(cmd.clone())
         }
     }

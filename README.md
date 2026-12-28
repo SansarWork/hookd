@@ -8,6 +8,9 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 - Matches events by name, action, or wildcard: `push`, `issues`, `issues.opened`,
   `issues.*`, `*.opened`, `*`.
 - Lets one command subscribe to many events with an `events` list (or a single `event`).
+- Narrows matches by payload fields with `when` filters.
+- Works with any GitHub webhook event, including branch/tag `create` and `delete`, `release`
+  (including drafts), `package`, and `registry_package` (including container images).
 - Passes event metadata to commands through `HOOKD_*` environment variables and writes the
   raw JSON payload to a temporary file named by `HOOKD_PAYLOAD_PATH`.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
@@ -84,7 +87,25 @@ commands:
     run: |
       echo "$HOOKD_EVENT from $HOOKD_REPOSITORY"
       jq -r '.action // empty' "$HOOKD_PAYLOAD_PATH"
+
+  # Payload filters for tags, releases and container packages:
+  - name: tag-created
+    event: create
+    when:
+      ref_type: tag
+    run: 'echo "new tag $HOOKD_REF"'
+
+  - name: container-published
+    events: [package.published, registry_package.published]
+    when:
+      - package.package_type: [container, docker]
+      - registry_package.package_type: [container, docker]
+    run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
 ```
+
+Any GitHub webhook event can be used by its `X-GitHub-Event` name; optional `.action` comes
+from the payload's top-level `action`. See [Payload filters](#payload-filters-when) and
+[Tags, releases, packages and containers](#tags-releases-packages-and-containers).
 
 ### `server` fields
 
@@ -111,9 +132,11 @@ CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
 | `run` | yes | Shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). |
 | `cwd` | no | Working directory for this command; falls back to `server.cwd`. |
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
+| `when` | no | Payload filters: a mapping of dotted JSON field paths to allowed values, or a list of such mappings (OR). See below. |
 
 Unknown keys, wrong types, duplicate YAML keys, empty values, duplicate names, and invalid
-patterns are rejected by `hookd check`, `hookd serve`, `hookd list`, and `hookd test`.
+patterns or filter paths are rejected by `hookd check`, `hookd serve`, `hookd list`, and
+`hookd test`.
 
 ### Event patterns
 
@@ -132,6 +155,80 @@ an action is present, otherwise just `issues`.
 Patterns are lowercase ASCII: letters, digits, `_`, `.`, and `*` in the forms above. Quote `*`
 when a pattern starts with it or could be read as a YAML alias: `event: "*"` or
 `events: ["*.opened"]`.
+
+### Payload filters (`when`)
+
+Event patterns match the event name and the top-level `action`. Many GitHub events carry the
+interesting detail elsewhere in the JSON payload, so a command can add a `when` filter:
+
+```yaml
+- name: tag-created
+  event: create
+  when:
+    ref_type: tag
+  run: 'echo "new tag $HOOKD_REF"'
+```
+
+- `when` is a mapping of dotted JSON field paths to expected values. All keys in one mapping
+  must match (AND).
+- A value may be a scalar, a list of alternatives (OR), or contain `*`, which matches any run
+  of characters. Comparison is ASCII case-insensitive for strings; booleans and numbers compare
+  as `true`/`false` and their JSON text (`42`, `1.5`).
+- The field path must point to a scalar JSON value (string, number, boolean). A missing field
+  or a non-scalar value makes that condition fail.
+- `when` may also be a list of mappings; those are alternatives (OR), while each mapping is
+  still AND. This lets one command cover events whose payload nests data under different keys:
+
+```yaml
+- name: container-published
+  events: [package.published, registry_package.published]
+  when:
+    - package.package_type: [container, docker]
+    - registry_package.package_type: [container, docker]
+  run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
+```
+
+### Tags, releases, packages and containers
+
+`hookd` has no fixed event allowlist: any `X-GitHub-Event` name and payload `action` can be
+matched, and `when` narrows by payload fields. Common examples:
+
+| Goal | Event pattern | `when` filter |
+| --- | --- | --- |
+| Tag created | `create` | `ref_type: tag` |
+| Tag deleted | `delete` | `ref_type: tag` |
+| Tag pushed (e.g. `v1.2.3`) | `push` | `ref: "refs/tags/*"` |
+| Branch created / deleted | `create` / `delete` | `ref_type: branch` |
+| Draft release saved | `release.created` | `release.draft: true` |
+| Draft release edited / deleted | `release.edited` / `release.deleted` | `release.draft: true` |
+| Stable release published | `release.published` or `release.released` | `release.draft: false`, `release.prerelease: false` |
+| Pre-release published | `release.published` or `release.prereleased` | `release.prerelease: true` |
+| Any package published | `package.published` or `registry_package.published` | none |
+| Container image pushed | `package.published` / `registry_package.published` | `package_type: container` (or list `[container, docker]`) |
+| npm package published | `package.published` | `package.package_type: npm` |
+
+Notes:
+
+- **Tags:** GitHub has no separate `tag` event. Tag creation and deletion are `create` and
+  `delete` deliveries whose payload has `ref_type: tag` (branch events share those event
+  names). Pushing an existing tag is a `push` event whose `ref` starts with `refs/tags/`;
+  for `create`/`delete`, `HOOKD_REF` is the tag or branch name.
+- **Releases and drafts:** `release` actions are `created`, `edited`, `deleted`, `prereleased`,
+  `published`, `unpublished`, and `released`. A draft is saved as `release.created` with
+  `release.draft: true`. `release.published` fires for stable releases, pre-releases, and
+  drafts that are published; filter `release.prerelease` when you need to tell them apart
+  (pre-releases published from a draft may emit `published` without `prereleased`). Useful
+  payload fields include `release.tag_name`, `release.name`, `release.body`,
+  `release.html_url`, and `release.assets`.
+- **Packages and containers:** GitHub Packages deliveries use the `package` event (actions
+  `published`, `updated`); older integrations and GitHub Actions historically use
+  `registry_package` with the same actions. The package type lives at `package.package_type`
+  or `registry_package.package_type`; container images on GHCR report `container`/`CONTAINER`
+  (matched case-insensitively), and `[container, docker]` also covers the older Docker
+  registry type. Use the OR-group example above to accept either payload shape.
+- **Everything else:** the same mechanism covers `workflow_run.completed`, `check_run`,
+  `issue_comment.created`, `discussion`, `branch_protection_rule`, and any other webhook
+  event; inspect `$HOOKD_PAYLOAD_PATH` with `jq` for fields you need in scripts.
 
 ### Environment passed to commands
 
