@@ -67,10 +67,16 @@ pub struct CommandConfig {
     pub when: Option<Condition> = Option.None
 }
 
+/// One repository scope: the commands that run only for deliveries from this repository.
+pub struct RepositoryConfig {
+    pub name: str
+    pub commands: Vec<CommandConfig>
+}
+
 /// A parsed and validated `hookd.yaml`.
 pub struct Config {
     pub server: ServerConfig
-    pub commands: Vec<CommandConfig>
+    pub repositories: Vec<RepositoryConfig>
 }
 
 priv fn ensure(ok: bool, message: str) fails { ConfigError } {
@@ -112,6 +118,42 @@ pub fn valid_event_pattern(pattern: str) -> bool {
         return valid_pattern_segment(parts[0]) && valid_pattern_segment(parts[1])
     }
     false
+}
+
+/// Whether `name` is a repository scope key: `owner/repo` or a nested name like
+/// `owner/group/repo`. Each segment may contain letters, digits, `_`, `-`, `.` or `*`.
+pub fn valid_repository_key(name: str) -> bool {
+    if name.len() == 0u64 || name.starts_with("/") || name.ends_with("/") || name.contains("//") {
+        return false
+    }
+    let parts: Vec<str> = name.split("/")
+    if parts.len() < 2u64 {
+        return false
+    }
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            return false
+        }
+        let bytes: [u8] = part
+        for b in bytes {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '*'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether `name` is a concrete repository full name (no wildcards), e.g. `octocat/hello`.
+pub fn valid_repository_name(name: str) -> bool {
+    valid_repository_key(name) && !name.contains("*")
+}
+
+/// Whether a repository scope key matches `repository` (ASCII case-insensitive, `*` wildcards).
+pub fn repository_matches(key: str, repository: str) -> bool {
+    repository.len() > 0u64 && wildcard_match(key, repository)
 }
 
 /// Whether an event's webhook route path is valid for the HTTP router.
@@ -158,6 +200,20 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
     } else {
         b
     }
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    for i in 0..ab.len {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
 }
 
 /// ASCII case-insensitive match where `*` in `pattern` matches any run of characters.
@@ -846,11 +902,11 @@ priv fn parse_quadlet_field(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Opti
     Option.Some(parse_quadlet(doc, id, label)?)
 }
 
-priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConfig fails { ConfigError } {
-    let what: str = "command #${index + 1}"
+priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: str) -> CommandConfig fails { ConfigError } {
+    let what: str = "command #${index + 1} in repository '$repository'"
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Map {
-        fail ConfigError { message: "$what must be a mapping (an item under 'commands')" }
+        fail ConfigError { message: "$what must be a mapping" }
     }
     check_keys(doc, node, ["name", "event", "events", "run", "quadlet", "cwd", "timeout_secs", "when"], what)?
 
@@ -885,7 +941,33 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConf
     CommandConfig { name, events, run, quadlet, cwd, timeout_secs, when }
 }
 
+priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> RepositoryConfig fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.kind(node) != yaml.NodeKind.Seq {
+        fail ConfigError { message: "repository '$name' must map to a list of command mappings" }
+    }
+    let count: u64 = doc.child_count(node)
+    ensure(count > 0u64, "repository '$name' must define at least one command")?
+    let commands: Vec<CommandConfig> = []
+    for i in 0..count {
+        match doc.at(node, i) {
+            .Some(item_id) => commands.push(parse_command(doc, item_id, i, name)?),
+            .None => {},
+        }
+    }
+    for i in 0..commands.len() {
+        for j in 0..i {
+            ensure(
+                commands[i].name != commands[j].name,
+                "duplicate command name '${commands[i].name}' in repository '$name'",
+            )?
+        }
+    }
+    RepositoryConfig { name: name.clone(), commands }
+}
+
 /// Parses and validates a `hookd.yaml` document.
+/// Top-level keys are `server` and repository scope keys such as `octocat/hello-world`.
 pub fn parse_config(text: str) -> Config fails { ConfigError } {
     let options: yaml.Options = yaml.Options { allow_duplicate_keys: false }
     let doc: yaml.Doc = try {
@@ -894,40 +976,55 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
         yaml.Error { line, col, msg, .. } => fail ConfigError { message: "YAML error at line $line, column $col: $msg" },
     }
     let .Some(root_raw) = doc.root_id() else {
-        fail ConfigError { message: "config is empty; define 'server' and a 'commands' list" }
+        fail ConfigError { message: "config is empty; define 'server' and at least one repository section like 'octocat/hello-world:'" }
     }
     let root: yaml.NodeId = resolved(doc, root_raw)
     if doc.kind(root) != yaml.NodeKind.Map {
         fail ConfigError { message: "config root must be a mapping" }
     }
-    check_keys(doc, root, ["server", "commands"], "config")?
 
     let server: ServerConfig = parse_server(doc, map_value(doc, root, "server"))?
-    let commands_node: Option<yaml.NodeId> = map_value(doc, root, "commands")
-    let .Some(node) = commands_node else {
-        fail ConfigError { message: "config must define a 'commands' list with at least one command" }
-    }
-    if doc.kind(node) != yaml.NodeKind.Seq {
-        fail ConfigError { message: "'commands' must be a list of command mappings" }
-    }
-    let count: u64 = doc.child_count(node)
-    ensure(count > 0u64, "config must define at least one command under 'commands'")?
-    let commands: Vec<CommandConfig> = []
-    for i in 0..count {
-        match doc.at(node, i) {
-            .Some(item_id) => commands.push(parse_command(doc, item_id, i)?),
-            .None => {},
+    let repositories: Vec<RepositoryConfig> = []
+    let seen_repositories: Vec<str> = []
+    for i in 0..doc.pair_count(root) {
+        match (doc.at(root, i * 2u64), doc.at(root, i * 2u64 + 1u64)) {
+            (.Some(key_id), .Some(value_id)) => {
+                let key_node: yaml.NodeId = resolved(doc, key_id)
+                let key: str = match doc.as_str(key_node) {
+                    .Some(raw_key) => raw_key.trim(),
+                    .None => fail ConfigError {
+                        message: "config keys must be strings: 'server' or repository names like 'octocat/hello-world'",
+                    },
+                }
+                match key {
+                    "server" => {},
+                    "commands" => fail ConfigError {
+                        message: "top-level 'commands' is not supported; scope commands under repository keys such as 'octocat/hello-world:'",
+                    },
+                    _ => {
+                        ensure(
+                            valid_repository_key(key),
+                            "unknown key '$key' in config: top-level keys are 'server' and repository names like 'octocat/hello-world' or 'group/sub/repo'",
+                        )?
+                        for seen in seen_repositories {
+                            ensure(
+                                !ascii_eq_ci(seen, key),
+                                "duplicate repository '$key' (repository keys are case-insensitive)",
+                            )?
+                        }
+                        seen_repositories.push(key.clone())
+                        repositories.push(parse_repository(doc, key, value_id)?)
+                    },
+                }
+            },
+            _ => {},
         }
     }
-    for i in 0..commands.len() {
-        for j in 0..i {
-            ensure(
-                commands[i].name != commands[j].name,
-                "duplicate command name '${commands[i].name}'",
-            )?
-        }
-    }
-    Config { server, commands }
+    ensure(
+        repositories.len() > 0u64,
+        "config must define at least one repository section (e.g. 'octocat/hello-world:' with a list of commands)",
+    )?
+    Config { server, repositories }
 }
 
 /// Resolves the config path: an explicit `--config`, then `$HOOKD_CONFIG`, then `hookd.yaml`
@@ -1102,12 +1199,35 @@ pub fn command_matches(cmd: CommandConfig, event_name: str, action: str, payload
     event_ok && option_condition_matches(cmd.when, body)
 }
 
-/// The configured commands matching an event and payload, cloned in configuration order.
-pub fn matching_commands(cfg: Config, event_name: str, action: str, payload: str) -> Vec<CommandConfig> {
+/// The total number of configured commands across all repository scopes.
+pub fn command_count(cfg: Config) -> u64 {
+    let count: u64 = 0u64
+    for repo in cfg.repositories {
+        count += repo.commands.len()
+    }
+    count
+}
+
+/// The delivery fields used to select matching commands.
+pub struct MatchQuery {
+    pub repository: str
+    pub event_name: str
+    pub action: str
+    pub payload: str
+}
+
+/// The configured commands matching a repository, event and payload, cloned in
+/// configuration order. A command only matches when its repository scope key matches
+/// `query.repository` (from the payload's `repository.full_name` or `--repository`).
+pub fn matching_commands(cfg: Config, query: MatchQuery) -> Vec<CommandConfig> {
     let out: Vec<CommandConfig> = []
-    for cmd in cfg.commands {
-        if command_matches(cmd, event_name, action, payload) {
-            out.push(cmd.clone())
+    for repo in cfg.repositories {
+        if repository_matches(repo.name, query.repository) {
+            for cmd in repo.commands {
+                if command_matches(cmd, query.event_name, query.action, query.payload) {
+                    out.push(cmd.clone())
+                }
+            }
         }
     }
     out

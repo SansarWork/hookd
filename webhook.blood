@@ -240,7 +240,12 @@ priv fn execute_command(
 pub layer Runner.Shell(default_user_mode: bool): Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Telemetry } {
     fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult> {
         let results: Vec<CommandResult> = []
-        let cmds: Vec<CommandConfig> = matching_commands(cfg, vars.event_name, vars.action, payload)
+        let cmds: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
+            repository: vars.repository.clone(),
+            event_name: vars.event_name.clone(),
+            action: vars.action.clone(),
+            payload: payload.clone(),
+        })
         if cmds.len() == 0u64 {
             return results
         }

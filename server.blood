@@ -184,20 +184,23 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner, Teleme
         let port: u16 = cfg.server.port
         let host: str = cfg.server.host.clone()
         let path: str = cfg.server.path.clone()
-        let command_count: u64 = cfg.commands.len()
+        let total_commands: u64 = command_count(cfg)
+        let total_repositories: u64 = cfg.repositories.len()
         let has_secret: bool = cfg.server.secret.len() > 0u64
         let options: http.ServeOptions = http.ServeOptions {
             addr,
             config: http.Config { max_body: cfg.server.max_body_bytes },
         }
-        for cmd in cfg.commands {
-            let events_text: str = std.text.join(event_patterns(cmd), ", ")
-            std.sys.Stdio.eprintln("hookd: loaded '${cmd.name}' on $events_text")
+        for repo in cfg.repositories {
+            for cmd in repo.commands {
+                let events_text: str = std.text.join(event_patterns(cmd), ", ")
+                std.sys.Stdio.eprintln("hookd: loaded '${repo.name}: ${cmd.name}' on $events_text")
+            }
         }
         provide { HookApp(move cfg) } {
             let listener = http.listen_on(addr, port)?
             defer { std.sys.Net.close(move listener) ?? () }
-            std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($command_count command(s))")
+            std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
             if Telemetry.enabled() {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
             }

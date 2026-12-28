@@ -31,12 +31,28 @@ SERVE OPTIONS:
 TEST OPTIONS:
   -e, --event EVENT     GitHub event name, e.g. push or issues.opened
   -a, --action ACTION   Event action; overrides the payload's action field
+  -r, --repository REPO Repository scope, e.g. octocat/hello-world
   -p, --payload PATH    GitHub JSON payload file, or - for stdin
   --delivery ID         Delivery id (default local-test)
   --dry-run             Show matching commands without running them
 
 INIT OPTIONS:
   --force               Overwrite an existing config file
+
+CONFIGURATION:
+  hookd.yaml has `server:` plus one top-level key per repository, named by
+  its fully qualified repository name, each holding a list of commands:
+    octocat/hello-world:
+      - name: notify-push
+        event: push
+        run: ./deploy.sh
+    my-org/sub/project:
+      - name: triage-issues
+        event: issues.opened
+        run: ./triage.sh
+  Repository keys match the payload's repository.full_name case-insensitively;
+  `*` wildcards such as `my-org/*` are allowed. Commands only run for a
+  delivery whose repository matches their section.
 
 EVENT PATTERNS:
   *                     every event
@@ -49,8 +65,8 @@ EVENT PATTERNS:
 
 Any GitHub webhook event works: create/delete (branches and tags), release,
 package, registry_package, workflow_run, check_run, discussion, and so on.
-Each entry under `commands` can list many patterns in `events`, so one command
-can run for one or many events.
+Each command under a repository key can list many patterns in `events`, so
+one command can run for one or many events.
 
 PAYLOAD FILTERS:
   Add `when` to match values in the JSON payload. Keys in one mapping are
@@ -102,6 +118,7 @@ EXAMPLES:
   hookd init
   hookd check
   hookd list
+  hookd test --event issues.opened --repository octocat/hello-world --dry-run
   hookd test --event issues.opened --payload issue.json --dry-run
   hookd serve --port 8787 --secret-env GITHUB_WEBHOOK_SECRET
 "#
@@ -117,6 +134,7 @@ pub struct Options {
     pub secret_env: str = "",
     pub event: str = "",
     pub action: str = "",
+    pub repository: str = "",
     pub payload: str = "",
     pub delivery: str = "",
     pub dry_run: bool = false,
@@ -249,6 +267,11 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
             "-a" | "--action" => {
                 let (value, used) = option_value(args, i, flag, inline)?
                 opts.action = non_empty_value(value, flag, "action")?
+                used
+            },
+            "-r" | "--repository" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.repository = non_empty_value(value, flag, "repository name")?
                 used
             },
             "-p" | "--payload" => {

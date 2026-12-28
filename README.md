@@ -5,6 +5,8 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 
 - Receives GitHub webhooks over HTTP (`POST /webhook` by default).
 - Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
+- Scopes commands per repository: each top-level config key is a fully qualified repository name
+  (`owner/repo` or `group/sub/repo`) and only runs for matching `repository.full_name` values.
 - Matches events by name, action, or wildcard: `push`, `issues`, `issues.opened`,
   `issues.*`, `*.opened`, `*`.
 - Lets one command subscribe to many events with an `events` list (or a single `event`).
@@ -33,7 +35,7 @@ The package depends on `http`, `yaml`, and `otel` (see `package.blood` and `pack
 
 ```sh
 ./hookd init
-# edit hookd.yaml: set your commands and server options
+# edit hookd.yaml: set your repositories, commands and server options
 export GITHUB_WEBHOOK_SECRET="the-same-secret-you-enter-in-github"
 ./hookd check
 ./hookd list
@@ -69,7 +71,10 @@ server:
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
   max_body_bytes: 10485760 # largest accepted request body (default: 10 MiB)
 
-commands:
+# Each top-level key other than `server:` is a repository scope, named by the
+# repository's fully qualified name. Its commands only match deliveries whose
+# payload repository.full_name matches that key.
+octocat/hello-world:
   # One command matching one event:
   - name: notify-push
     event: push
@@ -132,11 +137,40 @@ commands:
         PublishPort=8080:8080
       name: demo-app
       action: restart
+
+# Another repository, including nested groups, on the same server:
+my-org/apps/web:
+  - name: deploy-web
+    event: release.published
+    run: ./scripts/deploy-web.sh
+
+# Wildcard scopes: match every repository under an owner or group:
+acme/*:
+  - name: audit-events
+    event: "*"
+    run: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'
+```
 ```
 
 Any GitHub webhook event can be used by its `X-GitHub-Event` name; optional `.action` comes
 from the payload's top-level `action`. See [Payload filters](#payload-filters-when) and
 [Tags, releases, packages and containers](#tags-releases-packages-and-containers).
+
+### Repository scopes
+
+The top-level keys of `hookd.yaml` are `server` and one or more repository scope keys. Each
+repository key maps to a list of commands and matches the delivery's
+`repository.full_name` (for example `octocat/hello-world` from the webhook payload):
+
+- Use the fully qualified repository name: `owner/repo` or a nested group path such as
+  `user/proj/repo`. Keys must contain at least two `/`-separated segments.
+- Matching is ASCII case-insensitive (`Octocat/Demo` and `octocat/demo` are the same scope).
+- `*` wildcards are allowed in a key, e.g. `octocat/*` or `acme/team-*`. All matching sections
+  run, with sections processed in configuration order.
+- Deliveries without a repository (`repository.full_name` missing or empty) match no repository
+  section. In `hookd test`, supply `--repository owner/repo` when the payload has none.
+- Command names must be unique within a repository section; different sections may reuse names.
+- The old top-level `commands:` key is rejected with a message pointing to repository scopes.
 
 ### `server` fields
 
@@ -154,20 +188,22 @@ from the payload's top-level `action`. See [Payload filters](#payload-filters-wh
 CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
 `--secret`, `--secret-env`.
 
-### `commands` fields
+### Command fields
+
+Each item in a repository section is a command:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `name` | no | Label used in logs and results. Defaults to `command-1`, `command-2`, …; names must be unique. |
+| `name` | no | Label used in logs and results. Defaults to `command-1`, `command-2`, …; names must be unique within a repository section. |
 | `event` **or** `events` | yes | One pattern (`event: push`), a list of patterns (`events: [issues.opened, push]`), or a mapping of patterns to optional per-event conditions (`events: { release.published: { when: ... }, release.released: }`). Setting both `event` and `events` is an error. |
 | `run` **or** `quadlet` | yes | `run` is a shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). `quadlet` manages a Podman/Systemd Quadlet instead. Exactly one is required. |
-| `cwd` | no | Working directory for this command; falls back to `server.cwd`. Also the base for a quadlet `source` path. |
+| `cwd` | no | Working directory for this command; falls back to `server.cwd`. Also the base for a quadlet `file` path. |
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
 | `when` | no | Payload condition tree (`and`, `or`, `xor`, `not`, field comparisons). At command level it applies to every event; under an `events` mapping entry it applies only to that event. See below. |
 
-Unknown keys, wrong types, duplicate YAML keys, empty values, duplicate names, and invalid
-patterns or filter paths are rejected by `hookd check`, `hookd serve`, `hookd list`, and
-`hookd test`.
+Unknown keys, wrong types, duplicate YAML keys, invalid repository keys, empty values,
+duplicate command names within a repository section, and invalid patterns or filter paths are
+rejected by `hookd check`, `hookd serve`, `hookd list`, and `hookd test`.
 
 ### Event patterns
 
@@ -191,6 +227,8 @@ when a pattern starts with it or could be read as a YAML alias: `event: "*"` or
 
 Event patterns match the event name and the top-level `action`. Many GitHub events carry the
 interesting detail elsewhere in the JSON payload, so conditions can be attached with `when`.
+The snippets below show commands inside a repository section; the repository key already scopes
+them to one repository (or wildcard pattern).
 
 #### Field conditions
 
@@ -339,7 +377,7 @@ Instead of `run`, a command can use `quadlet` to manage a Podman/Systemd Quadlet
   take inline Quadlet content for that type and require `name`.
 
 ```yaml
-commands:
+octocat/hello-world:
   - name: deploy-app
     event: push
     quadlet:
@@ -424,7 +462,7 @@ Commands inherit the server's environment plus these overrides:
 Example command using the payload with `jq`:
 
 ```yaml
-commands:
+octocat/hello-world:
   - name: label-issue
     events: [issues.opened]
     run: jq -r '.issue.title, .issue.html_url' "$HOOKD_PAYLOAD_PATH"
@@ -442,8 +480,8 @@ hookd <command> [options]
 | Command | What it does |
 | --- | --- |
 | `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Stops cleanly on `SIGINT`/`SIGTERM`. |
-| `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event locally, without the HTTP server or signature check. |
-| `list` | Prints the server settings, secret source (never the secret itself), and configured commands. |
+| `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
+| `list` | Prints the server settings, secret source (never the secret itself), and repository sections with their commands. |
 | `check` (alias: `validate`) | Parses and validates the config file and exits non-zero on errors. |
 | `init [PATH]` | Writes the starter config (default `hookd.yaml`); `--force` overwrites. |
 | `help`, `version` | Print help or the version. |
@@ -454,7 +492,7 @@ Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
 
 `--host HOST`, `--port PORT`, `--path PATH`, `--secret SECRET`, `--secret-env VAR`.
 
-Startup logs list every loaded command and its event patterns. Each delivery logs matched
+Startup logs list every loaded command with its repository scope and event patterns. Each delivery logs matched
 commands, status, duration, and any trimmed stdout/stderr to standard error.
 
 ### `test` options
@@ -462,16 +500,19 @@ commands, status, duration, and any trimmed stdout/stderr to standard error.
 ```sh
 ./hookd test --event issues.opened --payload issue.json
 ./hookd test --event issues --payload issue.json --dry-run
-./hookd test --event issues --action opened
+./hookd test --event issues --action opened --repository octocat/hello-world
 cat issue.json | ./hookd test --event issues --payload -
-./hookd test --event push --dry-run
+./hookd test --event push --repository octocat/hello-world --dry-run
 ```
 
 - `-e, --event EVENT`: concrete event name, optionally with `.action` (`issues.opened`). `*` is
   rejected here.
 - `-a, --action ACTION`: overrides the payload's `action` field.
+- `-r, --repository REPO`: repository scope to match, e.g. `octocat/hello-world`; overrides the
+  payload's `repository.full_name`. Use it when no payload (or a payload without `repository`)
+  is supplied.
 - `-p, --payload PATH`: JSON payload file, or `-` for stdin. Optional; without it the payload is
-  empty and fields like repository/sender are blank.
+  empty and fields like repository/sender are blank unless `--repository` is given.
 - `--delivery ID`: sets `HOOKD_DELIVERY` (default `local-test`).
 - `--dry-run`: prints matching commands and their effective settings without running them.
 
@@ -489,8 +530,10 @@ failed, and `2` for usage/config errors.
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
 
-Matching commands run in configuration order. A failing command does not stop later commands;
-its failure is recorded in the response (`ok: false`, `failed: 1`) and logs. The HTTP status is
+Only commands in repository sections matching the payload's `repository.full_name` are
+considered. Matching commands run in configuration order (repository sections in order, commands
+in each section). A failing command does not stop later commands; its failure is recorded in the
+response (`ok: false`, `failed: 1`) and logs. The HTTP status is
 still `200` so GitHub does not redeliver and duplicate successful side effects. `ping`
 deliveries follow the same matching rules as any other event.
 
@@ -560,8 +603,8 @@ tracing without stopping the server.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
 - `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
-- `config.blood` — config types, YAML parsing/validation, config file loading, host/path/pattern
-  checks, and event matching.
+- `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
+  file loading, host/path/pattern/repository checks, and event matching.
 - `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
   layer, environment and temp payload file handling.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
@@ -577,6 +620,8 @@ tracing without stopping the server.
 ## Notes and limits
 
 - Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
+- Repository scoping relies on the payload `repository.full_name`; deliveries without it match no
+  repository section.
 - The listener is HTTP-only and the HTTP server handles connections on one reactor thread;
   long-running commands delay other deliveries until they finish.
 - `server.cwd` and command `cwd` are passed to the child process as given; relative paths

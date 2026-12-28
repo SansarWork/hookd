@@ -95,7 +95,7 @@ test "quadlet target directory defaults and overrides" {
 
 test "config parses quadlet commands" {
     let cfg = parse_config(r#"
-commands:
+octocat/demo:
   - name: deploy
     event: push
     quadlet:
@@ -131,9 +131,9 @@ commands:
       file: ./src/original.container
       name: web-prod
 "#)?
-    assert cfg.commands.len() == 4
+    assert cfg.repositories[0].commands.len() == 4
 
-    let deploy = cfg.commands[0]
+    let deploy = cfg.repositories[0].commands[0]
     assert deploy.run == ""
     assert deploy.quadlet is .Some(_)
     match deploy.quadlet {
@@ -148,7 +148,7 @@ commands:
         .None => assert false,
     }
 
-    match cfg.commands[1].quadlet {
+    match cfg.repositories[0].commands[1].quadlet {
         .Some(q) => {
             assert q.name == "api"
             assert q.kind == "pod"
@@ -161,10 +161,10 @@ commands:
         },
         .None => assert false,
     }
-    assert cfg.commands[1].cwd == "/tmp/base"
-    assert cfg.commands[1].timeout_secs == 10
+    assert cfg.repositories[0].commands[1].cwd == "/tmp/base"
+    assert cfg.repositories[0].commands[1].timeout_secs == 10
 
-    match cfg.commands[2].quadlet {
+    match cfg.repositories[0].commands[2].quadlet {
         .Some(q) => {
             assert q.name == "backend"
             assert q.kind == "pod"
@@ -177,7 +177,7 @@ commands:
         .None => assert false,
     }
 
-    match cfg.commands[3].quadlet {
+    match cfg.repositories[0].commands[3].quadlet {
         .Some(q) => {
             assert q.name == "web-prod"
             assert q.kind == "container"
@@ -189,29 +189,29 @@ commands:
 }
 
 test "quadlet config reports invalid shapes" {
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    run: x\n    quadlet:\n      name: demo\n      container: x\n").contains("must set only one of 'run' and 'quadlet'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet: hello\n").contains("'quadlet' in command 'x' must be a mapping")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n").contains("must define 'file' (a Quadlet file path) or an inline type key")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      container: |\n        [Container]\n").contains("with inline 'container' content must define 'name'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: '   '\n").contains("'container' in quadlet of command 'x' must not be empty")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      type: container\n      container: x\n").contains("unknown key 'type'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      content: x\n").contains("unknown key 'content'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      source: x\n").contains("unknown key 'source'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      pod: y\n").contains("must define only one type key")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api.pod\n      container: x\n").contains("must set only one of 'file' and a type key")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api\n").contains("must have a Quadlet extension")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api.txt\n").contains("must have a Quadlet extension")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: '   '\n").contains("'file' in quadlet of command 'x' must not be empty")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file:\n        path: ./api.pod\n").contains("'file' in quadlet of command 'x' must be a path to a Quadlet file ending in")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      file: null\n").contains("'file' in quadlet of command 'x' must be a path to a Quadlet file ending in")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      pod: ./api.pod\n").contains("is for inline content; use 'file: ./api.pod' for a Quadlet file")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo.container\n      container: x\n").contains("must be the base name without '.container'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container:\n        Image: nope\n").contains("'container' in quadlet of command 'x' must contain inline Quadlet content")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: null\n").contains("'container' in quadlet of command 'x' must contain inline Quadlet content")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      action: stop\n").contains("must be 'start' or 'restart'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      user: alice\n").contains("'user' in quadlet of command 'x' must be a boolean")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      service: '../bad'\n").contains("invalid quadlet 'service'")
-    assert quadlet_config_error("commands:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      extra: 1\n").contains("unknown key 'extra' in quadlet of command 'x'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    run: x\n    quadlet:\n      name: demo\n      container: x\n").contains("must set only one of 'run' and 'quadlet'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet: hello\n").contains("'quadlet' in command 'x' must be a mapping")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n").contains("must define 'file' (a Quadlet file path) or an inline type key")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      container: |\n        [Container]\n").contains("with inline 'container' content must define 'name'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: '   '\n").contains("'container' in quadlet of command 'x' must not be empty")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      type: container\n      container: x\n").contains("unknown key 'type'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      content: x\n").contains("unknown key 'content'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      source: x\n").contains("unknown key 'source'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      pod: y\n").contains("must define only one type key")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api.pod\n      container: x\n").contains("must set only one of 'file' and a type key")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api\n").contains("must have a Quadlet extension")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      file: ./api.txt\n").contains("must have a Quadlet extension")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      file: '   '\n").contains("'file' in quadlet of command 'x' must not be empty")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      file:\n        path: ./api.pod\n").contains("'file' in quadlet of command 'x' must be a path to a Quadlet file ending in")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      file: null\n").contains("'file' in quadlet of command 'x' must be a path to a Quadlet file ending in")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      pod: ./api.pod\n").contains("is for inline content; use 'file: ./api.pod' for a Quadlet file")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo.container\n      container: x\n").contains("must be the base name without '.container'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container:\n        Image: nope\n").contains("'container' in quadlet of command 'x' must contain inline Quadlet content")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: null\n").contains("'container' in quadlet of command 'x' must contain inline Quadlet content")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      action: stop\n").contains("must be 'start' or 'restart'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      user: alice\n").contains("'user' in quadlet of command 'x' must be a boolean")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      service: '../bad'\n").contains("invalid quadlet 'service'")
+    assert quadlet_config_error("octocat/demo:\n  - name: x\n    event: push\n    quadlet:\n      name: demo\n      container: x\n      extra: 1\n").contains("unknown key 'extra' in quadlet of command 'x'")
 }
 
 test "execute_quadlet writes the unit file and reports success" {

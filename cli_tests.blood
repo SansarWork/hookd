@@ -20,6 +20,7 @@ test "cli defaults describe an empty invocation" {
     assert opts.secret_env == ""
     assert opts.event == ""
     assert opts.action == ""
+    assert opts.repository == ""
     assert opts.payload == ""
     assert opts.delivery == ""
     assert !opts.dry_run
@@ -60,6 +61,7 @@ test "cli parses test options and aliases" {
         "test",
         "-e", "issues.opened",
         "--action=closed",
+        "--repository", "octocat/hello-world",
         "-p", "payload.json",
         "--delivery", "d-1",
         "--dry-run",
@@ -68,6 +70,7 @@ test "cli parses test options and aliases" {
     assert opts.config == "cfg.yaml"
     assert opts.event == "issues.opened"
     assert opts.action == "closed"
+    assert opts.repository == "octocat/hello-world"
     assert opts.payload == "payload.json"
     assert opts.delivery == "d-1"
     assert opts.dry_run
@@ -77,10 +80,11 @@ test "cli parses test options and aliases" {
     assert stdin_payload.command == "trigger"
     assert stdin_payload.payload == "-"
 
-    let simulate = parse_args(["simulate", "-e", "issues.opened", "-a", "opened"])?
+    let simulate = parse_args(["simulate", "-e", "issues.opened", "-a", "opened", "-r", "my-org/group/repo"])?
     assert simulate.command == "simulate"
     assert simulate.event == "issues.opened"
     assert simulate.action == "opened"
+    assert simulate.repository == "my-org/group/repo"
 }
 
 test "cli collects positionals and boolean flags" {
@@ -109,6 +113,8 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["--port"]).contains("option '--port' requires a value")
     assert cli_error(["-c"]).contains("option '-c' requires a value")
     assert cli_error(["test", "--event"]).contains("option '--event' requires a value")
+    assert cli_error(["test", "--repository"]).contains("option '--repository' requires a value")
+    assert cli_error(["test", "-r", "  "]).contains("option '-r' requires a non-empty repository name")
     assert cli_error(["serve", "--bogus"]).contains("unknown option '--bogus'")
     assert cli_error(["serve", "-x"]).contains("unknown option '-x'")
     assert cli_error(["serve", "--host", "  "]).contains("option '--host' requires a non-empty host")
