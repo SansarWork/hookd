@@ -1,0 +1,431 @@
+namespace hookd
+
+/// A configuration problem with a message that names the file or field at fault.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+pub const DEFAULT_HOST: str = "127.0.0.1"
+pub const DEFAULT_PORT: u16 = 8787
+pub const DEFAULT_PATH: str = "/webhook"
+pub const DEFAULT_MAX_BODY: u64 = 10485760
+
+/// Settings for the webhook HTTP listener.
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8787
+    pub path: str = "/webhook"
+    pub secret: str = ""
+    pub secret_env: str = ""
+    pub cwd: str = ""
+    pub timeout_secs: u64 = 0
+    pub max_body_bytes: u64 = 10485760
+}
+
+/// One command and the GitHub event patterns that trigger it.
+pub struct CommandConfig {
+    pub name: str
+    pub events: Vec<str>
+    pub run: str
+    pub cwd: str = ""
+    pub timeout_secs: u64 = 0
+}
+
+/// A parsed and validated `hookd.yaml`.
+pub struct Config {
+    pub server: ServerConfig
+    pub commands: Vec<CommandConfig>
+}
+
+priv fn ensure(ok: bool, message: str) fails { ConfigError } {
+    if !ok {
+        fail ConfigError { message: message.clone() }
+    }
+}
+
+priv fn valid_pattern_segment(seg: str) -> bool {
+    if seg == "*" {
+        return true
+    }
+    if seg.len() == 0 {
+        return false
+    }
+    let bytes: [u8] = seg
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `pattern` is `*`, `event`, `event.action`, `event.*` or `*.action`.
+pub fn valid_event_pattern(pattern: str) -> bool {
+    if pattern.len() == 0 {
+        return false
+    }
+    if pattern.starts_with(".") || pattern.ends_with(".") || pattern.contains("..") {
+        return false
+    }
+    let parts: Vec<str> = pattern.split(".")
+    if parts.len() == 1 {
+        return valid_pattern_segment(parts[0])
+    }
+    if parts.len() == 2 {
+        return valid_pattern_segment(parts[0]) && valid_pattern_segment(parts[1])
+    }
+    false
+}
+
+/// Whether an event's webhook route path is valid for the HTTP router.
+pub fn valid_route_path(path: str) -> bool {
+    if !path.starts_with("/") {
+        return false
+    }
+    let bytes: [u8] = path
+    for b in bytes {
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        if b == '?' || b == '#' || b == '{' || b == '}' || b == '*' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an IPv4 address or `localhost` into the host-order integer `http.listen_on` wants.
+pub fn parse_host(host: str) -> u32 fails { ConfigError } {
+    let h: str = host.trim()
+    if h == "localhost" {
+        return 2130706433u32
+    }
+    let parts: Vec<str> = h.split(".")
+    if parts.len() != 4 {
+        fail ConfigError { message: "invalid host '$h': expected an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0) or localhost" }
+    }
+    let addr: u32 = 0u32
+    for part in parts {
+        if part.len() == 0 || part.len() > 3 {
+            fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" }
+        }
+        let n: u64 = try {
+            std.num.parse_u64(part)?
+        } catch {
+            std.Malformed { .. } => fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" },
+            std.Overflow { .. } => fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" },
+        }
+        if n > 255u64 {
+            fail ConfigError { message: "invalid host '$h': each IPv4 part must be 0..255" }
+        }
+        addr = (addr << 8u32) | n.to_u32()
+    }
+    addr
+}
+
+priv fn resolved(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    doc.resolve(id) ?? id
+}
+
+priv fn check_keys(doc: yaml.Doc, map: yaml.NodeId, allowed: [str], what: str) fails { ConfigError } {
+    for i in 0..doc.pair_count(map) {
+        match doc.at(map, i * 2u64) {
+            .Some(key_id) => {
+                let key_name: str = doc.as_str(resolved(doc, key_id)) ?? ""
+                let known: bool = false
+                for name in allowed {
+                    if key_name == name {
+                        known = true
+                    }
+                }
+                if !known {
+                    fail ConfigError { message: "unknown key '$key_name' in $what" }
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Looks up `key` in a mapping and resolves YAML aliases to the target node.
+priv fn map_value(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    match doc.get(map, key) {
+        .Some(id) => .Some(resolved(doc, id)),
+        .None => .None,
+    }
+}
+
+priv fn optional_str(doc: yaml.Doc, map: yaml.NodeId, key: str, what: str) -> Option<str> fails { ConfigError } {
+    let .Some(id) = map_value(doc, map, key) else { return .None }
+    if doc.is_null(id) {
+        return .None
+    }
+    match doc.as_str(id) {
+        .Some(text) => .Some(text),
+        .None => fail ConfigError { message: "'$key' in $what must be a string" },
+    }
+}
+
+priv fn optional_uint(doc: yaml.Doc, map: yaml.NodeId, key: str, what: str) -> Option<u64> fails { ConfigError } {
+    let .Some(id) = map_value(doc, map, key) else { return .None }
+    if doc.is_null(id) {
+        return .None
+    }
+    if doc.as_u64(id) is .Some(n) {
+        return .Some(n)
+    }
+    if doc.as_i64(id) is .Some(n) {
+        if n < 0i64 {
+            fail ConfigError { message: "'$key' in $what must not be negative" }
+        }
+        return .Some(n.to_u64())
+    }
+    fail ConfigError { message: "'$key' in $what must be an integer" }
+}
+
+priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fails { ConfigError } {
+    let out: ServerConfig = ServerConfig {}
+    let .Some(id) = opt else { return out }
+    if doc.kind(id) != yaml.NodeKind.Map {
+        fail ConfigError { message: "'server' must be a mapping" }
+    }
+    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes"], "server")?
+
+    if optional_str(doc, id, "host", "server")? is .Some(host) {
+        let trimmed: str = host.trim()
+        ensure(trimmed.len() > 0u64, "'host' in server must not be empty")?
+        let _ = parse_host(trimmed)?
+        out.host = trimmed
+    }
+    if optional_uint(doc, id, "port", "server")? is .Some(port) {
+        ensure(port >= 1u64 && port <= 65535u64, "'port' in server must be 1..65535")?
+        out.port = port.to_u16()
+    }
+    if optional_str(doc, id, "path", "server")? is .Some(path) {
+        let trimmed: str = path.trim()
+        ensure(valid_route_path(trimmed), "'path' in server must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'")?
+        out.path = trimmed
+    }
+    if optional_str(doc, id, "secret", "server")? is .Some(secret) {
+        out.secret = secret
+    }
+    if optional_str(doc, id, "secret_env", "server")? is .Some(secret_env) {
+        let trimmed: str = secret_env.trim()
+        ensure(trimmed.len() > 0u64, "'secret_env' in server must not be empty")?
+        out.secret_env = trimmed
+    }
+    ensure(out.secret.len() == 0 || out.secret_env.len() == 0, "server must set only one of 'secret' and 'secret_env'")?
+    if optional_str(doc, id, "cwd", "server")? is .Some(cwd) {
+        out.cwd = cwd
+    }
+    if optional_uint(doc, id, "timeout_secs", "server")? is .Some(secs) {
+        out.timeout_secs = secs
+    }
+    if optional_uint(doc, id, "max_body_bytes", "server")? is .Some(n) {
+        ensure(n >= 1u64, "'max_body_bytes' in server must be greater than 0")?
+        out.max_body_bytes = n
+    }
+    out
+}
+
+priv fn pattern_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.is_null(node) {
+        fail ConfigError { message: message.clone() }
+    }
+    match doc.as_str(node) {
+        .Some(text) => text.trim(),
+        .None => fail ConfigError { message: message.clone() },
+    }
+}
+
+priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<str> fails { ConfigError } {
+    let single: Option<yaml.NodeId> = map_value(doc, map, "event")
+    let many: Option<yaml.NodeId> = map_value(doc, map, "events")
+    let patterns: Vec<str> = []
+    match (single, many) {
+        (.Some(_), .Some(_)) => fail ConfigError { message: "$what must set only one of 'event' and 'events'" },
+        (.Some(id), .None) => {
+            patterns.push(pattern_text(doc, id, "'event' in $what must be a string")?)
+        },
+        (.None, .Some(id)) => {
+            if doc.kind(id) != yaml.NodeKind.Seq {
+                fail ConfigError { message: "'events' in $what must be a list of strings" }
+            }
+            let count: u64 = doc.child_count(id)
+            ensure(count > 0u64, "'events' in $what must list at least one event")?
+            for i in 0..count {
+                match doc.at(id, i) {
+                    .Some(item_id) => patterns.push(pattern_text(doc, item_id, "'events' in $what must contain only strings")?),
+                    .None => {},
+                }
+            }
+        },
+        (.None, .None) => fail ConfigError { message: "$what must define 'event' or 'events'" },
+    }
+    ensure(patterns.len() > 0u64, "$what must list at least one event")?
+    for p in patterns {
+        ensure(p.len() > 0u64, "$what has an empty event pattern")?
+        ensure(
+            valid_event_pattern(p),
+            "invalid event pattern '$p' in $what: use lowercase names like 'push', 'issues.opened', 'issues.*' or '*'",
+        )?
+    }
+    patterns
+}
+
+priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConfig fails { ConfigError } {
+    let what: str = "command #${index + 1}"
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.kind(node) != yaml.NodeKind.Map {
+        fail ConfigError { message: "$what must be a mapping (an item under 'commands')" }
+    }
+    check_keys(doc, node, ["name", "event", "events", "run", "cwd", "timeout_secs"], what)?
+
+    let name: str = match optional_str(doc, node, "name", what)? {
+        .Some(n) => {
+            let trimmed: str = n.trim()
+            ensure(trimmed.len() > 0u64, "'name' in $what must not be empty")?
+            trimmed
+        },
+        .None => "command-${index + 1}",
+    }
+    let label: str = "command '$name'"
+    let run: str = match optional_str(doc, node, "run", label)? {
+        .Some(r) => {
+            ensure(r.trim().len() > 0u64, "'run' in $label must not be empty")?
+            r
+        },
+        .None => fail ConfigError { message: "$label must define 'run' (the shell command to execute)" },
+    }
+    let events: Vec<str> = parse_events(doc, node, label)?
+    let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
+    let timeout_secs: u64 = optional_uint(doc, node, "timeout_secs", label)? ?? 0u64
+    CommandConfig { name, events, run, cwd, timeout_secs }
+}
+
+/// Parses and validates a `hookd.yaml` document.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let options: yaml.Options = yaml.Options { allow_duplicate_keys: false }
+    let doc: yaml.Doc = try {
+        yaml.parse_with(text, options)?
+    } catch {
+        yaml.Error { line, col, msg, .. } => fail ConfigError { message: "YAML error at line $line, column $col: $msg" },
+    }
+    let .Some(root_raw) = doc.root_id() else {
+        fail ConfigError { message: "config is empty; define 'server' and a 'commands' list" }
+    }
+    let root: yaml.NodeId = resolved(doc, root_raw)
+    if doc.kind(root) != yaml.NodeKind.Map {
+        fail ConfigError { message: "config root must be a mapping" }
+    }
+    check_keys(doc, root, ["server", "commands"], "config")?
+
+    let server: ServerConfig = parse_server(doc, map_value(doc, root, "server"))?
+    let commands_node: Option<yaml.NodeId> = map_value(doc, root, "commands")
+    let .Some(node) = commands_node else {
+        fail ConfigError { message: "config must define a 'commands' list with at least one command" }
+    }
+    if doc.kind(node) != yaml.NodeKind.Seq {
+        fail ConfigError { message: "'commands' must be a list of command mappings" }
+    }
+    let count: u64 = doc.child_count(node)
+    ensure(count > 0u64, "config must define at least one command under 'commands'")?
+    let commands: Vec<CommandConfig> = []
+    for i in 0..count {
+        match doc.at(node, i) {
+            .Some(item_id) => commands.push(parse_command(doc, item_id, i)?),
+            .None => {},
+        }
+    }
+    for i in 0..commands.len() {
+        for j in 0..i {
+            ensure(
+                commands[i].name != commands[j].name,
+                "duplicate command name '${commands[i].name}'",
+            )?
+        }
+    }
+    Config { server, commands }
+}
+
+/// Resolves the config path: an explicit `--config`, then `$HOOKD_CONFIG`, then `hookd.yaml`
+/// (falling back to `hookd.yml` when only that file exists).
+pub fn config_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if explicit.len() > 0u64 {
+        return explicit.trim()
+    }
+    if std.sys.Env.var("HOOKD_CONFIG") is .Some(value) {
+        let trimmed: str = value.trim()
+        if trimmed.len() > 0u64 {
+            return trimmed
+        }
+    }
+    if std.sys.Fs.exists("hookd.yaml") ?? false {
+        return "hookd.yaml"
+    }
+    if std.sys.Fs.exists("hookd.yml") ?? false {
+        return "hookd.yml"
+    }
+    "hookd.yaml"
+}
+
+/// Reads and validates a config file.
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            let hint: str = if kind is std.sys.IoKind.NotFound && p == path {
+                " (run 'hookd init' to create a starter config)"
+            } else {
+                ""
+            }
+            fail ConfigError { message: "cannot read config '$path': ${std.sys.IoKind.message(kind)}: $p$hint" }
+        },
+        std.Malformed { .. } => fail ConfigError { message: "config '$path' is not valid UTF-8" },
+    }
+    parse_config(text)?
+}
+
+/// Whether `pattern` matches an incoming event name and action.
+/// `issues` matches every action, `issues.opened` only `opened`, `issues.*` every action,
+/// `*.opened` any event with action `opened`, and `*` everything.
+pub fn pattern_matches(pattern: str, event_name: str, action: str) -> bool {
+    if pattern == "*" {
+        return true
+    }
+    let parts: Vec<str> = pattern.split(".")
+    if parts.len() == 1 {
+        return parts[0] == "*" || parts[0] == event_name
+    }
+    if parts.len() != 2 {
+        return false
+    }
+    let name_ok: bool = parts[0] == "*" || parts[0] == event_name
+    let action_ok: bool = parts[1] == "*" || (action.len() > 0 && parts[1] == action)
+    name_ok && action_ok
+}
+
+/// Whether any event pattern on `cmd` matches the event.
+pub fn command_matches(cmd: CommandConfig, event_name: str, action: str) -> bool {
+    for pattern in cmd.events {
+        if pattern_matches(pattern, event_name, action) {
+            return true
+        }
+    }
+    false
+}
+
+/// The configured commands matching an event, cloned in configuration order.
+pub fn matching_commands(cfg: Config, event_name: str, action: str) -> Vec<CommandConfig> {
+    let out: Vec<CommandConfig> = []
+    for cmd in cfg.commands {
+        if command_matches(cmd, event_name, action) {
+            out.push(cmd.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,47 @@
+# hookd.yaml - commands to run when GitHub webhook events arrive.
+#
+# Point a GitHub repository or organization webhook at:
+#   http://<host>:<port><path>   (Content type: application/json)
+# Set the same secret in GitHub and in GITHUB_WEBHOOK_SECRET (or server.secret).
+# Test locally without GitHub:
+#   hookd test --event issues --action opened --dry-run
+
+server:
+  host: 127.0.0.1          # "0.0.0.0" to listen on every interface
+  port: 8787
+  path: /webhook
+  secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
+  cwd: .                   # default working directory for commands
+  timeout_secs: 60         # default per-command timeout (0 = no limit)
+  max_body_bytes: 10485760 # largest accepted GitHub payload
+
+# Each item under `commands` runs when the event matches ANY pattern in
+# `events` (or the single `event: ...` shorthand).
+# Patterns: "*", push, issues, issues.opened, issues.*, "*.opened"
+#
+# Commands receive:
+#   HOOKD_EVENT          e.g. issues.opened (or push when there is no action)
+#   HOOKD_EVENT_NAME     e.g. issues
+#   HOOKD_ACTION         e.g. opened (empty for push)
+#   HOOKD_DELIVERY       X-GitHub-Delivery id
+#   HOOKD_REPOSITORY     e.g. octocat/hello-world
+#   HOOKD_SENDER         e.g. octocat
+#   HOOKD_REF            e.g. refs/heads/main (push events)
+#   HOOKD_PAYLOAD_PATH   path to a temporary JSON file with the raw payload
+
+commands:
+  - name: log-issue
+    events:
+      - issues.opened
+      - issues.reopened
+    run: 'echo "[$HOOKD_EVENT] $HOOKD_REPOSITORY by $HOOKD_SENDER"'
+
+  - name: notify-push
+    event: push
+    run: 'echo "push to $HOOKD_REF in $HOOKD_REPOSITORY"'
+
+  # - name: deploy
+  #   events: [release.published, workflow_run.completed]
+  #   run: ./scripts/deploy.sh
+  #   cwd: ./scripts
+  #   timeout_secs: 300

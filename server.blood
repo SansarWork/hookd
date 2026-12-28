@@ -1,0 +1,200 @@
+namespace hookd
+
+@derive(std.Json)
+pub struct ResultSummary {
+    pub name: str
+    pub ok: bool
+    pub status: str
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+pub struct WebhookReply {
+    pub ok: bool,
+    pub event: str,
+    pub delivery: str,
+    pub matched: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub results: Vec<ResultSummary>,
+}
+
+@derive(std.Json)
+pub struct ErrorReply {
+    pub ok: bool,
+    pub error: str,
+}
+
+pub fn error_reply(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorReply { ok: false, error: message.clone() })
+}
+
+/// Resolves the webhook secret: CLI override, then `secret_env`, then the literal `secret`.
+pub fn resolve_secret(server: ServerConfig, override: Option<str>) -> str needs { std.sys.Env } fails { ConfigError } {
+    if override is .Some(value) {
+        return value.clone()
+    }
+    if server.secret_env.len() > 0u64 {
+        let .Some(value) = std.sys.Env.var(server.secret_env) else {
+            fail ConfigError { message: "environment variable ${server.secret_env} (server.secret_env) is not set" }
+        }
+        if value.len() == 0u64 {
+            fail ConfigError { message: "environment variable ${server.secret_env} (server.secret_env) is empty" }
+        }
+        return value
+    }
+    server.secret.clone()
+}
+
+priv fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } {
+    if res.ok {
+        std.sys.Stdio.eprintln("hookd: [ok] ${res.name} (${res.status}, ${res.elapsed_ms} ms) event=${vars.event} delivery=${vars.delivery}")
+    } else {
+        std.sys.Stdio.eprintln("hookd: [failed] ${res.name} (${res.status}, ${res.elapsed_ms} ms) event=${vars.event} delivery=${vars.delivery}")
+    }
+    if res.message.len() > 0u64 {
+        std.sys.Stdio.eprintln("hookd:   error: ${res.message}")
+    }
+    let out_text: str = res.stdout.trim()
+    if out_text.len() > 0u64 {
+        std.sys.Stdio.eprintln("hookd:   stdout: $out_text")
+    }
+    let err_text: str = res.stderr.trim()
+    if err_text.len() > 0u64 {
+        std.sys.Stdio.eprintln("hookd:   stderr: $err_text")
+    }
+}
+
+priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { Runner, std.sys.Stdio } {
+    let event_name: str = match req.header("X-GitHub-Event") {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    if event_name.len() == 0u64 {
+        return error_reply(400u16, "missing X-GitHub-Event header")
+    }
+    let delivery: str = match req.header("X-GitHub-Delivery") {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let signature: str = match req.header("X-Hub-Signature-256") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let raw: [u8] = req.body_bytes()
+    if cfg.server.secret.len() > 0u64 && !verify_signature(cfg.server.secret, raw, signature) {
+        std.sys.Stdio.eprintln("hookd: rejected delivery (invalid signature) event=$event_name delivery=$delivery")
+        return error_reply(401u16, "invalid or missing X-Hub-Signature-256")
+    }
+    let payload: str = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => return error_reply(400u16, "request body is not valid UTF-8"),
+    }
+    let fields: PayloadFields = parse_payload(payload)
+    let action: str = fields.action
+    let vars: EventVars = EventVars {
+        event: qualified_event(event_name, action),
+        event_name,
+        action,
+        delivery,
+        repository: fields.repository,
+        sender: fields.sender,
+        ref: fields.ref,
+    }
+    let results: Vec<CommandResult> = Runner.run(cfg, vars, payload)
+    let summaries: Vec<ResultSummary> = []
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    for res in results {
+        log_result(vars, res)
+        if res.ok {
+            succeeded += 1u64
+        } else {
+            failed += 1u64
+        }
+        summaries.push(ResultSummary {
+            name: res.name.clone(),
+            ok: res.ok,
+            status: res.status.clone(),
+            timed_out: res.timed_out,
+            elapsed_ms: res.elapsed_ms,
+        })
+    }
+    let reply: WebhookReply = WebhookReply {
+        ok: failed == 0u64,
+        event: vars.event.clone(),
+        delivery: vars.delivery.clone(),
+        matched: summaries.len(),
+        succeeded,
+        failed,
+        results: summaries,
+    }
+    http.Response.json(200u16, reply)
+}
+
+/// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
+pub layer HookApp(move cfg: Config): http.App needs { Runner, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, cfg.server.path, 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        handle_webhook(cfg, req)
+    }
+}
+
+/// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
+pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner } {
+    try {
+        let addr: u32 = parse_host(cfg.server.host)?
+        let port: u16 = cfg.server.port
+        let host: str = cfg.server.host.clone()
+        let path: str = cfg.server.path.clone()
+        let command_count: u64 = cfg.commands.len()
+        let has_secret: bool = cfg.server.secret.len() > 0u64
+        let options: http.ServeOptions = http.ServeOptions {
+            addr,
+            config: http.Config { max_body: cfg.server.max_body_bytes },
+        }
+        for cmd in cfg.commands {
+            let events_text: str = std.text.join(cmd.events, ", ")
+            std.sys.Stdio.eprintln("hookd: loaded '${cmd.name}' on $events_text")
+        }
+        provide { HookApp(move cfg) } {
+            let listener = http.listen_on(addr, port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($command_count command(s))")
+            if !has_secret {
+                std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+            }
+            std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host:$port$path; press Ctrl-C to stop")
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            http.serve_on_signals(listener, signals, options, { _ms: u64 => http.TickAction.Continue })?
+        }
+        std.sys.Stdio.eprintln("hookd: stopped")
+        0u8
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("hookd: $message")
+            1u8
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("hookd: ${std.sys.IoKind.message(kind)}: $path")
+            1u8
+        },
+        http.RouteConflict.InvalidPattern { path, reason, .. } => {
+            std.sys.Stdio.eprintln("hookd: invalid webhook path '$path': $reason")
+            1u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("hookd: could not register the webhook route; check server.path in the config")
+            1u8
+        },
+    }
+}

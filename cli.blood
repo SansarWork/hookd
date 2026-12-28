@@ -1,0 +1,276 @@
+namespace hookd
+
+const VERSION: str = "0.1.0"
+
+const HELP_BODY: str = r#" - run commands when GitHub webhook events arrive
+
+USAGE:
+  hookd <command> [options]
+
+COMMANDS:
+  serve     Listen for GitHub webhooks and run matching commands
+  test      Simulate an event locally and run matching commands
+  list      List configured commands and their event patterns
+  check     Validate the configuration file
+  init      Write an example hookd.yaml
+  help      Show this help
+  version   Print the version
+
+GLOBAL OPTIONS:
+  -c, --config PATH     Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -h, --help            Show help
+  -V, --version         Print the version
+
+SERVE OPTIONS:
+  --host HOST           Bind address: IPv4 or localhost (default 127.0.0.1)
+  --port PORT           Bind port (default 8787)
+  --path PATH           Webhook route path (default /webhook)
+  --secret SECRET       Webhook secret (overrides config)
+  --secret-env VAR      Read the webhook secret from environment variable VAR
+
+TEST OPTIONS:
+  -e, --event EVENT     GitHub event name, e.g. push or issues.opened
+  -a, --action ACTION   Event action; overrides the payload's action field
+  -p, --payload PATH    GitHub JSON payload file, or - for stdin
+  --delivery ID         Delivery id (default local-test)
+  --dry-run             Show matching commands without running them
+
+INIT OPTIONS:
+  --force               Overwrite an existing config file
+
+EVENT PATTERNS:
+  *                     every event
+  push                  every push event
+  issues                every issues event, whatever its action
+  issues.*              every issues event
+  issues.opened         only the opened action of issues
+  pull_request.closed   only the closed action of pull_request
+  *.opened              any event whose action is opened
+
+Each entry under `commands` can list many patterns in `events`, so one command
+can run for one or many events.
+
+EVENT ENVIRONMENT:
+  Commands receive HOOKD_EVENT, HOOKD_EVENT_NAME, HOOKD_ACTION,
+  HOOKD_DELIVERY, HOOKD_REPOSITORY, HOOKD_SENDER, HOOKD_REF and
+  HOOKD_PAYLOAD_PATH (a temporary file holding the raw JSON payload).
+
+EXAMPLES:
+  hookd init
+  hookd check
+  hookd list
+  hookd test --event issues.opened --payload issue.json --dry-run
+  hookd serve --port 8787 --secret-env GITHUB_WEBHOOK_SECRET
+"#
+
+/// Parsed command-line arguments. Defaults describe an invocation with no arguments.
+pub struct Options {
+    pub command: str = "",
+    pub config: str = "",
+    pub host: str = "",
+    pub port: Option<u16> = Option.None,
+    pub path: str = "",
+    pub secret: Option<str> = Option.None,
+    pub secret_env: str = "",
+    pub event: str = "",
+    pub action: str = "",
+    pub payload: str = "",
+    pub delivery: str = "",
+    pub dry_run: bool = false,
+    pub force: bool = false,
+    pub help: bool = false,
+    pub version: bool = false,
+    pub positionals: Vec<str> = [],
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+pub fn say_error(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hookd: $text")
+}
+
+pub fn print_help() needs { std.sys.Stdio } {
+    say("hookd $VERSION")
+    say(HELP_BODY)
+}
+
+/// Splits `--name=value` into (`--name`, Some(`value`)); other arguments have no inline value.
+priv fn split_inline(arg: str) -> (str, Option<str>) {
+    let bytes: [u8] = arg
+    for i in 0..bytes.len() {
+        if bytes[i] == '=' {
+            return (arg[..i].clone(), .Some(arg[i + 1..].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+/// Returns an option's value and how many argv entries it consumed.
+priv fn option_value(args: Vec<str>, i: u64, flag: str, inline: Option<str>) -> (str, u64) fails { ConfigError } {
+    match inline {
+        .Some(value) => (value.clone(), 1u64),
+        .None => {
+            if i + 1u64 >= args.len() {
+                fail ConfigError { message: "option '$flag' requires a value" }
+            }
+            (args[i + 1u64].clone(), 2u64)
+        },
+    }
+}
+
+priv fn non_empty_value(value: str, flag: str, kind: str) -> str fails { ConfigError } {
+    let trimmed: str = value.trim()
+    if trimmed.len() == 0u64 {
+        fail ConfigError { message: "option '$flag' requires a non-empty $kind" }
+    }
+    trimmed
+}
+
+priv fn parse_port(value: str) -> u16 fails { ConfigError } {
+    let text: str = value.trim()
+    let n: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid --port value '$value': expected an integer 1..65535" },
+        std.Overflow { .. } => fail ConfigError { message: "invalid --port value '$value': expected an integer 1..65535" },
+    }
+    if n < 1u64 || n > 65535u64 {
+        fail ConfigError { message: "invalid --port value '$value': expected an integer 1..65535" }
+    }
+    n.to_u16()
+}
+
+/// Parses argv (without the program name) into [[Options]].
+pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
+    let opts: Options = Options {}
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        let arg: str = args[i].clone()
+        let (flag, inline) = split_inline(arg)
+        let consumed: u64 = match flag {
+            "-h" | "--help" => {
+                opts.help = true
+                1u64
+            },
+            "-V" | "--version" => {
+                opts.version = true
+                1u64
+            },
+            "--dry-run" => {
+                opts.dry_run = true
+                1u64
+            },
+            "--force" => {
+                opts.force = true
+                1u64
+            },
+            "-c" | "--config" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.config = non_empty_value(value, flag, "path")?
+                used
+            },
+            "--host" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.host = non_empty_value(value, flag, "host")?
+                used
+            },
+            "--port" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.port = Option.Some(parse_port(value)?)
+                used
+            },
+            "--path" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.path = non_empty_value(value, flag, "path")?
+                used
+            },
+            "--secret" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.secret = Option.Some(value)
+                used
+            },
+            "--secret-env" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.secret_env = non_empty_value(value, flag, "variable name")?
+                used
+            },
+            "-e" | "--event" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.event = non_empty_value(value, flag, "event name")?
+                used
+            },
+            "-a" | "--action" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.action = non_empty_value(value, flag, "action")?
+                used
+            },
+            "-p" | "--payload" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.payload = value
+                used
+            },
+            "--delivery" => {
+                let (value, used) = option_value(args, i, flag, inline)?
+                opts.delivery = non_empty_value(value, flag, "id")?
+                used
+            },
+            _ => {
+                if flag.starts_with("-") && flag != "-" {
+                    fail ConfigError { message: "unknown option '$arg' (try 'hookd --help')" }
+                }
+                if opts.command.len() == 0u64 {
+                    let positional: str = arg.trim()
+                    if positional.len() == 0u64 {
+                        fail ConfigError { message: "unexpected empty argument" }
+                    }
+                    opts.command = positional
+                } else {
+                    opts.positionals.push(arg)
+                }
+                1u64
+            },
+        }
+        continue(i + consumed)
+    }
+    opts
+}
+
+/// Entry point for the CLI: parses argv and dispatches to the selected subcommand.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, Runner } {
+    let opts: Options = try {
+        parse_args(args)?
+    } catch {
+        ConfigError { message } => {
+            say_error(message)
+            return 2u8
+        },
+    }
+    if opts.help || opts.command == "help" {
+        print_help()
+        return 0u8
+    }
+    if opts.version || opts.command == "version" {
+        say("hookd $VERSION\n")
+        return 0u8
+    }
+    let command: str = opts.command.clone()
+    match command {
+        "" => {
+            print_help()
+            0u8
+        },
+        "serve" => cmd_serve(opts),
+        "test" | "simulate" | "trigger" => cmd_test(opts),
+        "list" => cmd_list(opts),
+        "check" | "validate" => cmd_check(opts),
+        "init" => cmd_init(opts),
+        other => {
+            say_error("unknown command '$other' (try 'hookd --help')")
+            2u8
+        },
+    }
+}

@@ -1,0 +1,127 @@
+namespace hookd
+
+priv fn cli_error(args: Vec<str>) -> str {
+    try {
+        let _opts = parse_args(args)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+test "cli defaults describe an empty invocation" {
+    let opts = parse_args([])?
+    assert opts.command == ""
+    assert opts.config == ""
+    assert opts.host == ""
+    assert opts.port is .None
+    assert opts.path == ""
+    assert opts.secret is .None
+    assert opts.secret_env == ""
+    assert opts.event == ""
+    assert opts.action == ""
+    assert opts.payload == ""
+    assert opts.delivery == ""
+    assert !opts.dry_run
+    assert !opts.force
+    assert !opts.help
+    assert !opts.version
+    assert opts.positionals.len() == 0
+}
+
+test "cli parses serve options in short and inline forms" {
+    let opts = parse_args([
+        "--config", "custom.yaml",
+        "serve",
+        "--host=0.0.0.0",
+        "--port", "9000",
+        "--path=/hooks",
+        "--secret", "s3cret",
+    ])?
+    assert opts.command == "serve"
+    assert opts.config == "custom.yaml"
+    assert opts.host == "0.0.0.0"
+    assert opts.port == Option.Some(9000u16)
+    assert opts.path == "/hooks"
+    assert opts.secret == Option.Some("s3cret")
+    assert opts.secret_env == ""
+    assert opts.positionals.len() == 0
+
+    let env_secret = parse_args(["serve", "-c", "a.yaml", "--secret-env", "SECRET", "--port=65535"])?
+    assert env_secret.config == "a.yaml"
+    assert env_secret.secret_env == "SECRET"
+    assert env_secret.port == Option.Some(65535u16)
+    assert env_secret.secret is .None
+}
+
+test "cli parses test options and aliases" {
+    let opts = parse_args([
+        "-c", "cfg.yaml",
+        "test",
+        "-e", "issues.opened",
+        "--action=closed",
+        "-p", "payload.json",
+        "--delivery", "d-1",
+        "--dry-run",
+    ])?
+    assert opts.command == "test"
+    assert opts.config == "cfg.yaml"
+    assert opts.event == "issues.opened"
+    assert opts.action == "closed"
+    assert opts.payload == "payload.json"
+    assert opts.delivery == "d-1"
+    assert opts.dry_run
+    assert !opts.force
+
+    let stdin_payload = parse_args(["trigger", "--event", "push", "--payload", "-"])?
+    assert stdin_payload.command == "trigger"
+    assert stdin_payload.payload == "-"
+
+    let simulate = parse_args(["simulate", "-e", "issues.opened", "-a", "opened"])?
+    assert simulate.command == "simulate"
+    assert simulate.event == "issues.opened"
+    assert simulate.action == "opened"
+}
+
+test "cli collects positionals and boolean flags" {
+    let init = parse_args(["init", "custom.yaml", "--force"])?
+    assert init.command == "init"
+    assert init.positionals.len() == 1
+    assert init.positionals[0] == "custom.yaml"
+    assert init.force
+
+    let help = parse_args(["--help"])?
+    assert help.help
+    assert help.command == ""
+
+    let version = parse_args(["-V"])?
+    assert version.version
+    assert version.command == ""
+}
+
+test "cli accepts an empty secret value and keeps the last repeated option" {
+    let opts = parse_args(["serve", "--secret", "", "--port", "8000", "--port", "8080"])?
+    assert opts.secret == Option.Some("")
+    assert opts.port == Option.Some(8080u16)
+}
+
+test "cli reports missing values and unknown options" {
+    assert cli_error(["--port"]).contains("option '--port' requires a value")
+    assert cli_error(["-c"]).contains("option '-c' requires a value")
+    assert cli_error(["test", "--event"]).contains("option '--event' requires a value")
+    assert cli_error(["serve", "--bogus"]).contains("unknown option '--bogus'")
+    assert cli_error(["serve", "-x"]).contains("unknown option '-x'")
+    assert cli_error(["serve", "--host", "  "]).contains("option '--host' requires a non-empty host")
+    assert cli_error(["serve", "--path", "  "]).contains("option '--path' requires a non-empty path")
+    assert cli_error(["test", "--event", " "]).contains("option '--event' requires a non-empty event name")
+    assert cli_error(["--config", ""]).contains("option '--config' requires a non-empty path")
+    assert cli_error(["--secret-env", " "]).contains("option '--secret-env' requires a non-empty variable name")
+}
+
+test "cli validates port numbers" {
+    assert cli_error(["serve", "--port", "0"]).contains("invalid --port value '0'")
+    assert cli_error(["serve", "--port", "65536"]).contains("invalid --port value '65536'")
+    assert cli_error(["serve", "--port", "http"]).contains("invalid --port value 'http'")
+    assert cli_error(["serve", "--port", "-1"]).contains("invalid --port value '-1'")
+    assert cli_error(["serve", "--port=abc"]).contains("invalid --port value 'abc'")
+}

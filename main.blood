@@ -1,0 +1,7 @@
+namespace hookd
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Runner.Shell } {
+        run_cli(std.os.args())
+    }
+}

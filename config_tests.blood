@@ -1,0 +1,320 @@
+namespace hookd
+
+priv fn config_error_of(text: str) -> str {
+    try {
+        let _cfg = parse_config(text)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+priv fn host_error_of(text: str) -> str {
+    try {
+        let _addr = parse_host(text)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+test "config reads server fields and one-or-many events" {
+    let cfg = parse_config(r#"
+server:
+  host: 0.0.0.0
+  port: 9000
+  path: /hooks
+  secret: abc
+  cwd: /tmp/work
+  timeout_secs: 15
+  max_body_bytes: 2048
+
+commands:
+  - name: multi
+    events: [issues.opened, issues.reopened]
+    run: echo multi
+
+  - event: push
+    run: echo push
+"#)?
+    assert cfg.server.host == "0.0.0.0"
+    assert cfg.server.port == 9000
+    assert cfg.server.path == "/hooks"
+    assert cfg.server.secret == "abc"
+    assert cfg.server.secret_env == ""
+    assert cfg.server.cwd == "/tmp/work"
+    assert cfg.server.timeout_secs == 15
+    assert cfg.server.max_body_bytes == 2048
+    assert cfg.commands.len() == 2
+    assert cfg.commands[0].name == "multi"
+    assert cfg.commands[0].events.len() == 2
+    assert cfg.commands[0].events[0] == "issues.opened"
+    assert cfg.commands[0].events[1] == "issues.reopened"
+    assert cfg.commands[0].run == "echo multi"
+    assert cfg.commands[0].cwd == ""
+    assert cfg.commands[0].timeout_secs == 0
+    assert cfg.commands[1].name == "command-2"
+    assert cfg.commands[1].events.len() == 1
+    assert cfg.commands[1].events[0] == "push"
+    assert cfg.commands[1].run == "echo push"
+}
+
+test "config reads block lists, quoted scalars, block scripts and aliases" {
+    let cfg = parse_config(r#"
+commands:
+  - name: multi-line
+    event: push
+    run: |
+      echo one
+      echo two
+
+  - name: list-style
+    events:
+      - issues.opened
+      - issues.reopened
+    run: "true"
+
+  - name: first
+    event: &push_event push
+    run: echo first
+
+  - name: second
+    event: *push_event
+    run: echo second
+"#)?
+    assert cfg.commands.len() == 4
+    assert cfg.commands[0].run == "echo one\necho two\n"
+    assert cfg.commands[1].events.len() == 2
+    assert cfg.commands[1].events[0] == "issues.opened"
+    assert cfg.commands[1].events[1] == "issues.reopened"
+    assert cfg.commands[1].run == "true"
+    assert cfg.commands[2].events[0] == "push"
+    assert cfg.commands[3].events[0] == "push"
+}
+
+test "config defaults fill in server and command fields" {
+    let cfg = parse_config(r#"
+commands:
+  - events: ["*"]
+    run: "true"
+"#)?
+    assert cfg.server.host == "127.0.0.1"
+    assert cfg.server.port == 8787
+    assert cfg.server.path == "/webhook"
+    assert cfg.server.secret == ""
+    assert cfg.server.secret_env == ""
+    assert cfg.server.cwd == ""
+    assert cfg.server.timeout_secs == 0
+    assert cfg.server.max_body_bytes == 10485760
+    assert cfg.commands.len() == 1
+    assert cfg.commands[0].name == "command-1"
+    assert cfg.commands[0].events[0] == "*"
+}
+
+test "config accepts secret_env and command overrides" {
+    let cfg = parse_config(r#"
+server:
+  secret_env: HOOKD_TEST_SECRET
+
+commands:
+  - name: deploy
+    events: [release.published, workflow_run.completed]
+    run: ./deploy.sh
+    cwd: ./scripts
+    timeout_secs: 300
+"#)?
+    assert cfg.server.secret_env == "HOOKD_TEST_SECRET"
+    assert cfg.server.secret == ""
+    assert cfg.commands[0].cwd == "./scripts"
+    assert cfg.commands[0].timeout_secs == 300
+}
+
+test "config reports useful YAML errors" {
+    assert config_error_of("").contains("config is empty")
+    assert config_error_of("server:\n  port: [unclosed\n").contains("YAML error")
+    assert config_error_of("server:\n  port: 1\n  port: 2\ncommands:\n  - run: x\n    event: push\n").contains("YAML error")
+    assert config_error_of("- item\n").contains("config root must be a mapping")
+    assert config_error_of("commands:\n  foo: bar\n").contains("'commands' must be a list of command mappings")
+    assert config_error_of("commands:\n  - just-a-string\n").contains("command #1 must be a mapping")
+    assert config_error_of("server: x\ncommands:\n  - run: x\n    events: ['*']\n").contains("'server' must be a mapping")
+
+    let missing_commands = config_error_of("server:\n  port: 1\n")
+    assert missing_commands.contains("must define a 'commands' list")
+
+    let empty_commands = config_error_of("commands: []\n")
+    assert empty_commands.contains("at least one command")
+
+    let missing_events = config_error_of("server:\n  port: 1\ncommands:\n  - run: x\n")
+    assert missing_events.contains("must define 'event' or 'events'")
+
+    let unknown_root = config_error_of("servr: 1\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert unknown_root.contains("unknown key 'servr'")
+
+    let unknown_server = config_error_of("server:\n  prot: 1\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert unknown_server.contains("unknown key 'prot' in server")
+
+    let unknown_command = config_error_of("commands:\n  - run: x\n    events: ['*']\n    extra: 1\n")
+    assert unknown_command.contains("unknown key 'extra'")
+
+    let both_secret = config_error_of("server:\n  secret: a\n  secret_env: B\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert both_secret.contains("only one of 'secret' and 'secret_env'")
+
+    let bad_port = config_error_of("server:\n  port: 70000\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert bad_port.contains("'port' in server must be 1..65535")
+
+    let bad_port_type = config_error_of("server:\n  port: '8080'\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert bad_port_type.contains("'port' in server must be an integer")
+
+    let negative_port = config_error_of("server:\n  port: -1\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert negative_port.contains("'port' in server must not be negative")
+
+    let bad_host = config_error_of("server:\n  host: 999.0.0.1\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert bad_host.contains("invalid host")
+
+    let bad_path = config_error_of("server:\n  path: webhook\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert bad_path.contains("'path' in server must start with '/'")
+
+    let bad_max = config_error_of("server:\n  max_body_bytes: 0\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert bad_max.contains("'max_body_bytes' in server must be greater than 0")
+
+    let both_events = config_error_of("commands:\n  - event: push\n    events: [push]\n    run: x\n")
+    assert both_events.contains("only one of 'event' and 'events'")
+
+    let empty_events = config_error_of("commands:\n  - events: []\n    run: x\n")
+    assert empty_events.contains("at least one event")
+
+    let wrong_events_type = config_error_of("commands:\n  - events: push\n    run: x\n")
+    assert wrong_events_type.contains("list of strings")
+
+    let mixed_items = config_error_of("commands:\n  - events: [push, [nested]]\n    run: x\n")
+    assert mixed_items.contains("only strings")
+
+    let bad_pattern = config_error_of("commands:\n  - events: [Issues.Opened]\n    run: x\n")
+    assert bad_pattern.contains("invalid event pattern 'Issues.Opened'")
+
+    let bad_pattern_dot = config_error_of("commands:\n  - events: ['push.']\n    run: x\n")
+    assert bad_pattern_dot.contains("invalid event pattern 'push.'")
+
+    let missing_run = config_error_of("commands:\n  - events: [push]\n")
+    assert missing_run.contains("must define 'run'")
+
+    let empty_run = config_error_of("commands:\n  - events: [push]\n    run: '   '\n")
+    assert empty_run.contains("'run' in command 'command-1' must not be empty")
+
+    let empty_name = config_error_of("commands:\n  - name: '  '\n    events: [push]\n    run: x\n")
+    assert empty_name.contains("'name' in command #1 must not be empty")
+
+    let duplicate = config_error_of("commands:\n  - name: same\n    events: [push]\n    run: x\n  - name: same\n    events: [issues]\n    run: y\n")
+    assert duplicate.contains("duplicate command name 'same'")
+
+    let negative_timeout = config_error_of("commands:\n  - events: [push]\n    run: x\n    timeout_secs: -1\n")
+    assert negative_timeout.contains("must not be negative")
+
+    let missing_secret_env = config_error_of("server:\n  secret_env: '  '\ncommands:\n  - run: x\n    events: ['*']\n")
+    assert missing_secret_env.contains("'secret_env' in server must not be empty")
+
+    let null_event = config_error_of("commands:\n  - event: null\n    run: x\n")
+    assert null_event.contains("'event' in command 'command-1' must be a string")
+}
+
+test "event patterns match bare, action, wildcard and wildcard action" {
+    assert pattern_matches("*", "push", "")
+    assert pattern_matches("*", "issues", "opened")
+    assert pattern_matches("*.*", "issues", "opened")
+    assert pattern_matches("*.*", "push", "")
+    assert pattern_matches("push", "push", "")
+    assert pattern_matches("push", "push", "anything")
+    assert !pattern_matches("push", "issues", "")
+    assert pattern_matches("issues", "issues", "opened")
+    assert pattern_matches("issues", "issues", "")
+    assert pattern_matches("issues.*", "issues", "closed")
+    assert pattern_matches("issues.*", "issues", "")
+    assert !pattern_matches("issues.*", "push", "")
+    assert pattern_matches("issues.opened", "issues", "opened")
+    assert !pattern_matches("issues.opened", "issues", "closed")
+    assert !pattern_matches("issues.opened", "issues", "")
+    assert pattern_matches("*.opened", "issues", "opened")
+    assert pattern_matches("*.opened", "pull_request", "opened")
+    assert !pattern_matches("*.opened", "issues", "closed")
+    assert !pattern_matches("*.opened", "push", "")
+    assert !pattern_matches("issues.opened", "issues", "opened.extra")
+}
+
+test "event pattern validation accepts only documented forms" {
+    assert valid_event_pattern("*")
+    assert valid_event_pattern("*.*")
+    assert valid_event_pattern("push")
+    assert valid_event_pattern("issues")
+    assert valid_event_pattern("issues.opened")
+    assert valid_event_pattern("issues.*")
+    assert valid_event_pattern("*.opened")
+    assert valid_event_pattern("pull_request_review_comment.created")
+    assert valid_event_pattern("workflow_run.completed")
+    assert valid_event_pattern("check_run.rerequested")
+    assert !valid_event_pattern("")
+    assert !valid_event_pattern(".")
+    assert !valid_event_pattern(".push")
+    assert !valid_event_pattern("push.")
+    assert !valid_event_pattern("push..opened")
+    assert !valid_event_pattern("Push")
+    assert !valid_event_pattern("issues.Open")
+    assert !valid_event_pattern("issues.opened.now")
+    assert !valid_event_pattern("issue*")
+    assert !valid_event_pattern("issues.open*")
+    assert !valid_event_pattern("issues-opened")
+    assert !valid_event_pattern("push ")
+}
+
+test "matching_commands keeps config order and handles many events" {
+    let cfg = Config {
+        server: ServerConfig {},
+        commands: [
+            CommandConfig { name: "first", events: ["issues.opened", "issues.reopened"], run: "a" },
+            CommandConfig { name: "second", events: ["push"], run: "b" },
+            CommandConfig { name: "third", events: ["*"], run: "c" },
+        ],
+    }
+    let opened = matching_commands(cfg, "issues", "opened")
+    assert opened.len() == 2
+    assert opened[0].name == "first"
+    assert opened[1].name == "third"
+    let reopened = matching_commands(cfg, "issues", "reopened")
+    assert reopened.len() == 2
+    assert reopened[0].name == "first"
+    let closed = matching_commands(cfg, "issues", "closed")
+    assert closed.len() == 1
+    assert closed[0].name == "third"
+    let pushed = matching_commands(cfg, "push", "")
+    assert pushed.len() == 2
+    assert pushed[0].name == "second"
+    assert pushed[1].name == "third"
+}
+
+test "hosts parse to host-order IPv4 integers" {
+    assert parse_host("127.0.0.1")? == 2130706433u32
+    assert parse_host("localhost")? == 2130706433u32
+    assert parse_host("  localhost  ")? == 2130706433u32
+    assert parse_host("0.0.0.0")? == 0u32
+    assert parse_host("10.0.1.255")? == 167772671u32
+    assert parse_host("255.255.255.255")? == 4294967295u32
+    assert host_error_of("256.0.0.1").contains("invalid host")
+    assert host_error_of("1.2.3").contains("invalid host")
+    assert host_error_of("1.2.3.4.5").contains("invalid host")
+    assert host_error_of("1.2.3.x").contains("invalid host")
+    assert host_error_of("::1").contains("invalid host")
+    assert host_error_of("").contains("invalid host")
+}
+
+test "route paths reject spaces, queries, fragments and router patterns" {
+    assert valid_route_path("/")
+    assert valid_route_path("/webhook")
+    assert valid_route_path("/hooks/github")
+    assert valid_route_path("/api/v1/hook")
+    assert !valid_route_path("")
+    assert !valid_route_path("webhook")
+    assert !valid_route_path("/a b")
+    assert !valid_route_path("/a?b=1")
+    assert !valid_route_path("/a#frag")
+    assert !valid_route_path("/hooks/{id}")
+    assert !valid_route_path("/hooks/*")
+}

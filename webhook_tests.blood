@@ -1,0 +1,250 @@
+namespace hookd
+
+test "verifies GitHub HMAC-SHA256 signatures" {
+    let secret = "Jefe"
+    let body = "what do ya want for nothing?"
+    let good = "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert verify_signature(secret, body, good)
+    assert verify_signature(secret, body, "sha256=5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843")
+    assert !verify_signature(secret, body, "sha256=6bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert !verify_signature(secret, "different", good)
+    assert !verify_signature("other", body, good)
+    assert !verify_signature(secret, body, "sha1=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert !verify_signature(secret, body, "sha256=abcd")
+    assert !verify_signature(secret, body, "sha256=zzzz")
+    assert !verify_signature(secret, body, "")
+    assert verify_signature("", body, "")
+    assert verify_signature("", body, "anything")
+}
+
+test "payload fields are extracted leniently" {
+    let payload = r#"{"action":"opened","issue":{"number":42},"repository":{"full_name":"octocat/hello-world","id":1},"sender":{"login":"alice"},"ref":"refs/heads/main"}"#
+    let fields = parse_payload(payload)
+    assert fields.action == "opened"
+    assert fields.repository == "octocat/hello-world"
+    assert fields.sender == "alice"
+    assert fields.ref == "refs/heads/main"
+
+    let empty = parse_payload("{}")
+    assert empty.action == ""
+    assert empty.repository == ""
+    assert empty.sender == ""
+    assert empty.ref == ""
+
+    let invalid = parse_payload("{not json")
+    assert invalid.action == ""
+    assert invalid.repository == ""
+    assert invalid.sender == ""
+    assert invalid.ref == ""
+
+    let array_root = parse_payload("[1, 2, 3]")
+    assert array_root.action == ""
+
+    let nulls = parse_payload(r#"{"action":null,"repository":null,"sender":null,"ref":17}"#)
+    assert nulls.action == ""
+    assert nulls.repository == ""
+    assert nulls.sender == ""
+    assert nulls.ref == ""
+
+    let wrong_nested = parse_payload(r#"{"repository":"not-an-object","sender":[],"action":5}"#)
+    assert wrong_nested.action == ""
+    assert wrong_nested.repository == ""
+    assert wrong_nested.sender == ""
+
+    let escaped = parse_payload(r#"{"action":"edited","repository":{"full_name":"a\/b"},"sender":{"login":"x\"y"}}"#)
+    assert escaped.action == "edited"
+    assert escaped.repository == "a/b"
+    assert escaped.sender == "x\"y"
+}
+
+test "qualified_event appends only non-empty actions" {
+    assert qualified_event("push", "") == "push"
+    assert qualified_event("issues", "opened") == "issues.opened"
+    assert qualified_event("pull_request", "synchronize") == "pull_request.synchronize"
+}
+
+test "resolve_secret uses override, then secret_env, then literal" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOOKD_TEST_SECRET", "from-env")])?
+    provide { std.sys.Env.Fixed(move map) } {
+        let from_env = ServerConfig { secret_env: "HOOKD_TEST_SECRET" }
+        assert resolve_secret(from_env, Option.None)? == "from-env"
+        assert resolve_secret(from_env, Option.Some("override"))? == "override"
+        let literal = ServerConfig { secret: "literal" }
+        assert resolve_secret(literal, Option.None)? == "literal"
+        let missing = ServerConfig { secret_env: "HOOKD_MISSING_SECRET" }
+        let msg = try {
+            let _value = resolve_secret(missing, Option.None)?
+            ""
+        } catch {
+            ConfigError { message } => message,
+        }
+        assert msg.contains("HOOKD_MISSING_SECRET")
+    }
+}
+
+test "shell runner executes matching commands with event metadata" {
+    provide { std.sys.Host, Runner.Shell } {
+        let cfg = Config {
+            server: ServerConfig {},
+            commands: [
+                CommandConfig {
+                    name: "inspect"
+                    events: ["issues.opened", "issues.reopened"]
+                    run: r#"printf '%s|%s|%s|%s|%s' "$HOOKD_EVENT" "$HOOKD_EVENT_NAME" "$HOOKD_ACTION" "$HOOKD_REPOSITORY" "$HOOKD_SENDER""#
+                },
+            ],
+        }
+        let vars = EventVars {
+            event: "issues.opened",
+            event_name: "issues",
+            action: "opened",
+            delivery: "d-1",
+            repository: "ada/demo",
+            sender: "grace",
+            ref: "",
+        }
+        let results: Vec<CommandResult> = Runner.run(cfg, vars, r#"{"action":"opened"}"#)
+        assert results.len() == 1
+        assert results[0].name == "inspect"
+        assert results[0].ok
+        assert results[0].status == "exit 0"
+        assert results[0].stdout == "issues.opened|issues|opened|ada/demo|grace"
+        assert results[0].stderr == ""
+
+        let other = EventVars {
+            event: "push",
+            event_name: "push",
+            action: "",
+            delivery: "d-2",
+            repository: "ada/demo",
+            sender: "grace",
+            ref: "refs/heads/main",
+        }
+        let none = Runner.run(cfg, other, "")
+        assert none.len() == 0
+
+        let reopened = EventVars {
+            event: "issues.reopened",
+            event_name: "issues",
+            action: "reopened",
+            delivery: "d-3",
+            repository: "ada/demo",
+            sender: "grace",
+            ref: "",
+        }
+        let again = Runner.run(cfg, reopened, "")
+        assert again.len() == 1
+        assert again[0].ok
+    }
+}
+
+test "shell runner exposes payload path, reports failures and enforces timeout" {
+    provide { std.sys.Host, Runner.Shell } {
+        let cfg = Config {
+            server: ServerConfig {},
+            commands: [
+                CommandConfig {
+                    name: "payload"
+                    events: ["push"]
+                    run: r#"cat "$HOOKD_PAYLOAD_PATH"; printf '|%s|%s' "$HOOKD_REF" "$HOOKD_PAYLOAD_PATH""#
+                },
+                CommandConfig {
+                    name: "fails"
+                    events: ["push"]
+                    run: "echo oops >&2; exit 7"
+                },
+                CommandConfig {
+                    name: "slow"
+                    events: ["push"]
+                    run: "sleep 5"
+                    timeout_secs: 1
+                },
+            ],
+        }
+        let vars = EventVars {
+            event: "push",
+            event_name: "push",
+            action: "",
+            delivery: "d-4",
+            repository: "a/b",
+            sender: "s",
+            ref: "refs/heads/main",
+        }
+        let results: Vec<CommandResult> = Runner.run(cfg, vars, r#"{"ok":true}"#)
+        assert results.len() == 3
+        assert results[0].ok
+        let parts: Vec<str> = results[0].stdout.split("|")
+        assert parts.len() == 3
+        assert parts[0] == r#"{"ok":true}"#
+        assert parts[1] == "refs/heads/main"
+        let payload_path: str = parts[2].clone()
+        assert payload_path.contains("hookd-")
+        let still_there: bool = std.sys.Fs.exists(payload_path) ?? true
+        assert !still_there
+
+        assert !results[1].ok
+        assert results[1].status == "exit 7"
+        assert results[1].stdout == ""
+        assert results[1].stderr.contains("oops")
+
+        assert !results[2].ok
+        assert results[2].timed_out
+        assert results[2].status == "timeout"
+    }
+}
+
+test "webhook handler checks signatures and dispatches through the HTTP app" {
+    provide { std.sys.Host, Runner.Shell } {
+        let cfg = Config {
+            server: ServerConfig { secret: "test-secret", cwd: "/tmp", timeout_secs: 5 },
+            commands: [
+                CommandConfig {
+                    name: "greet"
+                    events: ["issues.opened"]
+                    run: r#"printf 'hello %s' "$HOOKD_REPOSITORY""#
+                },
+            ],
+        }
+        provide { HookApp(move cfg) } {
+            let body = r#"{"action":"opened","repository":{"full_name":"ada/demo"}}"#
+            let key: [u8] = "test-secret"
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
+            let sig: str = std.enc.hex_str(tag)
+            let headers: str = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-9\r\nX-Hub-Signature-256: sha256=$sig"
+            let res = http.call(http.Method.Post, "/webhook", headers, body)
+            assert res.status == 200u16
+            match res.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"issues.opened\"")
+                    assert text.contains("\"delivery\":\"d-9\"")
+                    assert text.contains("\"matched\":1")
+                    assert text.contains("\"succeeded\":1")
+                    assert text.contains("\"failed\":0")
+                },
+                _ => assert false,
+            }
+
+            let bad = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=bad", body)
+            assert bad.status == 401u16
+
+            let no_event = http.call(http.Method.Post, "/webhook", "X-Hub-Signature-256: sha256=$sig", body)
+            assert no_event.status == 400u16
+
+            let other_body = r#"{"ref":"refs/heads/main"}"#
+            let other_tag: [u8; 32] = std.crypto.hmac_sha256(key, other_body)
+            let other_sig: str = std.enc.hex_str(other_tag)
+            let other = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=$other_sig", other_body)
+            assert other.status == 200u16
+            match other.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"matched\":0")
+                    assert text.contains("\"ok\":true")
+                },
+                _ => assert false,
+            }
+
+            assert http.call(http.Method.Get, "/webhook").status == 405u16
+            assert http.call(http.Method.Post, "/other").status == 404u16
+        }
+    }
+}

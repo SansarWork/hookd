@@ -1,0 +1,249 @@
+# hookd
+
+`hookd` is a small CLI daemon written in Blood that listens for
+GitHub webhook deliveries and runs shell commands you configure for one or many events.
+
+- Receives GitHub webhooks over HTTP (`POST /webhook` by default).
+- Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
+- Matches events by name, action, or wildcard: `push`, `issues`, `issues.opened`,
+  `issues.*`, `*.opened`, `*`.
+- Lets one command subscribe to many events with an `events` list (or a single `event`).
+- Passes event metadata to commands through `HOOKD_*` environment variables and writes the
+  raw JSON payload to a temporary file named by `HOOKD_PAYLOAD_PATH`.
+- Simulates events locally with `hookd test` so rules can be tested without GitHub.
+- Configured with YAML in `hookd.yaml` (or `hookd.yml`).
+
+## Build
+
+```sh
+blood check
+blood test
+blood build hookd.main -o hookd
+```
+
+The package depends on `http` and `yaml` (see `package.blood` and `package.lock`).
+
+## Quick start
+
+```sh
+./hookd init
+# edit hookd.yaml: set your commands and server options
+export GITHUB_WEBHOOK_SECRET="the-same-secret-you-enter-in-github"
+./hookd check
+./hookd list
+./hookd serve
+```
+
+Point a GitHub repository or organization webhook at the running server:
+
+1. Open **Settings → Webhooks → Add webhook**.
+2. **Payload URL:** `https://your-host/webhook` (or `http://localhost:8787/webhook` for local
+   tunnels such as `gh webhook forward` / `smee` / `ngrok`).
+3. **Content type:** `application/json`.
+4. **Secret:** the value of `GITHUB_WEBHOOK_SECRET` (or `server.secret`).
+5. Choose the events you want, or "Send me everything".
+6. On save GitHub sends a `ping` delivery. `hookd` answers `200` and runs any command whose
+   patterns match `ping` (including `*`).
+
+`hookd` speaks plain HTTP. Put it behind a TLS-terminating reverse proxy (Caddy, nginx, a
+tunnel) when exposing it to GitHub.
+
+## Configuration (`hookd.yaml`)
+
+`hookd` reads `hookd.yaml` from the current directory, or `hookd.yml` when only that file
+exists, or the file named by `--config` / `-c`, or `$HOOKD_CONFIG`.
+
+```yaml
+server:
+  host: 127.0.0.1          # IPv4 address or localhost; use 0.0.0.0 to listen everywhere
+  port: 8787
+  path: /webhook
+  secret_env: GITHUB_WEBHOOK_SECRET  # or: secret: "literal-secret"
+  cwd: .                   # default working directory for commands (default: current directory)
+  timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
+  max_body_bytes: 10485760 # largest accepted request body (default: 10 MiB)
+
+commands:
+  # One command matching one event:
+  - name: notify-push
+    event: push
+    run: 'echo "push to $HOOKD_REF in $HOOKD_REPOSITORY"'
+
+  # One command matching many events:
+  - name: triage-issue
+    events:
+      - issues.opened
+      - issues.reopened
+    run: './scripts/triage.sh "$HOOKD_PAYLOAD_PATH"'
+    cwd: ./scripts          # overrides server.cwd
+    timeout_secs: 300       # overrides server.timeout_secs
+
+  # Wildcards and multi-line scripts:
+  - name: log-everything
+    event: "*"
+    run: |
+      echo "$HOOKD_EVENT from $HOOKD_REPOSITORY"
+      jq -r '.action // empty' "$HOOKD_PAYLOAD_PATH"
+```
+
+### `server` fields
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `host` | `127.0.0.1` | IPv4 address or `localhost` to bind. |
+| `port` | `8787` | TCP port (`1..65535`). |
+| `path` | `/webhook` | HTTP route that accepts `POST` deliveries. |
+| `secret` | empty | Literal webhook secret; empty disables signature checks. |
+| `secret_env` | empty | Environment variable holding the secret. Mutually exclusive with `secret`. A missing or empty variable makes `serve` fail at startup. |
+| `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
+| `timeout_secs` | `0` | Default per-command wall timeout; `0` means no limit. |
+| `max_body_bytes` | `10485760` | Largest accepted request body before the HTTP layer answers `413`. |
+
+CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
+`--secret`, `--secret-env`.
+
+### `commands` fields
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | no | Label used in logs and results. Defaults to `command-1`, `command-2`, …; names must be unique. |
+| `event` **or** `events` | yes | One pattern (`event: push`) or a list of patterns (`events: [issues.opened, push]`). Setting both is an error. |
+| `run` | yes | Shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). |
+| `cwd` | no | Working directory for this command; falls back to `server.cwd`. |
+| `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
+
+Unknown keys, wrong types, duplicate YAML keys, empty values, duplicate names, and invalid
+patterns are rejected by `hookd check`, `hookd serve`, `hookd list`, and `hookd test`.
+
+### Event patterns
+
+An incoming delivery has an event name (`X-GitHub-Event`, e.g. `issues`) and usually an
+`action` field in the JSON payload (e.g. `opened`). Its qualified name is `issues.opened` when
+an action is present, otherwise just `issues`.
+
+| Pattern | Matches |
+| --- | --- |
+| `*` | Every event (including `ping`). |
+| `issues` | Every `issues` delivery, whatever its action. |
+| `issues.opened` | Only `issues` with action `opened`. |
+| `issues.*` | Every `issues` delivery, whatever its action. |
+| `*.opened` | Any event whose payload action is `opened`. |
+
+Patterns are lowercase ASCII: letters, digits, `_`, `.`, and `*` in the forms above. Quote `*`
+when a pattern starts with it or could be read as a YAML alias: `event: "*"` or
+`events: ["*.opened"]`.
+
+### Environment passed to commands
+
+Commands inherit the server's environment plus these overrides:
+
+| Variable | Example | Meaning |
+| --- | --- | --- |
+| `HOOKD_EVENT` | `issues.opened` | Qualified event name (`push` when there is no action). |
+| `HOOKD_EVENT_NAME` | `issues` | The `X-GitHub-Event` header value. |
+| `HOOKD_ACTION` | `opened` | Payload `action`, or empty. |
+| `HOOKD_DELIVERY` | `72d3162e-...` | `X-GitHub-Delivery` id, or empty. |
+| `HOOKD_REPOSITORY` | `octocat/hello-world` | `repository.full_name` from the payload, or empty. |
+| `HOOKD_SENDER` | `octocat` | `sender.login` from the payload, or empty. |
+| `HOOKD_REF` | `refs/heads/main` | Top-level `ref` from the payload (push events), or empty. |
+| `HOOKD_PAYLOAD_PATH` | `/tmp/hookd-1234-1735392000000.json` | Temporary file with the raw JSON body; removed after all matching commands finish. |
+
+Example command using the payload with `jq`:
+
+```yaml
+commands:
+  - name: label-issue
+    events: [issues.opened]
+    run: jq -r '.issue.title, .issue.html_url' "$HOOKD_PAYLOAD_PATH"
+```
+
+YAML block scalars (`run: |`) are handy for multi-line scripts, and single-quoted scalars
+(`run: 'echo "$HOOKD_EVENT"'`) keep `$` and double quotes literal.
+
+## CLI
+
+```
+hookd <command> [options]
+```
+
+| Command | What it does |
+| --- | --- |
+| `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Stops cleanly on `SIGINT`/`SIGTERM`. |
+| `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event locally, without the HTTP server or signature check. |
+| `list` | Prints the server settings, secret source (never the secret itself), and configured commands. |
+| `check` (alias: `validate`) | Parses and validates the config file and exits non-zero on errors. |
+| `init [PATH]` | Writes the starter config (default `hookd.yaml`); `--force` overwrites. |
+| `help`, `version` | Print help or the version. |
+
+Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
+
+### `serve` options
+
+`--host HOST`, `--port PORT`, `--path PATH`, `--secret SECRET`, `--secret-env VAR`.
+
+Startup logs list every loaded command and its event patterns. Each delivery logs matched
+commands, status, duration, and any trimmed stdout/stderr to standard error.
+
+### `test` options
+
+```sh
+./hookd test --event issues.opened --payload issue.json
+./hookd test --event issues --payload issue.json --dry-run
+./hookd test --event issues --action opened
+cat issue.json | ./hookd test --event issues --payload -
+./hookd test --event push --dry-run
+```
+
+- `-e, --event EVENT`: concrete event name, optionally with `.action` (`issues.opened`). `*` is
+  rejected here.
+- `-a, --action ACTION`: overrides the payload's `action` field.
+- `-p, --payload PATH`: JSON payload file, or `-` for stdin. Optional; without it the payload is
+  empty and fields like repository/sender are blank.
+- `--delivery ID`: sets `HOOKD_DELIVERY` (default `local-test`).
+- `--dry-run`: prints matching commands and their effective settings without running them.
+
+`test` exits `0` when every matched command succeeded (or nothing matched), `1` when a command
+failed, and `2` for usage/config errors.
+
+## HTTP behavior
+
+| Request | Response |
+| --- | --- |
+| Valid `POST` on `server.path` | `200` with JSON summary: `ok`, `event`, `delivery`, `matched`, `succeeded`, `failed`, and per-command `results` (`name`, `ok`, `status`, `timed_out`, `elapsed_ms`). |
+| Missing `X-GitHub-Event` | `400` with a JSON error. |
+| Invalid or missing `X-Hub-Signature-256` when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
+| Non-`POST` on `server.path` | `405` with `Allow: POST`. |
+| Any other path | `404`. |
+| Body over `max_body_bytes` | `413` from the HTTP layer. |
+
+Matching commands run in configuration order. A failing command does not stop later commands;
+its failure is recorded in the response (`ok: false`, `failed: 1`) and logs. The HTTP status is
+still `200` so GitHub does not redeliver and duplicate successful side effects. `ping`
+deliveries follow the same matching rules as any other event.
+
+Commands run synchronously and sequentially while the server handles the request, so keep them
+short or background long work yourself (`run: 'long-task >/tmp/task.log 2>&1 &'`). A
+`timeout_secs` on the command or `server` bounds each run.
+
+## Project layout
+
+- `main.blood` — minimal entry point wiring the host and shell runner.
+- `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
+  dispatch.
+- `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
+- `config.blood` — config types, YAML parsing/validation, config file loading, host/path/pattern
+  checks, and event matching.
+- `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
+  layer, environment and temp payload file handling.
+- `server.blood` — `http.App` layer, webhook handler, HTTP responses, serve lifecycle.
+- `cli_tests.blood`, `config_tests.blood`, `webhook_tests.blood` — tests covering CLI parsing,
+  config validation, matching, signatures, payload parsing, shell execution, and the HTTP
+  handler through in-memory calls.
+
+## Notes and limits
+
+- Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
+- The listener is HTTP-only and the HTTP server handles connections on one reactor thread;
+  long-running commands delay other deliveries until they finish.
+- `server.cwd` and command `cwd` are passed to the child process as given; relative paths
+  depend on where `hookd` was started.

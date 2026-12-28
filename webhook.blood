@@ -1,0 +1,264 @@
+namespace hookd
+
+/// The fields hookd extracts from a GitHub webhook delivery.
+@derive(std.Eq, std.Show)
+pub struct EventVars {
+    pub event: str
+    pub event_name: str
+    pub action: str
+    pub delivery: str
+    pub repository: str
+    pub sender: str
+    pub ref: str
+}
+
+pub struct PayloadFields {
+    pub action: str
+    pub repository: str
+    pub sender: str
+    pub ref: str
+}
+
+/// The outcome of one configured command execution.
+pub struct CommandResult {
+    pub name: str
+    pub ok: bool
+    pub status: str
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    pub stdout: str,
+    pub stderr: str,
+    pub message: str,
+}
+
+/// Runs the configured commands that match an event.
+pub service Runner {
+    fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult>
+}
+
+pub fn qualified_event(event_name: str, action: str) -> str {
+    if action.len() > 0 {
+        "$event_name.$action"
+    } else {
+        event_name.clone()
+    }
+}
+
+priv fn json_str(body: [u8], key: str) -> Option<str> {
+    try {
+        let cursor: std.json.Cursor = std.json.Cursor.new(body)
+        Option.Some(cursor.str_or(key, "")?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn json_nested_str(body: [u8], outer: str, inner: str) -> Option<str> {
+    try {
+        let cursor: std.json.Cursor = std.json.Cursor.new(body)
+        let sub: std.json.Cursor = cursor.field(outer)?
+        Option.Some(sub.str_or(inner, "")?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+/// Reads `action`, `repository.full_name`, `sender.login` and `ref` from a payload.
+/// Invalid or partial JSON yields empty fields; it never fails.
+pub fn parse_payload(body: [u8]) -> PayloadFields {
+    PayloadFields {
+        action: json_str(body, "action") ?? "",
+        repository: json_nested_str(body, "repository", "full_name") ?? "",
+        sender: json_nested_str(body, "sender", "login") ?? "",
+        ref: json_str(body, "ref") ?? "",
+    }
+}
+
+/// Verifies GitHub's `X-Hub-Signature-256` header (`sha256=<hex>`) over the raw body.
+/// An empty secret accepts every request.
+pub fn verify_signature(secret: str, body: [u8], header: str) -> bool {
+    if secret.len() == 0 {
+        return true
+    }
+    let prefix: str = "sha256="
+    if !header.starts_with(prefix) {
+        return false
+    }
+    let digest: view str = header[prefix.len()..]
+    if digest.len() != 64u64 {
+        return false
+    }
+    let tag: [u8; 32] = [0u8; 32]
+    let decoded: u64 = try {
+        std.enc.hex_decode(digest, mut tag)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    if decoded != 32u64 {
+        return false
+    }
+    let key: [u8] = secret
+    std.crypto.hmac_sha256_verify(key, body, tag)
+}
+
+priv fn secs_to_ns(secs: u64) -> u64 {
+    if secs > 18446744073u64 {
+        18446744073u64 * 1000000000u64
+    } else {
+        secs * 1000000000u64
+    }
+}
+
+priv fn env_entry_parts(e: std.sys.EnvEntryBytes) -> Option<(str, str)> {
+    try {
+        let k: str = std.bytes.to_str(e.key.view_of())?
+        let v: str = std.bytes.to_str(e.value.view_of())?
+        .Some((k, v))
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+const HOOKD_ENV_NAMES: [str; 8] = [
+    "HOOKD_EVENT",
+    "HOOKD_EVENT_NAME",
+    "HOOKD_ACTION",
+    "HOOKD_DELIVERY",
+    "HOOKD_REPOSITORY",
+    "HOOKD_SENDER",
+    "HOOKD_REF",
+    "HOOKD_PAYLOAD_PATH",
+]
+
+/// Copies the current environment and adds the `HOOKD_*` event variables.
+priv fn build_env(vars: EventVars, payload_path: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let base: std.sys.EnvMap = std.sys.Env.snapshot()
+    for e in base.entries_bytes() {
+        match env_entry_parts(e) {
+            .Some(pair) => {
+                let (k, v) = pair
+                let reserved: bool = false
+                for name in HOOKD_ENV_NAMES {
+                    if k == name {
+                        reserved = true
+                    }
+                }
+                if !reserved {
+                    entries.push("$k=$v")
+                }
+            },
+            .None => {},
+        }
+    }
+    entries.push("HOOKD_EVENT=${vars.event}")
+    entries.push("HOOKD_EVENT_NAME=${vars.event_name}")
+    entries.push("HOOKD_ACTION=${vars.action}")
+    entries.push("HOOKD_DELIVERY=${vars.delivery}")
+    entries.push("HOOKD_REPOSITORY=${vars.repository}")
+    entries.push("HOOKD_SENDER=${vars.sender}")
+    entries.push("HOOKD_REF=${vars.ref}")
+    entries.push("HOOKD_PAYLOAD_PATH=$payload_path")
+    entries
+}
+
+priv fn execute_command(
+    server: ServerConfig,
+    cmd: CommandConfig,
+    vars: EventVars,
+    payload_path: str,
+) -> CommandResult needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let started_ms: u64 = std.sys.Clock.now() / 1000000u64
+    let cwd: str = if cmd.cwd.len() > 0u64 {
+        cmd.cwd.clone()
+    } else {
+        server.cwd.clone()
+    }
+    let timeout_secs: u64 = if cmd.timeout_secs > 0u64 {
+        cmd.timeout_secs
+    } else {
+        server.timeout_secs
+    }
+    let entries: Vec<str> = build_env(vars, payload_path)
+    let command: std.sys.Command = std.sys.shell_command(cmd.run)
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut command, cwd)
+    }
+    if timeout_secs > 0u64 {
+        std.sys.timeout(mut command, secs_to_ns(timeout_secs))
+    }
+    command.env = std.Option.Some(entries)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(command)?
+        let exit_code: i64 = match out.status {
+            std.sys.Exit.Code { code } => code.to_i64(),
+            std.sys.Exit.Signal { .. } => -1i64,
+            std.sys.Exit.Unknown => -1i64,
+        }
+        let status_text: str = match out.status {
+            std.sys.Exit.Code { code } => "exit $code",
+            std.sys.Exit.Signal { number } => "signal $number",
+            std.sys.Exit.Unknown => "unknown",
+        }
+        let ok: bool = exit_code == 0i64 && !out.timed_out
+        let status: str = if out.timed_out {
+            "timeout ($status_text)"
+        } else {
+            status_text
+        }
+        CommandResult {
+            name: cmd.name.clone(),
+            ok,
+            status,
+            timed_out: out.timed_out,
+            elapsed_ms: out.elapsed_ms,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+            message: "",
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let ended_ms: u64 = std.sys.Clock.now() / 1000000u64
+            let elapsed_ms: u64 = if ended_ms >= started_ms { ended_ms - started_ms } else { 0u64 }
+            let timed_out: bool = kind is std.sys.IoKind.TimedOut
+            let status: str = if timed_out { "timeout" } else { "spawn error" }
+            CommandResult {
+                name: cmd.name.clone(),
+                ok: false,
+                status,
+                timed_out,
+                elapsed_ms,
+                stdout: "",
+                stderr: "",
+                message: "${std.sys.IoKind.message(kind)}: $path",
+            }
+        },
+    }
+}
+
+/// The real runner: executes each matching command with the host shell.
+pub layer Runner.Shell: Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult> {
+        let results: Vec<CommandResult> = []
+        let cmds: Vec<CommandConfig> = matching_commands(cfg, vars.event_name, vars.action)
+        if cmds.len() == 0u64 {
+            return results
+        }
+        let tmpdir: str = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
+        let pid: u32 = std.sys.Process.pid()
+        let stamp: u64 = std.sys.Clock.now()
+        let payload_path: str = std.path.join(tmpdir, "hookd-$pid-$stamp.json")
+        let wrote: bool = try {
+            std.sys.write_text(payload_path, payload)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        defer { std.sys.Fs.remove(payload_path) ?? () }
+        let env_path: str = if wrote { payload_path.clone() } else { "" }
+        for cmd in cmds {
+            results.push(execute_command(cfg.server, cmd, vars, env_path))
+        }
+        results
+    }
+}
