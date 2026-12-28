@@ -2,14 +2,14 @@ namespace hookd
 
 pub const DEFAULT_HOST: str = "127.0.0.1"
 pub const DEFAULT_PORT: u16 = 8787
-pub const DEFAULT_PATH: str = "/webhook"
+pub const DEFAULT_PATH: str = "/"
 pub const DEFAULT_MAX_BODY: u64 = 10485760
 
 /// Settings for the webhook HTTP listener.
 pub struct ServerConfig {
     pub host: str = "127.0.0.1"
     pub port: u16 = 8787
-    pub path: str = "/webhook"
+    pub path: str = "/"
     pub secret: str = ""
     pub secret_env: str = ""
     pub cwd: str = ""
@@ -166,6 +166,22 @@ pub fn valid_route_path(path: str) -> bool {
         }
     }
     true
+}
+
+/// Canonicalizes a webhook route path: `/` stays `/`; other paths drop trailing slashes so both
+/// `/hooks` and `/hooks/` match the same webhook route. Callers validate with [[valid_route_path]].
+pub fn normalize_route_path(path: str) -> str {
+    let trimmed: str = path.trim()
+    if trimmed.len() == 0u64 || trimmed == "/" {
+        return "/"
+    }
+    let bytes: [u8] = trimmed
+    let end: u64 = bytes.len
+    let cut: u64 = end
+    while cut > 1u64 && bytes[cut - 1u64] == '/' {
+        cut -= 1u64
+    }
+    trimmed[..cut].clone()
 }
 
 /// Whether `path` is a dotted JSON field path such as `ref_type` or `release.draft`.
@@ -410,9 +426,9 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             valid_route_path(trimmed),
             ErrorCode.CfgInvalidValue,
             "'path' in server must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'",
-            "use a path starting with '/', for example /webhook",
+            "use a path starting with '/', for example / or /hooks",
         )?
-        out.path = trimmed
+        out.path = normalize_route_path(trimmed)
     }
     if optional_str(doc, id, "secret", "server")? is .Some(secret) {
         out.secret = secret

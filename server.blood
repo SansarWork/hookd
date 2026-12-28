@@ -177,7 +177,12 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
 /// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
 pub layer HookApp(move cfg: Config): http.App needs { Runner, Telemetry, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Post, cfg.server.path, 0u32)?
+        let canonical: str = normalize_route_path(cfg.server.path)
+        b.add(http.Method.Post, canonical, 0u32)?
+        if canonical != "/" {
+            let with_slash: str = "${canonical}/"
+            b.add(http.Method.Post, with_slash, 1u32)?
+        }
     }
 
     fn handle(mut req: http.Request) -> http.Response {

@@ -258,7 +258,7 @@ test "cli diagnostics carry code, argument position and suggestion" {
     let bad_path = cli_diagnostic(["serve", "--path", "webhook"])
     assert bad_path.code == ErrorCode.CliInvalidValue
     assert bad_path.arg_index == 3u64
-    assert bad_path.hint.contains("/webhook")
+    assert bad_path.hint.contains("starting with '/'")
 
     let rendered = render_error(bad_port)
     assert rendered.contains("[HOOKD-CLI003] at argument 3 ('abc')")

@@ -34,7 +34,7 @@ GLOBAL OPTIONS:
 SERVE OPTIONS:
   --host HOST           Bind address: IPv4 or localhost (default 127.0.0.1)
   --port PORT           Bind port (default 8787)
-  --path PATH           Webhook route path (default /webhook)
+  --path PATH           Webhook route path (default /; trailing slash optional)
   --secret SECRET       Webhook secret (overrides config)
   --secret-env VAR      Read the webhook secret from environment variable VAR
 
@@ -443,7 +443,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     fail cli_error_at(
                         value_pos, 
                         label, 
-                        issue(ErrorCode.CliInvalidValue, "invalid --path '$clean': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example /webhook"))
+                        issue(ErrorCode.CliInvalidValue, "invalid --path '$clean': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
                 }
                 opts.path = clean.clone()
                 opts.arg_uses.push(ArgUse { name: "--path", value: clean, position })

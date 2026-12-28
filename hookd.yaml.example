@@ -9,7 +9,7 @@
 server:
   host: 127.0.0.1          # "0.0.0.0" to listen on every interface
   port: 8787
-  path: /webhook
+  path: /                  # root path; a trailing slash is optional
   secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
   cwd: .                   # default working directory for commands
   timeout_secs: 60         # default per-command timeout (0 = no limit)

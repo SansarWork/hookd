@@ -231,7 +231,7 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
             let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
             let sig: str = std.enc.hex_str(tag)
             let headers: str = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-9\r\nX-Hub-Signature-256: sha256=$sig"
-            let res = http.call(http.Method.Post, "/webhook", headers, body)
+            let res = http.call(http.Method.Post, "/", headers, body)
             assert res.status == 200u16
             match res.body {
                 http.Body.Text(text) => {
@@ -244,16 +244,16 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
                 _ => assert false,
             }
 
-            let bad = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=bad", body)
+            let bad = http.call(http.Method.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=bad", body)
             assert bad.status == 401u16
 
-            let no_event = http.call(http.Method.Post, "/webhook", "X-Hub-Signature-256: sha256=$sig", body)
+            let no_event = http.call(http.Method.Post, "/", "X-Hub-Signature-256: sha256=$sig", body)
             assert no_event.status == 400u16
 
             let other_body = r#"{"ref":"refs/heads/main"}"#
             let other_tag: [u8; 32] = std.crypto.hmac_sha256(key, other_body)
             let other_sig: str = std.enc.hex_str(other_tag)
-            let other = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=$other_sig", other_body)
+            let other = http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=$other_sig", other_body)
             assert other.status == 200u16
             match other.body {
                 http.Body.Text(text) => {
@@ -266,7 +266,7 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
             let foreign_body = r#"{"action":"opened","repository":{"full_name":"other/repo"}}"#
             let foreign_tag: [u8; 32] = std.crypto.hmac_sha256(key, foreign_body)
             let foreign_sig: str = std.enc.hex_str(foreign_tag)
-            let foreign = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$foreign_sig", foreign_body)
+            let foreign = http.call(http.Method.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$foreign_sig", foreign_body)
             assert foreign.status == 200u16
             match foreign.body {
                 http.Body.Text(text) => {
@@ -276,7 +276,7 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
                 _ => assert false,
             }
 
-            assert http.call(http.Method.Get, "/webhook").status == 405u16
+            assert http.call(http.Method.Get, "/").status == 405u16
             assert http.call(http.Method.Post, "/other").status == 404u16
         }
     }
@@ -303,7 +303,7 @@ test "webhook handler applies payload filters" {
         }
         provide { HookApp(move cfg) } {
             let tag_body = r#"{"ref":"v1.0.0","ref_type":"tag","repository":{"full_name":"ada/demo"}}"#
-            let tag = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: create", tag_body)
+            let tag = http.call(http.Method.Post, "/", "X-GitHub-Event: create", tag_body)
             assert tag.status == 200u16
             match tag.body {
                 http.Body.Text(text) => {
@@ -314,7 +314,7 @@ test "webhook handler applies payload filters" {
             }
 
             let branch_body = r#"{"ref":"main","ref_type":"branch","repository":{"full_name":"ada/demo"}}"#
-            let branch = http.call(http.Method.Post, "/webhook", "X-GitHub-Event: create", branch_body)
+            let branch = http.call(http.Method.Post, "/", "X-GitHub-Event: create", branch_body)
             assert branch.status == 200u16
             match branch.body {
                 http.Body.Text(text) => {
@@ -323,6 +323,36 @@ test "webhook handler applies payload filters" {
                 },
                 _ => assert false,
             }
+        }
+    }
+}
+
+test "webhook route accepts an optional trailing slash" {
+    provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled } {
+        let cfg = Config {
+            server: ServerConfig { path: "/hooks", cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move cfg) } {
+            let body = r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#
+            let without_slash = http.call(http.Method.Post, "/hooks", "X-GitHub-Event: push", body)
+            assert without_slash.status == 200u16
+            let with_slash = http.call(http.Method.Post, "/hooks/", "X-GitHub-Event: push", body)
+            assert with_slash.status == 200u16
+            let doubled = http.call(http.Method.Post, "/hooks//", "X-GitHub-Event: push", body)
+            assert doubled.status == 404u16
         }
     }
 }

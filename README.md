@@ -3,7 +3,7 @@
 `hookd` is a small CLI daemon written in Blood that listens for
 GitHub webhook deliveries and runs shell commands you configure for one or many events.
 
-- Receives GitHub webhooks over HTTP (`POST /webhook` by default).
+- Receives GitHub webhooks over HTTP (`POST /` by default; a trailing slash is optional).
 - Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
 - Scopes commands per repository: each top-level config key is a fully qualified repository name
   (`owner/repo` or `group/sub/repo`) and only runs for matching `repository.full_name` values.
@@ -48,7 +48,7 @@ export GITHUB_WEBHOOK_SECRET="the-same-secret-you-enter-in-github"
 Point a GitHub repository or organization webhook at the running server:
 
 1. Open **Settings → Webhooks → Add webhook**.
-2. **Payload URL:** `https://your-host/webhook` (or `http://localhost:8787/webhook` for local
+2. **Payload URL:** `https://your-host/` (or `http://localhost:8787/` — the trailing slash is optional — for local
    tunnels such as `gh webhook forward` / `smee` / `ngrok`).
 3. **Content type:** `application/json`.
 4. **Secret:** the value of `GITHUB_WEBHOOK_SECRET` (or `server.secret`).
@@ -68,7 +68,7 @@ exists, or the file named by `--config` / `-c`, or `$HOOKD_CONFIG`.
 server:
   host: 127.0.0.1          # IPv4 address or localhost; use 0.0.0.0 to listen everywhere
   port: 8787
-  path: /webhook
+  path: /                  # root by default; trailing slash is optional
   secret_env: GITHUB_WEBHOOK_SECRET  # or: secret: "literal-secret"
   cwd: .                   # default working directory for commands (default: current directory)
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
@@ -181,7 +181,7 @@ repository key maps to a list of commands and matches the delivery's
 | --- | --- | --- |
 | `host` | `127.0.0.1` | IPv4 address or `localhost` to bind. |
 | `port` | `8787` | TCP port (`1..65535`). |
-| `path` | `/webhook` | HTTP route that accepts `POST` deliveries. |
+| `path` | `/` | HTTP route that accepts `POST` deliveries. `/hooks` and `/hooks/` are treated as the same route; the root `/` accepts both `http://host:port` and `http://host:port/`. |
 | `secret` | empty | Literal webhook secret; empty disables signature checks. |
 | `secret_env` | empty | Environment variable holding the secret. Mutually exclusive with `secret`. A missing or empty variable makes `serve` fail at startup. |
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |

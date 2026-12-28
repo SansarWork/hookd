@@ -146,7 +146,7 @@ test "telemetry reads sampler environment variables" {
 test "disabled telemetry hooks are no-ops" {
     provide { Telemetry.Disabled } {
         assert !Telemetry.enabled()
-        Telemetry.request_start(RequestTrace { name: "POST /webhook", method: "POST", route: "/webhook" })
+        Telemetry.request_start(RequestTrace { name: "POST /", method: "POST", route: "/" })
         Telemetry.request_event(EventVars {
             event: "issues.opened",
             event_name: "issues",

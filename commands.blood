@@ -11,7 +11,7 @@ const EXAMPLE_CONFIG: str = r#"# hookd.yaml - commands to run when GitHub webhoo
 server:
   host: 127.0.0.1          # "0.0.0.0" to listen on every interface
   port: 8787
-  path: /webhook
+  path: /                  # root path; a trailing slash is optional
   secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
   cwd: .                   # default working directory for commands
   timeout_secs: 60         # default per-command timeout (0 = no limit)
@@ -220,10 +220,10 @@ priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config n
             let err: ConfigError = cli_error_for_option(
                 opts, 
                 "--path", 
-                issue(ErrorCode.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example /webhook"))
+                issue(ErrorCode.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
             fail err
         }
-        cfg.server.path = path
+        cfg.server.path = normalize_route_path(path)
     }
     if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
         let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
