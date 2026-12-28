@@ -56,14 +56,14 @@ commands:
     assert cfg.commands.len() == 2
     assert cfg.commands[0].name == "multi"
     assert cfg.commands[0].events.len() == 2
-    assert cfg.commands[0].events[0] == "issues.opened"
-    assert cfg.commands[0].events[1] == "issues.reopened"
+    assert cfg.commands[0].events[0].pattern == "issues.opened"
+    assert cfg.commands[0].events[1].pattern == "issues.reopened"
     assert cfg.commands[0].run == "echo multi"
     assert cfg.commands[0].cwd == ""
     assert cfg.commands[0].timeout_secs == 0
     assert cfg.commands[1].name == "command-2"
     assert cfg.commands[1].events.len() == 1
-    assert cfg.commands[1].events[0] == "push"
+    assert cfg.commands[1].events[0].pattern == "push"
     assert cfg.commands[1].run == "echo push"
 }
 
@@ -93,11 +93,11 @@ commands:
     assert cfg.commands.len() == 4
     assert cfg.commands[0].run == "echo one\necho two\n"
     assert cfg.commands[1].events.len() == 2
-    assert cfg.commands[1].events[0] == "issues.opened"
-    assert cfg.commands[1].events[1] == "issues.reopened"
+    assert cfg.commands[1].events[0].pattern == "issues.opened"
+    assert cfg.commands[1].events[1].pattern == "issues.reopened"
     assert cfg.commands[1].run == "true"
-    assert cfg.commands[2].events[0] == "push"
-    assert cfg.commands[3].events[0] == "push"
+    assert cfg.commands[2].events[0].pattern == "push"
+    assert cfg.commands[3].events[0].pattern == "push"
 }
 
 test "config defaults fill in server and command fields" {
@@ -116,7 +116,7 @@ commands:
     assert cfg.server.max_body_bytes == 10485760
     assert cfg.commands.len() == 1
     assert cfg.commands[0].name == "command-1"
-    assert cfg.commands[0].events[0] == "*"
+    assert cfg.commands[0].events[0].pattern == "*"
 }
 
 test "config accepts secret_env and command overrides" {
@@ -192,7 +192,7 @@ test "config reports useful YAML errors" {
     assert empty_events.contains("at least one event")
 
     let wrong_events_type = config_error_of("commands:\n  - events: push\n    run: x\n")
-    assert wrong_events_type.contains("list of strings")
+    assert wrong_events_type.contains("list of event patterns")
 
     let mixed_items = config_error_of("commands:\n  - events: [push, [nested]]\n    run: x\n")
     assert mixed_items.contains("only strings")
@@ -302,14 +302,10 @@ commands:
     run: echo any
 "#)?
     assert cfg.commands.len() == 7
-    assert cfg.commands[0].when.len() == 1
-    assert cfg.commands[0].when[0].conditions.len() == 1
-    assert cfg.commands[0].when[0].conditions[0].path == "ref_type"
-    assert cfg.commands[0].when[0].conditions[0].values.len() == 1
-    assert cfg.commands[0].when[0].conditions[0].values[0] == "tag"
-    assert cfg.commands[4].when.len() == 2
-    assert cfg.commands[4].when[0].conditions[0].values.len() == 2
-    assert cfg.commands[5].when[0].conditions[0].path == "repository.full_name"
+    assert cfg.commands[0].when is .Some(_)
+    assert cfg.commands[4].when is .Some(_)
+    assert cfg.commands[5].when is .Some(_)
+    assert cfg.commands[6].when is .None
 
     let tag_created = r#"{"ref":"v1.2.3","ref_type":"tag","repository":{"full_name":"octocat/demo"}}"#
     assert matched_names(cfg, "create", "", tag_created) == "tag-created,unfiltered"
@@ -342,14 +338,168 @@ commands:
 test "when filters report invalid shapes" {
     assert config_error_of("commands:\n  - event: push\n    when: []\n    run: x\n").contains("must list at least one condition mapping")
     assert config_error_of("commands:\n  - event: push\n    when: {}\n    run: x\n").contains("must not be empty")
-    assert config_error_of("commands:\n  - event: push\n    when: hello\n    run: x\n").contains("must be a mapping of payload fields or a list")
-    assert config_error_of("commands:\n  - event: push\n    when:\n      - hello\n    run: x\n").contains("each 'when' entry in command 'command-1' must be a mapping")
+    assert config_error_of("commands:\n  - event: push\n    when: hello\n    run: x\n").contains("must be a mapping of conditions or a list")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      - hello\n    run: x\n").contains("a condition in command 'command-1' must be a mapping")
     assert config_error_of("commands:\n  - event: push\n    when:\n      bad path: x\n    run: x\n").contains("invalid filter path 'bad path'")
     assert config_error_of("commands:\n  - event: push\n    when:\n      'release..draft': true\n    run: x\n").contains("invalid filter path 'release..draft'")
     assert config_error_of("commands:\n  - event: push\n    when:\n      ref: {a: b}\n    run: x\n").contains("must be a scalar or a list of scalars")
     assert config_error_of("commands:\n  - event: push\n    when:\n      ref: [a, [b]]\n    run: x\n").contains("must contain only scalar values")
     assert config_error_of("commands:\n  - event: push\n    when:\n      ref: []\n    run: x\n").contains("must list at least one value")
     assert config_error_of("commands:\n  - event: push\n    when:\n      ref: null\n    run: x\n").contains("must be a scalar or a list of scalars")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      and: {}\n    run: x\n").contains("'and' in command 'command-1' must not be empty")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      or: []\n    run: x\n").contains("'or' in command 'command-1' must list at least one condition")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      xor: hello\n    run: x\n").contains("'xor' in command 'command-1' must be a mapping or a list")
+    assert config_error_of("commands:\n  - event: push\n    when:\n      not: hello\n    run: x\n").contains("must be a mapping of conditions")
+    assert config_error_of("commands:\n  - events: {}\n    run: x\n").contains("must list at least one event")
+    assert config_error_of("commands:\n  - events:\n      push: hello\n    run: x\n").contains("event 'push' in command 'command-1' must be empty, a 'when' mapping, or a condition mapping")
+    assert config_error_of("commands:\n  - events:\n      push:\n        when:\n          a: 1\n        extra: 2\n    run: x\n").contains("accepts only a 'when' key at this level")
+    assert config_error_of("commands:\n  - events:\n      Bad.Event:\n    run: x\n").contains("invalid event pattern 'Bad.Event'")
+}
+
+test "when supports and, or, xor, not and nested combinators" {
+    let cfg = parse_config(r#"
+commands:
+  - name: or-cmd
+    event: push
+    when:
+      or:
+        a: true
+        b: true
+    run: echo or
+
+  - name: xor-cmd
+    event: push
+    when:
+      xor:
+        a: true
+        b: true
+    run: echo xor
+
+  - name: and-cmd
+    event: push
+    when:
+      and:
+        a: true
+        b: false
+    run: echo and
+
+  - name: not-cmd
+    event: push
+    when:
+      not:
+        a: false
+    run: echo not
+
+  - name: nested-cmd
+    event: push
+    when:
+      and:
+        - or:
+            - a: true
+            - b: true
+        - not:
+            release.tag_name: "v0.*"
+    run: echo nested
+
+  - name: plain-cmd
+    event: push
+    when:
+      a: true
+      b: false
+    run: echo plain
+"#)?
+    assert cfg.commands.len() == 6
+    assert cfg.commands[5].when is .Some(_)
+
+    let p1 = r#"{"a":true,"b":false,"release":{"tag_name":"v1.0.0"}}"#
+    assert matched_names(cfg, "push", "", p1) == "or-cmd,xor-cmd,and-cmd,not-cmd,nested-cmd,plain-cmd"
+    let p2 = r#"{"a":true,"b":true,"release":{"tag_name":"v1.0.0"}}"#
+    assert matched_names(cfg, "push", "", p2) == "or-cmd,not-cmd,nested-cmd"
+    let p3 = r#"{"a":false,"b":false,"release":{"tag_name":"v0.9.0"}}"#
+    assert matched_names(cfg, "push", "", p3) == ""
+    let p4 = r#"{"a":false,"b":true,"release":{"tag_name":"v0.9.0"}}"#
+    assert matched_names(cfg, "push", "", p4) == "or-cmd,xor-cmd"
+    let p5 = r#"{"b":false,"release":{"tag_name":"v1.0.0"}}"#
+    assert matched_names(cfg, "push", "", p5) == "not-cmd"
+}
+
+test "events mapping attaches conditions per event and combines with top-level when" {
+    let cfg = parse_config(r#"
+commands:
+  - name: release-stable
+    events:
+      release.created:
+        when:
+          release.draft: false
+          release.prerelease: false
+      release.published:
+        when:
+          and:
+            release.draft: false
+            release.prerelease: false
+      release.released:
+        when:
+          or:
+            release.draft: false
+            release.prerelease: false
+    run: echo stable
+
+  - name: scoped-release
+    events:
+      release.published:
+        when:
+          release.prerelease: true
+      release.released:
+    when:
+      release.draft: false
+    run: echo scoped
+
+  - name: direct-release
+    events:
+      release.published:
+        release.prerelease: true
+    run: echo direct
+"#)?
+    assert cfg.commands.len() == 3
+    assert cfg.commands[0].events.len() == 3
+    assert cfg.commands[0].events[0].pattern == "release.created"
+    assert cfg.commands[0].events[1].pattern == "release.published"
+    assert cfg.commands[0].events[2].pattern == "release.released"
+    assert cfg.commands[0].events[0].when is .Some(_)
+    assert cfg.commands[0].events[1].when is .Some(_)
+    assert cfg.commands[0].events[2].when is .Some(_)
+    assert cfg.commands[0].when is .None
+    assert cfg.commands[1].events[0].when is .Some(_)
+    assert cfg.commands[1].events[1].when is .None
+    assert cfg.commands[1].when is .Some(_)
+    assert cfg.commands[2].events[0].when is .Some(_)
+
+    let created_ok = r#"{"release":{"draft":false,"prerelease":false}}"#
+    assert matched_names(cfg, "release", "created", created_ok) == "release-stable"
+    let created_draft = r#"{"release":{"draft":true,"prerelease":false}}"#
+    assert matched_names(cfg, "release", "created", created_draft) == ""
+    let created_missing_prerelease = r#"{"release":{"draft":false}}"#
+    assert matched_names(cfg, "release", "created", created_missing_prerelease) == ""
+    let created_prerelease = r#"{"release":{"draft":false,"prerelease":true}}"#
+    assert matched_names(cfg, "release", "created", created_prerelease) == ""
+
+    let published_stable = r#"{"release":{"draft":false,"prerelease":false}}"#
+    assert matched_names(cfg, "release", "published", published_stable) == "release-stable"
+    let published_prerelease = r#"{"release":{"draft":false,"prerelease":true}}"#
+    assert matched_names(cfg, "release", "published", published_prerelease) == "scoped-release,direct-release"
+    let published_draft = r#"{"release":{"draft":true,"prerelease":true}}"#
+    assert matched_names(cfg, "release", "published", published_draft) == "direct-release"
+    let published_missing_draft = r#"{"release":{"prerelease":true}}"#
+    assert matched_names(cfg, "release", "published", published_missing_draft) == "direct-release"
+
+    let released_prerelease = r#"{"release":{"draft":false,"prerelease":true}}"#
+    assert matched_names(cfg, "release", "released", released_prerelease) == "release-stable,scoped-release"
+    let released_draft = r#"{"release":{"draft":true,"prerelease":false}}"#
+    assert matched_names(cfg, "release", "released", released_draft) == "release-stable"
+    let released_missing_prerelease = r#"{"release":{"draft":false}}"#
+    assert matched_names(cfg, "release", "released", released_missing_prerelease) == "release-stable,scoped-release"
+    let released_missing_draft = r#"{"release":{"prerelease":false}}"#
+    assert matched_names(cfg, "release", "released", released_missing_draft) == "release-stable"
 }
 
 test "event patterns match bare, action, wildcard and wildcard action" {
@@ -404,9 +554,13 @@ test "matching_commands keeps config order and handles many events" {
     let cfg = Config {
         server: ServerConfig {},
         commands: [
-            CommandConfig { name: "first", events: ["issues.opened", "issues.reopened"], run: "a" },
-            CommandConfig { name: "second", events: ["push"], run: "b" },
-            CommandConfig { name: "third", events: ["*"], run: "c" },
+            CommandConfig {
+                name: "first"
+                events: [EventRule.new("issues.opened"), EventRule.new("issues.reopened")]
+                run: "a"
+            },
+            CommandConfig { name: "second", events: [EventRule.new("push")], run: "b" },
+            CommandConfig { name: "third", events: [EventRule.new("*")], run: "c" },
         ],
     }
     let opened = matching_commands(cfg, "issues", "opened", "")

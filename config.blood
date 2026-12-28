@@ -23,26 +23,34 @@ pub struct ServerConfig {
     pub max_body_bytes: u64 = 10485760
 }
 
-/// One payload condition: a dotted JSON field path and the values it may have.
-/// Values may contain `*`, which matches any run of characters (ASCII case-insensitive).
-pub struct PayloadFilter {
-    pub path: str
-    pub values: Vec<str>
+/// A condition tree evaluated against the webhook JSON payload.
+/// `Field` requires the JSON path to exist and hold a scalar matching one of `values`.
+pub enum Condition {
+    Field { path: str, values: Vec<str> },
+    And { children: Vec<Condition> },
+    Or { children: Vec<Condition> },
+    Xor { children: Vec<Condition> },
+    Not { child: Condition },
 }
 
-/// A group of payload conditions that must all hold. A command matches when any group matches.
-pub struct FilterGroup {
-    pub conditions: Vec<PayloadFilter>
+/// One event pattern and an optional condition that applies only to that pattern.
+pub struct EventRule {
+    pub pattern: str,
+    pub when: Option<Condition> = Option.None,
+}
+
+pub fn EventRule.new(pattern: str) -> EventRule {
+    EventRule { pattern: pattern.clone() }
 }
 
 /// One command and the GitHub event patterns that trigger it.
 pub struct CommandConfig {
     pub name: str
-    pub events: Vec<str>
-    pub run: str
+    pub events: Vec<EventRule>,
+    pub run: str,
     pub cwd: str = ""
     pub timeout_secs: u64 = 0
-    pub when: Vec<FilterGroup> = []
+    pub when: Option<Condition> = Option.None
 }
 
 /// A parsed and validated `hookd.yaml`.
@@ -315,41 +323,6 @@ priv fn pattern_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails 
     }
 }
 
-priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<str> fails { ConfigError } {
-    let single: Option<yaml.NodeId> = map_value(doc, map, "event")
-    let many: Option<yaml.NodeId> = map_value(doc, map, "events")
-    let patterns: Vec<str> = []
-    match (single, many) {
-        (.Some(_), .Some(_)) => fail ConfigError { message: "$what must set only one of 'event' and 'events'" },
-        (.Some(id), .None) => {
-            patterns.push(pattern_text(doc, id, "'event' in $what must be a string")?)
-        },
-        (.None, .Some(id)) => {
-            if doc.kind(id) != yaml.NodeKind.Seq {
-                fail ConfigError { message: "'events' in $what must be a list of strings" }
-            }
-            let count: u64 = doc.child_count(id)
-            ensure(count > 0u64, "'events' in $what must list at least one event")?
-            for i in 0..count {
-                match doc.at(id, i) {
-                    .Some(item_id) => patterns.push(pattern_text(doc, item_id, "'events' in $what must contain only strings")?),
-                    .None => {},
-                }
-            }
-        },
-        (.None, .None) => fail ConfigError { message: "$what must define 'event' or 'events'" },
-    }
-    ensure(patterns.len() > 0u64, "$what must list at least one event")?
-    for p in patterns {
-        ensure(p.len() > 0u64, "$what has an empty event pattern")?
-        ensure(
-            valid_event_pattern(p),
-            "invalid event pattern '$p' in $what: use lowercase names like 'push', 'issues.opened', 'issues.*' or '*'",
-        )?
-    }
-    patterns
-}
-
 priv fn filter_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails { ConfigError } {
     let node: yaml.NodeId = resolved(doc, id)
     if doc.is_null(node) {
@@ -361,74 +334,225 @@ priv fn filter_text(doc: yaml.Doc, id: yaml.NodeId, message: str) -> str fails {
     }
 }
 
-priv fn parse_filter_group(doc: yaml.Doc, id: yaml.NodeId, label: str) -> FilterGroup fails { ConfigError } {
-    let node: yaml.NodeId = resolved(doc, id)
+priv fn parse_filter_values(doc: yaml.Doc, value_id: yaml.NodeId, path: str, label: str) -> Vec<str> fails { ConfigError } {
+    let value_node: yaml.NodeId = resolved(doc, value_id)
+    let values: Vec<str> = []
+    if doc.kind(value_node) == yaml.NodeKind.Seq {
+        let count: u64 = doc.child_count(value_node)
+        ensure(count > 0u64, "'$path' filter in $label must list at least one value")?
+        for j in 0..count {
+            match doc.at(value_node, j) {
+                .Some(item_id) => values.push(filter_text(
+                    doc,
+                    item_id,
+                    "'$path' filter in $label must contain only scalar values",
+                )?),
+                .None => {},
+            }
+        }
+        return values
+    }
+    values.push(filter_text(
+        doc,
+        value_node,
+        "'$path' filter in $label must be a scalar or a list of scalars",
+    )?)
+    values
+}
+
+/// Parses one mapping entry of a condition: a field comparison or `and`/`or`/`xor`/`not`.
+priv fn parse_condition_entry(
+    doc: yaml.Doc,
+    key_id: yaml.NodeId,
+    value_id: yaml.NodeId,
+    label: str,
+) -> Condition fails { ConfigError } {
+    let key: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+    match key {
+        "and" => Condition.And { children: parse_condition_operands(doc, value_id, "and", label)? },
+        "or" => Condition.Or { children: parse_condition_operands(doc, value_id, "or", label)? },
+        "xor" => Condition.Xor { children: parse_condition_operands(doc, value_id, "xor", label)? },
+        "not" => Condition.Not { child: parse_condition(doc, value_id, label)? },
+        _ => {
+            ensure(
+                valid_filter_path(key),
+                "invalid filter path '$key' in $label: use dotted keys like ref_type, release.draft or package.package_type",
+            )?
+            let values: Vec<str> = parse_filter_values(doc, value_id, key, label)?
+            Condition.Field { path: key, values }
+        },
+    }
+}
+
+/// Parses a mapping whose entries are combined with AND.
+priv fn parse_condition_mapping(doc: yaml.Doc, map_id: yaml.NodeId, label: str) -> Condition fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, map_id)
     if doc.kind(node) != yaml.NodeKind.Map {
-        fail ConfigError { message: "each 'when' entry in $label must be a mapping of payload fields" }
+        fail ConfigError { message: "a condition in $label must be a mapping" }
     }
     let pairs: u64 = doc.pair_count(node)
-    ensure(pairs > 0u64, "a 'when' entry in $label must not be empty")?
-    let conditions: Vec<PayloadFilter> = []
+    ensure(pairs > 0u64, "a condition mapping in $label must not be empty")?
+    let children: Vec<Condition> = []
     for i in 0..pairs {
         match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
             (.Some(key_id), .Some(value_id)) => {
-                let path: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
-                ensure(
-                    valid_filter_path(path),
-                    "invalid filter path '$path' in $label: use dotted keys like ref_type, release.draft or package.package_type",
-                )?
-                let value_node: yaml.NodeId = resolved(doc, value_id)
-                let values: Vec<str> = []
-                if doc.kind(value_node) == yaml.NodeKind.Seq {
-                    let count: u64 = doc.child_count(value_node)
-                    ensure(count > 0u64, "'$path' filter in $label must list at least one value")?
-                    for j in 0..count {
-                        match doc.at(value_node, j) {
-                            .Some(item_id) => values.push(filter_text(
-                                doc,
-                                item_id,
-                                "'$path' filter in $label must contain only scalar values",
-                            )?),
-                            .None => {},
-                        }
-                    }
-                } else {
-                    values.push(filter_text(
-                        doc,
-                        value_node,
-                        "'$path' filter in $label must be a scalar or a list of scalars",
-                    )?)
-                }
-                conditions.push(PayloadFilter { path, values })
+                children.push(parse_condition_entry(doc, key_id, value_id, label)?)
             },
             _ => {},
         }
     }
-    FilterGroup { conditions }
+    ensure(children.len() > 0u64, "a condition mapping in $label must not be empty")?
+    Condition.And { children }
 }
 
-priv fn parse_when(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Vec<FilterGroup> fails { ConfigError } {
-    let groups: Vec<FilterGroup> = []
-    let .Some(id) = map_value(doc, map, "when") else { return groups }
-    if doc.is_null(id) {
-        return groups
-    }
-    if doc.kind(id) == yaml.NodeKind.Map {
-        groups.push(parse_filter_group(doc, id, label)?)
-        return groups
-    }
-    if doc.kind(id) == yaml.NodeKind.Seq {
-        let count: u64 = doc.child_count(id)
-        ensure(count > 0u64, "'when' in $label must list at least one condition mapping")?
+/// Parses the value of `and`/`or`/`xor`: a mapping of operands or a list of condition mappings.
+priv fn parse_condition_operands(
+    doc: yaml.Doc,
+    value_id: yaml.NodeId,
+    op: str,
+    label: str,
+) -> Vec<Condition> fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, value_id)
+    let children: Vec<Condition> = []
+    if doc.kind(node) == yaml.NodeKind.Map {
+        let pairs: u64 = doc.pair_count(node)
+        ensure(pairs > 0u64, "'$op' in $label must not be empty")?
+        for i in 0..pairs {
+            match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
+                (.Some(key_id), .Some(val_id)) => {
+                    children.push(parse_condition_entry(doc, key_id, val_id, label)?)
+                },
+                _ => {},
+            }
+        }
+    } else if doc.kind(node) == yaml.NodeKind.Seq {
+        let count: u64 = doc.child_count(node)
+        ensure(count > 0u64, "'$op' in $label must list at least one condition")?
         for i in 0..count {
-            match doc.at(id, i) {
-                .Some(item_id) => groups.push(parse_filter_group(doc, item_id, label)?),
+            match doc.at(node, i) {
+                .Some(item_id) => children.push(parse_condition_mapping(doc, item_id, label)?),
                 .None => {},
             }
         }
-        return groups
+    } else {
+        fail ConfigError { message: "'$op' in $label must be a mapping or a list of condition mappings" }
     }
-    fail ConfigError { message: "'when' in $label must be a mapping of payload fields or a list of such mappings" }
+    ensure(children.len() > 0u64, "'$op' in $label must not be empty")?
+    children
+}
+
+/// Parses a `when` value: a condition mapping, or a list of mappings meaning OR.
+pub fn parse_condition(doc: yaml.Doc, id: yaml.NodeId, label: str) -> Condition fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, id)
+    if doc.kind(node) == yaml.NodeKind.Map {
+        return parse_condition_mapping(doc, node, label)?
+    }
+    if doc.kind(node) == yaml.NodeKind.Seq {
+        let count: u64 = doc.child_count(node)
+        ensure(count > 0u64, "'when' in $label must list at least one condition mapping")?
+        let children: Vec<Condition> = []
+        for i in 0..count {
+            match doc.at(node, i) {
+                .Some(item_id) => children.push(parse_condition_mapping(doc, item_id, label)?),
+                .None => {},
+            }
+        }
+        return Condition.Or { children }
+    }
+    fail ConfigError { message: "'when' in $label must be a mapping of conditions or a list of condition mappings" }
+}
+
+priv fn parse_when_condition(doc: yaml.Doc, map: yaml.NodeId, label: str) -> Option<Condition> fails { ConfigError } {
+    let .Some(id) = map_value(doc, map, "when") else { return Option.None }
+    if doc.is_null(id) {
+        return Option.None
+    }
+    Option.Some(parse_condition(doc, id, label)?)
+}
+
+/// Parses the value of one entry in the `events` mapping.
+priv fn parse_event_condition(
+    doc: yaml.Doc,
+    value_id: yaml.NodeId,
+    pattern: str,
+    label: str,
+) -> Option<Condition> fails { ConfigError } {
+    let node: yaml.NodeId = resolved(doc, value_id)
+    if doc.is_null(node) {
+        return Option.None
+    }
+    if doc.kind(node) != yaml.NodeKind.Map {
+        fail ConfigError { message: "event '$pattern' in $label must be empty, a 'when' mapping, or a condition mapping" }
+    }
+    match map_value(doc, node, "when") {
+        .Some(when_id) => {
+            ensure(
+                doc.pair_count(node) == 1u64,
+                "event '$pattern' in $label accepts only a 'when' key at this level",
+            )?
+            if doc.is_null(resolved(doc, when_id)) {
+                return Option.None
+            }
+            Option.Some(parse_condition(doc, when_id, label)?)
+        },
+        .None => Option.Some(parse_condition_mapping(doc, node, label)?),
+    }
+}
+
+priv fn parse_events(doc: yaml.Doc, map: yaml.NodeId, what: str) -> Vec<EventRule> fails { ConfigError } {
+    let single: Option<yaml.NodeId> = map_value(doc, map, "event")
+    let many: Option<yaml.NodeId> = map_value(doc, map, "events")
+    let rules: Vec<EventRule> = []
+    match (single, many) {
+        (.Some(_), .Some(_)) => fail ConfigError { message: "$what must set only one of 'event' and 'events'" },
+        (.Some(id), .None) => {
+            let pattern: str = pattern_text(doc, id, "'event' in $what must be a string")?
+            rules.push(EventRule.new(pattern))
+        },
+        (.None, .Some(id)) => {
+            let node: yaml.NodeId = resolved(doc, id)
+            if doc.kind(node) == yaml.NodeKind.Seq {
+                let count: u64 = doc.child_count(node)
+                ensure(count > 0u64, "'events' in $what must list at least one event")?
+                for i in 0..count {
+                    match doc.at(node, i) {
+                        .Some(item_id) => {
+                            let pattern: str = pattern_text(doc, item_id, "'events' in $what must contain only strings")?
+                            rules.push(EventRule.new(pattern))
+                        },
+                        .None => {},
+                    }
+                }
+            } else if doc.kind(node) == yaml.NodeKind.Map {
+                let pairs: u64 = doc.pair_count(node)
+                ensure(pairs > 0u64, "'events' in $what must list at least one event")?
+                for i in 0..pairs {
+                    match (doc.at(node, i * 2u64), doc.at(node, i * 2u64 + 1u64)) {
+                        (.Some(key_id), .Some(value_id)) => {
+                            let pattern: str = (doc.as_str(resolved(doc, key_id)) ?? "").trim()
+                            let when: Option<Condition> = parse_event_condition(doc, value_id, pattern, what)?
+                            rules.push(EventRule { pattern, when })
+                        },
+                        _ => {},
+                    }
+                }
+            } else {
+                fail ConfigError {
+                    message: "'events' in $what must be a list of event patterns or a mapping of event patterns to conditions",
+                }
+            }
+        },
+        (.None, .None) => fail ConfigError { message: "$what must define 'event' or 'events'" },
+    }
+    ensure(rules.len() > 0u64, "$what must list at least one event")?
+    for rule in rules {
+        ensure(rule.pattern.len() > 0u64, "$what has an empty event pattern")?
+        ensure(
+            valid_event_pattern(rule.pattern),
+            "invalid event pattern '${rule.pattern}' in $what: use lowercase names like 'push', 'issues.opened', 'issues.*' or '*'",
+        )?
+    }
+    rules
 }
 
 priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConfig fails { ConfigError } {
@@ -455,10 +579,10 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64) -> CommandConf
         },
         .None => fail ConfigError { message: "$label must define 'run' (the shell command to execute)" },
     }
-    let events: Vec<str> = parse_events(doc, node, label)?
+    let events: Vec<EventRule> = parse_events(doc, node, label)?
     let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
     let timeout_secs: u64 = optional_uint(doc, node, "timeout_secs", label)? ?? 0u64
-    let when: Vec<FilterGroup> = parse_when(doc, node, label)?
+    let when: Option<Condition> = parse_when_condition(doc, node, label)?
     CommandConfig { name, events, run, cwd, timeout_secs, when }
 }
 
@@ -602,45 +726,81 @@ priv fn json_path_text(body: [u8], path: str) -> Option<str> {
     }
 }
 
-/// Whether every condition in `group` holds against the JSON `payload`.
-pub fn filter_group_matches(group: FilterGroup, payload: str) -> bool {
-    let body: [u8] = payload
-    for filter in group.conditions {
-        let .Some(actual) = json_path_text(body, filter.path) else { return false }
-        let matched: bool = false
-        for expected in filter.values {
-            if wildcard_match(expected, actual) {
-                matched = true
-            }
-        }
-        if !matched {
-            return false
-        }
-    }
-    true
-}
-
-/// Whether any `when` group matches the payload. No groups means no filter.
-pub fn filters_match(when: Vec<FilterGroup>, payload: str) -> bool {
-    if when.len() == 0u64 {
-        return true
-    }
-    for group in when {
-        if filter_group_matches(group, payload) {
+priv fn field_matches(body: [u8], path: str, values: Vec<str>) -> bool {
+    let .Some(actual) = json_path_text(body, path) else { return false }
+    for expected in values {
+        if wildcard_match(expected, actual) {
             return true
         }
     }
     false
 }
 
-/// Whether `cmd` matches the event and its payload filters.
+/// Evaluates a condition tree against the JSON `payload`.
+pub fn condition_matches(condition: Condition, payload: str) -> bool {
+    let body: [u8] = payload
+    condition_matches_body(condition, body)
+}
+
+priv fn condition_matches_body(condition: Condition, body: [u8]) -> bool {
+    match condition {
+        Condition.Field { path, values } => field_matches(body, path, values),
+        Condition.And { children } => {
+            for child in children {
+                if !condition_matches_body(child, body) {
+                    return false
+                }
+            }
+            true
+        },
+        Condition.Or { children } => {
+            for child in children {
+                if condition_matches_body(child, body) {
+                    return true
+                }
+            }
+            false
+        },
+        Condition.Xor { children } => {
+            let hits: u64 = 0u64
+            for child in children {
+                if condition_matches_body(child, body) {
+                    hits += 1u64
+                }
+            }
+            hits == 1u64
+        },
+        Condition.Not { child } => !condition_matches_body(child, body),
+    }
+}
+
+priv fn option_condition_matches(when: Option<Condition>, body: [u8]) -> bool {
+    match when {
+        .Some(condition) => condition_matches_body(condition, body),
+        .None => true,
+    }
+}
+
+/// The event patterns configured on `cmd`, in configuration order.
+pub fn event_patterns(cmd: CommandConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in cmd.events {
+        out.push(rule.pattern.clone())
+    }
+    out
+}
+
+/// Whether `cmd` matches the event and its payload conditions.
+/// Any event rule matching the event wins (OR); `cmd.when` must also hold (AND).
 pub fn command_matches(cmd: CommandConfig, event_name: str, action: str, payload: str) -> bool {
-    for pattern in cmd.events {
-        if pattern_matches(pattern, event_name, action) {
-            return filters_match(cmd.when, payload)
+    let body: [u8] = payload
+    let event_ok: bool = false
+    for rule in cmd.events {
+        if pattern_matches(rule.pattern, event_name, action) && option_condition_matches(rule.when, body) {
+            event_ok = true
         }
     }
-    false
+    event_ok && option_condition_matches(cmd.when, body)
 }
 
 /// The configured commands matching an event and payload, cloned in configuration order.

@@ -95,6 +95,23 @@ commands:
       ref_type: tag
     run: 'echo "new tag $HOOKD_REF"'
 
+  # Per-event conditions in an `events` mapping:
+  - name: stable-release
+    events:
+      release.created:
+        when:
+          release.draft: false
+          release.prerelease: false
+      release.published:
+      release.released:
+        when:
+          or:
+            release.draft: false
+            release.prerelease: false
+          and:
+            release.tag_name: "v*"
+    run: 'echo "stable release published"'
+
   - name: container-published
     events: [package.published, registry_package.published]
     when:
@@ -128,11 +145,11 @@ CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `name` | no | Label used in logs and results. Defaults to `command-1`, `command-2`, …; names must be unique. |
-| `event` **or** `events` | yes | One pattern (`event: push`) or a list of patterns (`events: [issues.opened, push]`). Setting both is an error. |
+| `event` **or** `events` | yes | One pattern (`event: push`), a list of patterns (`events: [issues.opened, push]`), or a mapping of patterns to optional per-event conditions (`events: { release.published: { when: ... }, release.released: }`). Setting both `event` and `events` is an error. |
 | `run` | yes | Shell script executed with the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows). |
 | `cwd` | no | Working directory for this command; falls back to `server.cwd`. |
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
-| `when` | no | Payload filters: a mapping of dotted JSON field paths to allowed values, or a list of such mappings (OR). See below. |
+| `when` | no | Payload condition tree (`and`, `or`, `xor`, `not`, field comparisons). At command level it applies to every event; under an `events` mapping entry it applies only to that event. See below. |
 
 Unknown keys, wrong types, duplicate YAML keys, empty values, duplicate names, and invalid
 patterns or filter paths are rejected by `hookd check`, `hookd serve`, `hookd list`, and
@@ -159,7 +176,9 @@ when a pattern starts with it or could be read as a YAML alias: `event: "*"` or
 ### Payload filters (`when`)
 
 Event patterns match the event name and the top-level `action`. Many GitHub events carry the
-interesting detail elsewhere in the JSON payload, so a command can add a `when` filter:
+interesting detail elsewhere in the JSON payload, so conditions can be attached with `when`.
+
+#### Field conditions
 
 ```yaml
 - name: tag-created
@@ -169,24 +188,87 @@ interesting detail elsewhere in the JSON payload, so a command can add a `when` 
   run: 'echo "new tag $HOOKD_REF"'
 ```
 
-- `when` is a mapping of dotted JSON field paths to expected values. All keys in one mapping
-  must match (AND).
-- A value may be a scalar, a list of alternatives (OR), or contain `*`, which matches any run
-  of characters. Comparison is ASCII case-insensitive for strings; booleans and numbers compare
-  as `true`/`false` and their JSON text (`42`, `1.5`).
-- The field path must point to a scalar JSON value (string, number, boolean). A missing field
-  or a non-scalar value makes that condition fail.
-- `when` may also be a list of mappings; those are alternatives (OR), while each mapping is
-  still AND. This lets one command cover events whose payload nests data under different keys:
+- A `when` mapping has dotted JSON field paths as keys. All keys in one mapping are combined with
+  **AND**.
+- A value may be a scalar, a list of alternatives (OR for that field), or contain `*`, which
+  matches any run of characters. Comparison is ASCII case-insensitive for strings; booleans and
+  numbers compare as `true`/`false` and their JSON text (`42`, `1.5`).
+- The field must exist and hold a scalar JSON value (string, number, boolean). A missing field
+  or a non-scalar value makes that leaf condition false. In particular,
+  `release.prerelease: false` means "the field exists and is `false`", not "not true".
+- `when` may also be a list of mappings at the top level; that is shorthand for `or:` over those
+  mappings.
+
+#### Boolean combinators
+
+Mappings can contain the reserved keys `and`, `or`, `xor`, and `not`; they nest arbitrarily.
+Because ordinary mapping keys are ANDed, sibling combinator keys are ANDed as well.
 
 ```yaml
-- name: container-published
-  events: [package.published, registry_package.published]
+- name: release-triage
+  event: release.published
   when:
-    - package.package_type: [container, docker]
-    - registry_package.package_type: [container, docker]
-  run: './scripts/on-image.sh "$HOOKD_PAYLOAD_PATH"'
+    or:                              # either branch may hold
+      release.draft: false
+      release.prerelease: false
+      release.tag_name: "v0.*"       # ...but this sibling `and` must also hold
+    and:
+      release.draft: false
+    not:
+      repository.full_name: octocat/experimental
+  run: 'echo "triaged release"'
 ```
+
+- `or:` is true when at least one operand is true.
+- `and:` is true when every operand is true.
+- `xor:` is true when exactly one operand is true.
+- `not:` negates its nested condition.
+
+`and`, `or`, and `xor` accept either a mapping of operands or a list of condition mappings. In the
+mapping form each key/value pair is one operand; use the list form to group several field checks
+inside one branch:
+
+```yaml
+when:
+  xor:
+    - release.draft: false
+      release.prerelease: false
+    - release.tag_name: "v*"
+  not:
+    release.body: "*wip*"
+```
+
+The example above holds when exactly one of the two grouped branches is true, and the release
+body does not contain `wip`. `not:` accepts a nested condition mapping (or list, which is OR).
+
+#### Per-event conditions
+
+Instead of `events: [...]`, `events` can be a mapping. Each key is an event pattern and its value
+is optional: leave it empty (or `null`) for no extra condition, or give it a `when` block:
+
+```yaml
+- name: stable-release
+  events:
+    release.created:
+      when:
+        release.draft: false
+        release.prerelease: false
+    release.published:
+    release.released:
+      when:
+        or:
+          release.draft: false
+          release.prerelease: false
+        and:
+          release.tag_name: "v*"
+  run: 'echo "stable release published"'
+```
+
+- If several keys in the `events` mapping match the delivery (for example `release.*` and
+  `release.published`), any matching entry whose condition holds makes the command match (OR).
+- A command-level `when` (outside `events`) is ANDed with the matching event entry's `when`, so it
+  can hold common conditions for every event.
+- An entry value can also be a condition mapping directly, without the `when:` wrapper.
 
 ### Tags, releases, packages and containers
 
@@ -219,7 +301,9 @@ Notes:
   drafts that are published; filter `release.prerelease` when you need to tell them apart
   (pre-releases published from a draft may emit `published` without `prereleased`). Useful
   payload fields include `release.tag_name`, `release.name`, `release.body`,
-  `release.html_url`, and `release.assets`.
+  `release.html_url`, and `release.assets`. Use per-event `when` blocks (see
+  [Per-event conditions](#per-event-conditions)) when each release event needs different
+  conditions.
 - **Packages and containers:** GitHub Packages deliveries use the `package` event (actions
   `published`, `updated`); older integrations and GitHub Actions historically use
   `registry_package` with the same actions. The package type lives at `package.package_type`

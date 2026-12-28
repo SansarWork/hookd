@@ -162,7 +162,7 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner } {
             config: http.Config { max_body: cfg.server.max_body_bytes },
         }
         for cmd in cfg.commands {
-            let events_text: str = std.text.join(cmd.events, ", ")
+            let events_text: str = std.text.join(event_patterns(cmd), ", ")
             std.sys.Stdio.eprintln("hookd: loaded '${cmd.name}' on $events_text")
         }
         provide { HookApp(move cfg) } {
