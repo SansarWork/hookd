@@ -31,15 +31,16 @@ test "telemetry reads endpoint, protocol, headers, timeout and resource" {
     ])
     match result {
         .Some(settings) => {
-            assert settings.exporter.endpoint == "http://127.0.0.1:4318/v1/traces"
-            assert settings.exporter.protocol == otel.OtlpProtocol.Json
+            assert settings.exporter.url(.Traces) == "http://127.0.0.1:4318/v1/traces"
+            assert settings.exporter.protocol == otel.http.Protocol.Json
             assert settings.exporter.compression == otel.Compression.Gzip
-            assert settings.exporter.timeout_ms == 5000u64
+            assert settings.exporter.timeout == std.time.millis(5000i64)
             assert settings.exporter.headers.len() == 2
-            assert settings.exporter.headers[0].0 == "authorization"
-            assert settings.exporter.headers[0].1 == "Bearer token"
-            assert settings.exporter.headers[1].0 == "x-tenant"
-            assert settings.exporter.headers[1].1 == "ada"
+            assert settings.exporter.headers[0].name == "authorization"
+            assert std.Redacted.eq_str(settings.exporter.headers[0].value, "Bearer token")
+            assert settings.exporter.headers[1].name == "x-tenant"
+            assert std.Redacted.eq_str(settings.exporter.headers[1].value, "ada")
+            assert settings.metrics is .None
 
             let saw_service: bool = false
             let saw_env: bool = false
@@ -69,9 +70,9 @@ test "telemetry defaults service name and endpoint, and honours traces endpoint"
     ])
     match defaulted {
         .Some(settings) => {
-            assert settings.exporter.endpoint == "http://collector:4318/v1/traces"
-            assert settings.exporter.protocol == otel.OtlpProtocol.Protobuf
-            assert settings.exporter.compression == otel.Compression.None
+            assert settings.exporter.url(.Traces) == "http://collector:4318/v1/traces"
+            assert settings.exporter.protocol == otel.http.Protocol.Protobuf
+            assert settings.exporter.compression == otel.Compression.Identity
             let saw_service: bool = false
             for attr in settings.resource.attributes {
                 if attr.key == "service.name" && attr.value is .Str(value) && value == "hookd" {
@@ -89,7 +90,7 @@ test "telemetry defaults service name and endpoint, and honours traces endpoint"
         ("OTEL_TRACES_EXPORTER", "otlp"),
     ])
     match traces_endpoint {
-        .Some(settings) => assert settings.exporter.endpoint == "http://traces:4318/custom/traces",
+        .Some(settings) => assert settings.exporter.url(.Traces) == "http://traces:4318/custom/traces",
         .None => assert false,
     }
 }

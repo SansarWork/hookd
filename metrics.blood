@@ -163,474 +163,174 @@ pub fn MetricsStore.prometheus_text(s: MetricsStore) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// OTLP metrics JSON encoding
+// OTLP metrics model and export
 // ---------------------------------------------------------------------------
 
-priv fn json_push_f64(mut out: std.bytes.Bytes, x: f64) {
-    if x.is_nan() {
-        out.push_str("\"NaN\"")
-        return
-    }
-    if !x.is_finite() {
-        if x > 0.0 {
-            out.push_str("\"Infinity\"")
-        } else {
-            out.push_str("\"-Infinity\"")
-        }
-        return
-    }
-    let buf: [u8; 64] = [0u8; 64]
-    let at: u64 = 0u64
-    std.json.put_f64(mut buf, mut at, x)
-    out.push_bytes(buf[0u64..at])
-}
-
-priv fn json_push_any_value(mut out: std.bytes.Bytes, v: otel.AttrValue) {
-    match v {
-        .Str(s) => {
-            out.push_str("{\"stringValue\":")
-            std.json.push_str(mut out, s)
-            out.push_byte(125u8)
-        },
-        .Bool(b) => {
-            if b {
-                out.push_str("{\"boolValue\":true}")
-            } else {
-                out.push_str("{\"boolValue\":false}")
-            }
-        },
-        .Int(n) => {
-            out.push_str("{\"intValue\":\"")
-            out.push_i64(n)
-            out.push_str("\"}")
-        },
-        .Float(f) => {
-            out.push_str("{\"doubleValue\":")
-            json_push_f64(mut out, f)
-            out.push_byte(125u8)
-        },
-        .Bytes(bs) => {
-            out.push_str("{\"bytesValue\":\"")
-            let enc_len: u64 = std.enc.base64_encoded_len(bs.len(), .Standard)
-            let base: u64 = out.len()
-            out.resize(base + enc_len, 0u8)
-            let dst: [u8] = out.slice_mut(base, base + enc_len)
-            let written: u64 = std.enc.base64_encode_into(bs.view_of(), .Standard, mut dst)
-            out.truncate(base + written)
-            out.push_str("\"}")
-        },
-        .BoolArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                if arr[i] {
-                    out.push_str("{\"boolValue\":true}")
-                } else {
-                    out.push_str("{\"boolValue\":false}")
-                }
-            }
-            out.push_str("]}}")
-        },
-        .IntArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"intValue\":\"")
-                out.push_i64(arr[i])
-                out.push_str("\"}")
-            }
-            out.push_str("]}}")
-        },
-        .FloatArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"doubleValue\":")
-                json_push_f64(mut out, arr[i])
-                out.push_byte(125u8)
-            }
-            out.push_str("]}}")
-        },
-        .StrArray(arr) => {
-            out.push_str("{\"arrayValue\":{\"values\":[")
-            for i in 0..arr.len() {
-                if i > 0u64 { out.push_byte(44u8) }
-                out.push_str("{\"stringValue\":")
-                std.json.push_str(mut out, arr[i])
-                out.push_byte(125u8)
-            }
-            out.push_str("]}}")
-        },
+priv fn counter_data_point(value: u64, start_ns: u64, now_ns: u64) -> otel.NumberDataPoint {
+    otel.NumberDataPoint {
+        start_time_unix_nano: start_ns,
+        time_unix_nano: now_ns,
+        value: Option.Some(otel.NumberValue.Int(value.to_i64())),
     }
 }
 
-priv fn json_push_attributes(mut out: std.bytes.Bytes, attrs: [otel.Attribute]) {
-    out.push_byte(91u8)
-    for i in 0..attrs.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        out.push_str("{\"key\":")
-        std.json.push_str(mut out, attrs[i].key)
-        out.push_str(",\"value\":")
-        json_push_any_value(mut out, attrs[i].value)
-        out.push_byte(125u8)
+priv fn counter_metric(
+    name: str, description: str, value: u64, start_ns: u64, now_ns: u64,
+) -> otel.Metric {
+    let points: Vec<otel.NumberDataPoint> = []
+    points.push(counter_data_point(value, start_ns, now_ns))
+    otel.Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: "1",
+        data: otel.MetricData.Sum(otel.Sum {
+            data_points: move points,
+            aggregation_temporality: .Cumulative,
+            is_monotonic: true,
+        }),
     }
-    out.push_byte(93u8)
 }
 
-priv fn json_push_resource(mut out: std.bytes.Bytes, res: otel.Resource) {
-    out.push_byte(123u8)
-    if res.attributes.len() > 0u64 {
-        out.push_str("\"attributes\":")
-        json_push_attributes(mut out, res.attributes.view_of())
-    }
-    if res.dropped_attributes_count > 0u32 {
-        if res.attributes.len() > 0u64 { out.push_byte(44u8) }
-        out.push_str("\"droppedAttributesCount\":")
-        out.push_u64(res.dropped_attributes_count.to_u64())
-    }
-    out.push_byte(125u8)
-}
-
-priv fn json_push_counter_metric(
-    mut out: std.bytes.Bytes, name: str, help: str, value: u64, start_ns: u64, now_ns: u64,
-) {
-    out.push_str("{\"name\":")
-    std.json.push_str(mut out, name)
-    out.push_str(",\"description\":")
-    std.json.push_str(mut out, help)
-    out.push_str(",\"unit\":\"1\",\"sum\":{\"dataPoints\":[{\"startTimeUnixNano\":\"")
-    out.push_u64(start_ns)
-    out.push_str("\",\"timeUnixNano\":\"")
-    out.push_u64(now_ns)
-    out.push_str("\",\"asInt\":\"")
-    out.push_u64(value)
-    out.push_str("\"}],\"aggregationTemporality\":2,\"isMonotonic\":true}}")
-}
-
-priv fn json_push_histogram_metric(
-    mut out: std.bytes.Bytes,
+priv fn histogram_metric(
     name: str,
-    help: str,
-    bounds: [f64],
-    buckets: [u64; 14],
-    count: u64,
-    sum: f64,
-    start_ns: u64,
-    now_ns: u64,
-) {
-    out.push_str("{\"name\":")
-    std.json.push_str(mut out, name)
-    out.push_str(",\"description\":")
-    std.json.push_str(mut out, help)
-    out.push_str(",\"unit\":\"s\",\"histogram\":{\"dataPoints\":[{\"startTimeUnixNano\":\"")
-    out.push_u64(start_ns)
-    out.push_str("\",\"timeUnixNano\":\"")
-    out.push_u64(now_ns)
-    out.push_str("\",\"count\":\"")
-    out.push_u64(count)
-    out.push_str("\",\"sum\":")
-    json_push_f64(mut out, sum)
-    out.push_str(",\"bucketCounts\":[")
-    for i in 0..bounds.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        out.push_byte(34u8)
-        out.push_u64(buckets[i])
-        out.push_byte(34u8)
-    }
-    out.push_byte(44u8)
-    out.push_byte(34u8)
-    out.push_u64(buckets[bounds.len()])
-    out.push_str("\"],\"explicitBounds\":[")
-    for i in 0..bounds.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        json_push_f64(mut out, bounds[i])
-    }
-    out.push_str("]}],\"aggregationTemporality\":2}}")
-}
-
-/// Encodes all hookd metrics as an OTLP/HTTP JSON `ExportMetricsServiceRequest`.
-pub fn metrics_otlp_json(
-    store: MetricsStore, resource: otel.Resource, start_ns: u64, now_ns: u64,
-) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("{\"resourceMetrics\":[{\"resource\":")
-    json_push_resource(mut out, resource)
-    out.push_str(",\"scopeMetrics\":[{\"scope\":{\"name\":\"hookd\",\"version\":\"0.1.0\"},\"metrics\":[")
-    json_push_counter_metric(
-        mut out, METRIC_DELIVERIES, "Total webhook deliveries received.", store.deliveries, start_ns, now_ns,
-    )
-    out.push_byte(44u8)
-    json_push_counter_metric(
-        mut out, METRIC_MATCHED, "Total configured commands matched to deliveries.", store.matched, start_ns, now_ns,
-    )
-    out.push_byte(44u8)
-    json_push_counter_metric(
-        mut out, METRIC_SUCCEEDED, "Total commands that succeeded.", store.succeeded, start_ns, now_ns,
-    )
-    out.push_byte(44u8)
-    json_push_counter_metric(
-        mut out, METRIC_FAILED, "Total commands that failed or timed out.", store.failed, start_ns, now_ns,
-    )
-    out.push_byte(44u8)
-    json_push_histogram_metric(
-        mut out,
-        METRIC_DELIVERY_DURATION,
-        "Webhook acceptance duration in seconds.",
-        DURATION_BUCKETS,
-        store.delivery_duration_buckets,
-        store.delivery_duration_count,
-        store.delivery_duration_sum,
-        start_ns,
-        now_ns,
-    )
-    out.push_byte(44u8)
-    json_push_histogram_metric(
-        mut out,
-        METRIC_COMMAND_DURATION,
-        "Command execution duration in seconds.",
-        DURATION_BUCKETS,
-        store.command_duration_buckets,
-        store.command_duration_count,
-        store.command_duration_sum,
-        start_ns,
-        now_ns,
-    )
-    out.push_str("]}]}]}")
-    try {
-        out.to_str()?
-    } catch {
-        std.Malformed { .. } => "",
-    }
-}
-
-// ---------------------------------------------------------------------------
-// OTLP metrics Protobuf encoding
-// ---------------------------------------------------------------------------
-
-priv fn proto_write_string_kv(mut w: proto.Writer, field: proto.FieldNumber, key: str, value: str) {
-    let kv: proto.Writer = proto.Writer.new()
-    kv.string(1u32, key)
-    let av: proto.Writer = proto.Writer.new()
-    av.present_string(1u32, value)
-    let av_bytes: Vec<u8> = av.finish()
-    kv.message(2u32, av_bytes.view_of())
-    let kv_bytes: Vec<u8> = kv.finish()
-    w.message(field, kv_bytes.view_of())
-}
-
-priv fn proto_write_attr(mut w: proto.Writer, field: proto.FieldNumber, attr: otel.Attribute) {
-    let kv: proto.Writer = proto.Writer.new()
-    kv.string(1u32, attr.key)
-    let av: proto.Writer = proto.Writer.new()
-    match attr.value {
-        .Str(s) => av.present_string(1u32, s),
-        .Bool(b) => av.present_bool(2u32, b),
-        .Int(n) => av.present_int64(3u32, n),
-        .Float(f) => av.present_double(4u32, f),
-        .Bytes(bs) => av.present_bytes(7u32, bs.view_of()),
-        _ => av.present_string(1u32, std.text.show(attr.value)),
-    }
-    let av_bytes: Vec<u8> = av.finish()
-    kv.message(2u32, av_bytes.view_of())
-    let kv_bytes: Vec<u8> = kv.finish()
-    w.message(field, kv_bytes.view_of())
-}
-
-priv fn proto_write_counter_metric(
-    name: str, help: str, value: u64, start_ns: u64, now_ns: u64,
-) -> Vec<u8> {
-    let point: proto.Writer = proto.Writer.new()
-    point.fixed64(2u32, start_ns)
-    point.fixed64(3u32, now_ns)
-    point.sfixed64(6u32, value.to_i64())
-    let point_bytes: Vec<u8> = point.finish()
-
-    let sum: proto.Writer = proto.Writer.new()
-    sum.message(1u32, point_bytes.view_of())
-    sum.enum_i32(2u32, 2i32)
-    sum.bool(3u32, true)
-    let sum_bytes: Vec<u8> = sum.finish()
-
-    let metric: proto.Writer = proto.Writer.new()
-    metric.string(1u32, name)
-    metric.string(2u32, help)
-    metric.string(3u32, "1")
-    metric.message(7u32, sum_bytes.view_of())
-    metric.finish()
-}
-
-priv fn proto_write_histogram_metric(
-    name: str,
-    help: str,
-    bounds: [f64],
+    description: str,
     buckets: [u64; 14],
     count: u64,
     sum_value: f64,
     start_ns: u64,
     now_ns: u64,
-) -> Vec<u8> {
-    let point: proto.Writer = proto.Writer.new()
-    point.fixed64(2u32, start_ns)
-    point.fixed64(3u32, now_ns)
-    point.fixed64(4u32, count)
-    point.present_double(5u32, sum_value)
-    let bucket_vec: Vec<u64> = Vec.with_capacity(bounds.len() + 1u64)
-    for i in 0..bounds.len() {
-        bucket_vec.push(buckets[i])
+) -> otel.Metric {
+    let bucket_counts: Vec<u64> = Vec.with_capacity<u64>(DURATION_BUCKET_SLOTS)
+    for i in 0..DURATION_BUCKET_SLOTS {
+        bucket_counts.push(buckets[i])
     }
-    bucket_vec.push(buckets[bounds.len()])
-    point.packed_fixed64(6u32, bucket_vec.view_of())
-    point.packed_double(7u32, bounds)
-    let point_bytes: Vec<u8> = point.finish()
-
-    let hist: proto.Writer = proto.Writer.new()
-    hist.message(1u32, point_bytes.view_of())
-    hist.enum_i32(2u32, 2i32)
-    let hist_bytes: Vec<u8> = hist.finish()
-
-    let metric: proto.Writer = proto.Writer.new()
-    metric.string(1u32, name)
-    metric.string(2u32, help)
-    metric.string(3u32, "s")
-    metric.message(9u32, hist_bytes.view_of())
-    metric.finish()
+    let explicit_bounds: Vec<f64> = Vec.with_capacity<f64>(DURATION_BUCKETS.len())
+    for bound in DURATION_BUCKETS {
+        explicit_bounds.push(bound)
+    }
+    let points: Vec<otel.HistogramDataPoint> = []
+    points.push(otel.HistogramDataPoint {
+        start_time_unix_nano: start_ns,
+        time_unix_nano: now_ns,
+        count,
+        sum: Option.Some(sum_value),
+        bucket_counts: move bucket_counts,
+        explicit_bounds: move explicit_bounds,
+    })
+    otel.Metric {
+        name: name.clone(),
+        description: description.clone(),
+        unit: "s",
+        data: otel.MetricData.Histogram(otel.Histogram {
+            data_points: move points,
+            aggregation_temporality: .Cumulative,
+        }),
+    }
 }
 
-/// Encodes all hookd metrics as an OTLP/HTTP Protobuf `ExportMetricsServiceRequest`.
-pub fn metrics_otlp_proto(
-    store: MetricsStore, resource: otel.Resource, start_ns: u64, now_ns: u64,
-) -> Vec<u8> {
-    let res_w: proto.Writer = proto.Writer.new()
-    for i in 0..resource.attributes.len() {
-        proto_write_attr(mut res_w, 1u32, resource.attributes[i])
-    }
-    let resource_bytes: Vec<u8> = res_w.finish()
-
-    let scope_w: proto.Writer = proto.Writer.new()
-    scope_w.string(1u32, METRICS_SCOPE_NAME)
-    scope_w.string(2u32, METRICS_SCOPE_VERSION)
-    let scope_bytes: Vec<u8> = scope_w.finish()
-
-    let scope_metrics: proto.Writer = proto.Writer.new()
-    scope_metrics.message(1u32, scope_bytes.view_of())
-    let m1: Vec<u8> = proto_write_counter_metric(
-        METRIC_DELIVERIES, "Total webhook deliveries received.", store.deliveries, start_ns, now_ns,
-    )
-    scope_metrics.message(2u32, m1.view_of())
-    let m2: Vec<u8> = proto_write_counter_metric(
-        METRIC_MATCHED, "Total configured commands matched to deliveries.", store.matched, start_ns, now_ns,
-    )
-    scope_metrics.message(2u32, m2.view_of())
-    let m3: Vec<u8> = proto_write_counter_metric(
-        METRIC_SUCCEEDED, "Total commands that succeeded.", store.succeeded, start_ns, now_ns,
-    )
-    scope_metrics.message(2u32, m3.view_of())
-    let m4: Vec<u8> = proto_write_counter_metric(
-        METRIC_FAILED, "Total commands that failed or timed out.", store.failed, start_ns, now_ns,
-    )
-    scope_metrics.message(2u32, m4.view_of())
-    let m5: Vec<u8> = proto_write_histogram_metric(
+/// Builds the OTLP metrics request for the current cumulative hookd counters and histograms.
+pub fn metrics_otlp_request(
+    store: MetricsStore,
+    resource: otel.Resource,
+    start_ns: u64,
+    now_ns: u64,
+) -> otel.ExportMetricsRequest {
+    let metrics: Vec<otel.Metric> = Vec.with_capacity<otel.Metric>(6u64)
+    metrics.push(counter_metric(
+        METRIC_DELIVERIES,
+        "Total webhook deliveries received.",
+        store.deliveries,
+        start_ns,
+        now_ns,
+    ))
+    metrics.push(counter_metric(
+        METRIC_MATCHED,
+        "Total configured commands matched to deliveries.",
+        store.matched,
+        start_ns,
+        now_ns,
+    ))
+    metrics.push(counter_metric(
+        METRIC_SUCCEEDED,
+        "Total commands that succeeded.",
+        store.succeeded,
+        start_ns,
+        now_ns,
+    ))
+    metrics.push(counter_metric(
+        METRIC_FAILED,
+        "Total commands that failed or timed out.",
+        store.failed,
+        start_ns,
+        now_ns,
+    ))
+    metrics.push(histogram_metric(
         METRIC_DELIVERY_DURATION,
         "Webhook acceptance duration in seconds.",
-        DURATION_BUCKETS,
         store.delivery_duration_buckets,
         store.delivery_duration_count,
         store.delivery_duration_sum,
         start_ns,
         now_ns,
-    )
-    scope_metrics.message(2u32, m5.view_of())
-    let m6: Vec<u8> = proto_write_histogram_metric(
+    ))
+    metrics.push(histogram_metric(
         METRIC_COMMAND_DURATION,
         "Command execution duration in seconds.",
-        DURATION_BUCKETS,
         store.command_duration_buckets,
         store.command_duration_count,
         store.command_duration_sum,
         start_ns,
         now_ns,
-    )
-    scope_metrics.message(2u32, m6.view_of())
-    let scope_metrics_bytes: Vec<u8> = scope_metrics.finish()
-
-    let resource_metrics: proto.Writer = proto.Writer.new()
-    resource_metrics.message(1u32, resource_bytes.view_of())
-    resource_metrics.message(2u32, scope_metrics_bytes.view_of())
-    let resource_metrics_bytes: Vec<u8> = resource_metrics.finish()
-
-    let top: proto.Writer = proto.Writer.new()
-    top.message(1u32, resource_metrics_bytes.view_of())
-    top.finish()
+    ))
+    let scope_metrics: Vec<otel.ScopeMetrics> = []
+    scope_metrics.push(otel.ScopeMetrics {
+        scope: otel.Scope.new(METRICS_SCOPE_NAME, METRICS_SCOPE_VERSION),
+        metrics: move metrics,
+    })
+    let resource_metrics: Vec<otel.ResourceMetrics> = []
+    resource_metrics.push(otel.ResourceMetrics {
+        resource: resource.clone(),
+        scope_metrics: move scope_metrics,
+    })
+    otel.ExportMetricsRequest { resource_metrics: move resource_metrics }
 }
 
-// ---------------------------------------------------------------------------
-// OTLP/HTTP metrics export
-// ---------------------------------------------------------------------------
-
-priv fn is_reserved_otlp_header(name: str) -> bool {
-    std.text.eq_ignore_ascii_case(name, "content-type")
-        || std.text.eq_ignore_ascii_case(name, "content-encoding")
-}
-
-/// Encodes and sends one OTLP/HTTP metrics export. Returns `None` on success or an error text.
+/// Exports one OTLP/HTTP metrics snapshot. Returns `None` on success or an error text.
 pub fn export_metrics_otlp(
-    config: otel.OtlpHttpConfig,
+    mut exporter: otel.http.Exporter,
     resource: otel.Resource,
     store: MetricsStore,
     start_ns: u64,
 ) -> Option<str> needs { http.Client, std.sys.Clock } {
     let now_ns_i: i64 = std.sys.Clock.wall().ns
-    let now_ns: u64 = if now_ns_i > 0i64 { now_ns_i.to_u64() } else { 0u64 }
+    let now_raw: u64 = if now_ns_i > 0i64 { now_ns_i.to_u64() } else { 0u64 }
+    let now_ns: u64 = if now_raw > 0u64 { now_raw } else { 1u64 }
     let effective_start: u64 = if start_ns > 0u64 && start_ns <= now_ns { start_ns } else { now_ns }
-    let body_raw: Vec<u8> = match config.protocol {
-        .Json => std.bytes.of_str(metrics_otlp_json(store, resource, effective_start, now_ns))
-        .Protobuf => metrics_otlp_proto(store, resource, effective_start, now_ns),
-    }
-    let body: Vec<u8> = if config.compression is .Gzip {
-        let scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
-        let gz: Vec<u8> = []
-        let _ = std.compress.gzip.compress_with_scratch_into(body_raw.view_of(), mut scratch, mut gz)
-        gz
-    } else {
-        body_raw
-    }
-    let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: config.timeout_ms,
-        headers_ms: config.timeout_ms,
-        total_ms: config.timeout_ms,
-        idle_ms: config.timeout_ms,
-    }
-    let req: http.ClientRequest = try {
-        let cur: http.ClientRequest = http.ClientRequest.post(config.endpoint)
-            .with_timeout(timeout)
-            .with_max_response_bytes(config.max_response_bytes)
-        for i in 0..config.headers.len() {
-            let (hk, hv): (str, str) = config.headers[i]
-            if !is_reserved_otlp_header(hk) {
-                cur = cur.with_added_header(hk, hv)?
+    let request: otel.ExportMetricsRequest = metrics_otlp_request(store, resource, effective_start, now_ns)
+    try {
+        let response: otel.ExportMetricsResponse = exporter.export_metrics(request)?
+        if response.partial_success is .Some(partial) {
+            if partial.rejected_data_points > 0i64 {
+                return Option.Some("OTLP metrics collector rejected ${partial.rejected_data_points} data point(s): ${partial.error_message}")
             }
         }
-        cur = cur.with_header("Content-Type", config.protocol.content_type())?
-        if config.compression is .Gzip {
-            cur = cur.with_header("Content-Encoding", "gzip")?
-        } else {
-            cur.headers.remove("Content-Encoding")
-        }
-        cur.with_bytes_body(move body)
+        Option.None
     } catch {
-        err => return Option.Some("invalid OTLP metrics header: ${std.text.show(err)}"),
-    }
-    let resp_res: Result<http.ClientResponse, http.ClientError> = try {
-        http.Client.execute(req)?
-    }
-    match move resp_res {
-        .Ok(resp) => {
-            if resp.status >= 200u16 && resp.status < 300u16 {
-                Option.None
-            } else {
-                Option.Some("OTLP metrics collector returned status ${resp.status}")
-            }
-        },
-        .Err(err) => Option.Some("OTLP metrics HTTP request failed: ${std.text.show(err)}"),
+        otel.Error.Encode { detail } => Option.Some("OTLP metrics export failed: $detail"),
+        otel.Error.InvalidTraceId { .. }
+        | otel.Error.InvalidSpanId { .. }
+        | otel.Error.InvalidTraceState { .. }
+        | otel.Error.InvalidBaggage { .. }
+        | otel.Error.Proto { .. }
+        | otel.Error.InvalidConfig { .. }
+        | otel.Error.Shutdown => Option.Some("OTLP metrics export failed: OTel encoding error"),
+        otel.http.Error.Transport { message, .. } => Option.Some("OTLP metrics export failed: $message"),
+        otel.http.Error.InvalidEndpoint { .. }
+        | otel.http.Error.UserinfoNotAllowed
+        | otel.http.Error.InvalidHeader { .. }
+        | otel.http.Error.InvalidDuration { .. }
+        | otel.http.Error.UnsupportedProtocol
+        | otel.http.Error.InvalidQueueCapacity
+        | otel.http.Error.InvalidBatchSize => Option.Some("OTLP metrics export failed: invalid OTLP/HTTP configuration"),
     }
 }

@@ -61,8 +61,8 @@ blood build hookd.main -o hookd --release --opt z --strip-blame
 `--opt z` optimizes for code size and `--strip-blame` drops the source-location
 and blame tables from the release executable; together they cut the binary and
 release build time substantially. `make build` runs the same command.
-The package depends on `http`, `yaml`, `otel`, and `bsqlite` (see `package.blood` and
-`package.lock`).
+The package depends on `http`, `yaml`, `otel`, `otel.http`, and `bsqlite` (see `package.blood`
+and `package.lock`).
 
 ## Quick start
 
@@ -1038,8 +1038,8 @@ When disabled, no metrics route is registered (`404`), so it is not accidentally
 the Internet. `server.metrics: true` is accepted as shorthand for `/metrics`.
 
 ```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"   # -> /v1/traces
-export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"           # or http/json
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"   # -> /v1/traces and /v1/metrics
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"           # http/json is traces-only
 export OTEL_SERVICE_NAME="hookd-prod"
 export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production"
 ./hookd serve
@@ -1053,7 +1053,7 @@ Recognized environment variables:
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full OTLP/HTTP traces URL. Takes precedence over the base endpoint. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Base collector URL; `/v1/traces` and `/v1/metrics` are appended for the respective signal when missing. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full OTLP/HTTP metrics URL. Takes precedence over the base endpoint. |
-| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `http/json`. |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `http/json`; `http/json` is accepted for traces only, while metrics require `http/protobuf`. |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `none`. |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_METRICS_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` | Comma-separated `key=value` request headers (values may be percent-encoded). |
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | Per-export timeout in milliseconds. |
@@ -1067,9 +1067,11 @@ Recognized environment variables:
 | `OTEL_SDK_DISABLED` | `true` disables all telemetry even when other variables are set. |
 
 Setting any exporter, sampler, or resource variable from the table enables OTLP telemetry; the
-default trace endpoint is `http://localhost:4318/v1/traces` and the default metrics endpoint is
-`http://localhost:4318/v1/metrics`. An invalid value prints a warning to stderr and disables OTLP
-telemetry without stopping the server.
+default trace endpoint is `http://127.0.0.1:4318/v1/traces` and the default metrics endpoint is
+`http://127.0.0.1:4318/v1/metrics`. Signal endpoints and transport settings are loaded with
+`otel.http.Config.from_env`. An invalid value prints a warning to stderr and disables the affected
+signal without stopping the server; for example, `http/json` disables OTLP metrics while JSON
+trace export continues. If neither signal remains valid, OTLP telemetry stays off.
 
 ### What is traced
 
@@ -1110,10 +1112,11 @@ traces (and renders them as Prometheus text at `GET /metrics`):
   distinct from the webhook route and requires no secret/signature, so keep it disabled unless
   you intentionally expose it (firewall/proxy it if the listener is public).
 - OTLP metrics use `OTEL_EXPORTER_OTLP_METRICS_*` variables with `OTEL_EXPORTER_OTLP_*`
-  fallbacks; the default endpoint is `http://localhost:4318/v1/metrics`.
+  fallbacks; the default endpoint is `http://127.0.0.1:4318/v1/metrics`.
 - OTLP export uses the system `curl` program as its HTTP/TLS transport, so `curl` must be
-  available on `PATH` when OTLP telemetry is enabled. Traces use the `otel` package; metrics
-  encode OTLP/HTTP JSON or Protobuf with the same protocol/compression/header settings.
+  available on `PATH` when OTLP telemetry is enabled. Traces and metrics use `otel` data models
+  and the shared `otel.http.Exporter` (Protobuf for metrics, Protobuf or JSON for traces) with
+  the same compression, header, timeout, and retry/backoff settings.
 - Logs are not exported via OTLP.
 
 ## Project layout
@@ -1139,8 +1142,8 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 - `provider.blood` — provider abstraction for GitHub, Gitea, GitLab, Bitbucket, and generic HMAC
   webhooks: header names, auto-detection, signature/token verification, event normalization,
   and payload extraction.
-- `metrics.blood` — hookd counters/histograms, Prometheus text exposition, and OTLP/HTTP
-  JSON/Protobuf metrics encoding/export.
+- `metrics.blood` — hookd counters/histograms, Prometheus text exposition, and OTLP metrics
+  model/export through `otel.http.Exporter`.
 - `webhook.blood` — provider-compatible signature verification/payload wrappers, environment snapshot helpers,
   `Runner` service and shell layer, and temp payload file handling.
 - `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
@@ -1150,9 +1153,9 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 - `server.blood` — webhook acceptance handler (`202`), loopback-safe `GET /healthz` and
   `GET /readyz` endpoints, in-memory `http.App` layer, offloaded `http.Exchange` /
   `http.WorkerHandler` layers, HTTP responses, and the serve lifecycle.
-- `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, per-delivery trace sessions, span
-  and metric recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` /
-  `Disabled` layers).
+- `telemetry.blood` — OpenTelemetry settings from `OTEL_*` via `otel.http.Config.from_env`,
+  per-delivery trace sessions, span and metric recording, OTLP flushing, and the shareable
+  `Telemetry` service (`FromSettings` / `Disabled` layers).
 - `cli_tests.blood`, `completions_tests.blood`,
   `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,

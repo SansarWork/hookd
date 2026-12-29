@@ -2,7 +2,7 @@ namespace hookd
 
 /// Transport for the `http.Client` service backed by the system `curl` program.
 /// Keeping the HTTP/TLS stack out of the binary saves most of hookd's code size and
-/// build time; `otel.OtlpHttpExporter` still owns all OTLP encoding, retries, headers,
+/// build time; `otel.http.Exporter` still owns all OTLP encoding, retries, headers,
 /// compression, and response decoding.
 struct CurlClientSlot {
     live: bool = false
