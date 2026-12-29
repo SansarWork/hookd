@@ -185,7 +185,9 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
         if matched.len() == 0u64 {
             std.sys.Stdio.eprintln("hookd:   no matching commands; ignored")
             match DeliveryLog.delete_pending(item.id) {
-                .Done => {},
+                .Done => {
+                    finish_capture(item.capture_id, CAPTURE_STATUS_SKIPPED, "no matching commands")
+                },
                 .Failed { message } => std.sys.Stdio.eprintln("hookd:   could not remove pending event #${item.id}: $message"),
             }
         } else {
@@ -204,11 +206,35 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                 }
             } else {
                 match DeliveryLog.delete_pending(item.id) {
-                    .Done => {},
+                    .Done => {
+                        finish_capture(item.capture_id, CAPTURE_STATUS_SKIPPED, "pending strategy skipped")
+                    },
                     .Failed { message } => std.sys.Stdio.eprintln("hookd:   could not remove pending event #${item.id}: $message"),
                 }
             }
         }
+    }
+}
+
+priv fn finish_capture(capture_id: u64, status: str, detail: str) needs { DeliveryLog, std.sys.Stdio } {
+    if capture_id == 0u64 {
+        return
+    }
+    match DeliveryLog.finish_capture(capture_id, status, detail) {
+        .Done => {},
+        .Missing => {},
+        .Failed { message } => std.sys.Stdio.eprintln("hookd: could not update captured delivery #$capture_id: $message"),
+    }
+}
+
+priv fn start_capture(capture_id: u64) needs { DeliveryLog, std.sys.Stdio } {
+    if capture_id == 0u64 {
+        return
+    }
+    match DeliveryLog.start_capture(capture_id) {
+        .Done => {},
+        .Missing => {},
+        .Failed { message } => std.sys.Stdio.eprintln("hookd: could not mark captured delivery #$capture_id running: $message"),
     }
 }
 
@@ -217,24 +243,45 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
     match DeliveryLog.load_pending(job.id) {
         .Found { item } => {
             let vars: EventVars = vars_for_pending(cfg, item)
+            start_capture(item.capture_id)
             let trace: TraceSession = Telemetry.begin_commands()
             let local_env: std.sys.EnvMap = env_map.clone()
             let results: Vec<CommandResult> = provide { std.sys.Env.Fixed(move local_env) } {
                 run_shell_commands_filtered(cfg, vars, item.payload, base_env, default_user_mode, job.pending)
             }
+            let total: u64 = results.len()
             let succeeded: u64 = 0u64
             for res in results {
                 if res.ok {
                     succeeded = succeeded.saturating_add(1u64)
                 }
             }
-            let failed: u64 = results.len().saturating_sub(succeeded)
-            Telemetry.counts(mut trace, results.len(), succeeded, failed)
+            let failed: u64 = total.saturating_sub(succeeded)
+            let final_status: str = if total == 0u64 {
+                CAPTURE_STATUS_SKIPPED.clone()
+            } else if failed > 0u64 {
+                CAPTURE_STATUS_FAILED.clone()
+            } else {
+                CAPTURE_STATUS_SUCCESS.clone()
+            }
+            let detail: str = if total == 0u64 {
+                if job.pending {
+                    "no commands selected by pending strategy"
+                } else {
+                    "no matching commands"
+                }
+            } else if failed > 0u64 {
+                "$failed of $total command(s) failed"
+            } else {
+                "$total command(s) succeeded"
+            }
+            Telemetry.counts(mut trace, total, succeeded, failed)
             for res in results {
                 Telemetry.command(mut trace, res)
                 log_result(vars, res)
             }
             Telemetry.flush()
+            finish_capture(item.capture_id, final_status, detail)
             match DeliveryLog.delete_pending(job.id) {
                 .Done => {},
                 .Failed { message } => std.sys.Stdio.eprintln("hookd: could not remove completed delivery #${job.id}: $message"),

@@ -1,0 +1,200 @@
+namespace hookd
+
+/// Terminal and in-flight states recorded for a captured delivery.
+pub const CAPTURE_STATUS_PENDING: str = "pending"
+pub const CAPTURE_STATUS_RUNNING: str = "running"
+pub const CAPTURE_STATUS_SUCCESS: str = "success"
+pub const CAPTURE_STATUS_FAILED: str = "failed"
+pub const CAPTURE_STATUS_SKIPPED: str = "skipped"
+pub const CAPTURE_STATUS_DUPLICATE: str = "duplicate"
+
+/// Default capture retention (two weeks) in milliseconds.
+pub const DEFAULT_CAPTURE_RETENTION_MS: i64 = 1_209_600_000i64
+
+/// One recorded real delivery. The full raw payload is the source of truth; repository,
+/// sender and ref projections are recomputed from it rather than stored.
+pub struct CapturedDelivery {
+    pub id: u64
+    pub delivery: str
+    pub event: str
+    pub action: str = ""
+    pub provider: str = ""
+    pub payload: str
+    pub status: str
+    pub received_ms: i64
+    pub finished_ms: i64 = 0
+    pub detail: str = ""
+}
+
+pub enum CaptureLoad {
+    Found { item: CapturedDelivery },
+    Missing,
+    Failed { message: str },
+}
+
+pub enum CaptureList {
+    Loaded { items: Vec<CapturedDelivery> },
+    Failed { message: str },
+}
+
+pub enum CaptureUpdate {
+    Done,
+    Missing,
+    Failed { message: str },
+}
+
+/// Parses an ISO 8601 duration such as `P2W`, `P14D`, `PT12H` or `P1DT2H30M` into
+/// milliseconds. Years and months use fixed 365-day and 30-day lengths for retention
+/// calculations. A trailing empty `T` (as in `P2WT`) is tolerated.
+pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
+    let text: str = raw.trim()
+    let bytes: [u8] = text
+    if bytes.len() < 3u64 || bytes[0] != 'P' {
+        return Option.None
+    }
+    let total_ms: i64 = 0i64
+    let i: u64 = 1u64
+    let in_time: bool = false
+    let saw_component: bool = false
+    let saw_time_component: bool = false
+    while i < bytes.len() {
+        if bytes[i] == 'T' {
+            if in_time {
+                return Option.None
+            }
+            in_time = true
+            i += 1u64
+            if i >= bytes.len() {
+                if saw_component && !saw_time_component {
+                    return Option.Some(total_ms)
+                }
+                return Option.None
+            }
+            continue
+        }
+        let start: u64 = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            i += 1u64
+        }
+        if i == start || i >= bytes.len() {
+            return Option.None
+        }
+        let digits: str = text[start..i].clone()
+        let n: u64 = try {
+            std.num.parse_u64(digits)?
+        } catch {
+            std.Malformed { .. } => return Option.None,
+            std.Overflow { .. } => return Option.None,
+        }
+        let unit: u8 = bytes[i]
+        let unit_ms: i64 = if in_time {
+            match unit {
+                'H' => 3_600_000i64,
+                'M' => 60_000i64,
+                'S' => 1_000i64,
+                _ => return Option.None,
+            }
+        } else {
+            match unit {
+                'Y' => 31_536_000_000i64,
+                'M' => 2_592_000_000i64,
+                'W' => 604_800_000i64,
+                'D' => 86_400_000i64,
+                _ => return Option.None,
+            }
+        }
+        if n > (std.i64.MAX / unit_ms).to_u64() {
+            return Option.None
+        }
+        let add_ms: i64 = n.to_i64() * unit_ms
+        if total_ms > std.i64.MAX - add_ms {
+            return Option.None
+        }
+        total_ms += add_ms
+        saw_component = true
+        if in_time {
+            saw_time_component = true
+        }
+        i += 1u64
+    }
+    if !saw_component || (in_time && !saw_time_component) {
+        return Option.None
+    }
+    Option.Some(total_ms)
+}
+
+/// Effective capture retention in milliseconds, falling back to the default for absent values.
+pub fn effective_capture_retention_ms(server: ServerConfig) -> i64 {
+    match parse_iso8601_duration_ms(server.capture.retention) {
+        .Some(ms) => if ms > 0i64 { ms } else { DEFAULT_CAPTURE_RETENTION_MS },
+        .None => DEFAULT_CAPTURE_RETENTION_MS,
+    }
+}
+
+/// Canonicalizes a `--status` filter. Returns `Some("")` for `all`, a known status name,
+/// or `None` for an unknown value.
+pub fn canonical_capture_status_filter(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim()
+    let bytes: [u8] = trimmed
+    let lower: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            lower.push_byte(b + 32u8)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let text: str = try {
+        lower.to_str()?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    match text {
+        "all" => Option.Some(""),
+        "pending" => Option.Some(CAPTURE_STATUS_PENDING.clone()),
+        "running" => Option.Some(CAPTURE_STATUS_RUNNING.clone()),
+        "success" => Option.Some(CAPTURE_STATUS_SUCCESS.clone()),
+        "failed" => Option.Some(CAPTURE_STATUS_FAILED.clone()),
+        "skipped" => Option.Some(CAPTURE_STATUS_SKIPPED.clone()),
+        "duplicate" => Option.Some(CAPTURE_STATUS_DUPLICATE.clone()),
+        _ => Option.None,
+    }
+}
+
+/// Recomputes the event variables and payload projections for a captured delivery.
+pub fn captured_event_vars(item: CapturedDelivery, fallback_provider: Provider) -> EventVars {
+    let provider: Provider = if item.provider.len() > 0u64 {
+        provider_from_name(item.provider) ?? fallback_provider
+    } else {
+        fallback_provider
+    }
+    let fields: PayloadFields = parse_payload_for(provider, item.payload)
+    let action: str = if item.action.len() > 0u64 {
+        item.action.clone()
+    } else {
+        fields.action.clone()
+    }
+    EventVars {
+        event: qualified_event(item.event, action),
+        event_name: item.event.clone(),
+        action,
+        delivery: item.delivery.clone(),
+        repository: fields.repository,
+        sender: fields.sender,
+        ref: fields.ref,
+        provider: provider_name(provider),
+    }
+}
+
+/// Formats a wall-clock millisecond timestamp as RFC 3339 UTC for CLI listings.
+pub fn format_capture_time(ms: i64) -> str {
+    if ms <= 0i64 {
+        return "-"
+    }
+    let ns: i64 = if ms > std.i64.MAX / 1_000_000i64 {
+        std.i64.MAX
+    } else {
+        ms * 1_000_000i64
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}

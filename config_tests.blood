@@ -132,6 +132,8 @@ octocat/demo:
     assert cfg.server.retry_after_secs == 1
     assert cfg.server.drain_secs == 30
     assert cfg.server.pending_strategy == "skip"
+    assert !cfg.server.capture.enabled
+    assert cfg.server.capture.retention == "P2W"
     assert cfg.repositories[0].commands.len() == 1
     assert cfg.repositories[0].commands[0].name == "command-1"
     assert cfg.repositories[0].commands[0].events[0].pattern == "*"
@@ -819,4 +821,26 @@ octocat/demo:
     assert default_cfg.server.pending_strategy == "skip"
     assert effective_pending_strategy(default_cfg.repositories[0].commands[0], default_cfg.server) == "run"
     assert effective_pending_strategy(default_cfg.repositories[0].commands[1], default_cfg.server) == "skip"
+}
+
+test "config reads capture settings and validates ISO 8601 retention" {
+    let cfg = parse_config(r#"
+server:
+  capture:
+    enabled: true
+    retention: P14D
+
+octocat/demo:
+  - event: push
+    sh: x
+"#)?
+    assert cfg.server.capture.enabled
+    assert cfg.server.capture.retention == "P14D"
+
+    assert config_error_of("server:\n  capture: true\noctocat/demo:\n  - sh: x\n    event: push\n").contains("'capture' in server must be a mapping")
+    assert config_error_of("server:\n  capture:\n    enabled: maybe\noctocat/demo:\n  - sh: x\n    event: push\n").contains("'enabled' in server.capture must be a boolean")
+    assert config_error_of("server:\n  capture:\n    retention: two-weeks\noctocat/demo:\n  - sh: x\n    event: push\n").contains("'retention' in server.capture must be an ISO 8601 duration")
+    assert config_error_of("server:\n  capture:\n    retention: PT0S\noctocat/demo:\n  - sh: x\n    event: push\n").contains("'retention' in server.capture must be a positive ISO 8601 duration")
+    assert config_error_of("server:\n  capture:\n    retention: '  '\noctocat/demo:\n  - sh: x\n    event: push\n").contains("'retention' in server.capture must not be empty")
+    assert config_error_of("server:\n  capture:\n    bogus: 1\noctocat/demo:\n  - sh: x\n    event: push\n").contains("unknown key 'bogus' in server.capture")
 }

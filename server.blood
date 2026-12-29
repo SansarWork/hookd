@@ -140,8 +140,9 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         provider: provider_name(provider),
     }
     Telemetry.event(mut trace, vars)
-    match DeliveryLog.accept_full(vars.delivery, vars.event_name, vars.action, vars.provider, payload) {
-        .Accepted { id } => {
+    let capture_retention_ms: i64 = effective_capture_retention_ms(cfg.server)
+    match DeliveryLog.accept_captured(vars.delivery, vars.event_name, vars.action, vars.provider, payload, cfg.server.capture.enabled, capture_retention_ms) {
+        .Accepted { id, capture_id: _ } => {
             let _queued: bool = DeliveryExecutor.submit(id, false)
             Telemetry.finish(mut trace, 202u16, "")
             let reply: WebhookReply = WebhookReply {

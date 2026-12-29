@@ -24,6 +24,9 @@ server:
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
   # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
   # pending_strategy: skip # accepted-but-unexecuted events on start: skip (default) or run
+  capture:
+    enabled: false         # save real deliveries for `hookd replay` and `hookd deliveries`
+    retention: P2W         # ISO 8601 duration; older captures are deleted (default: P2W)
 
 # Each top-level key other than `server` is a repository scope, named by the
 # repository's fully qualified name (owner/repo, or group/sub/repo). Commands
@@ -223,7 +226,8 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
         },
     }
     let log_path: str = delivery_log_path(config_file)
-    if prepare_delivery_log(log_path) is .Some(message) {
+    let capture_retention_ms: i64 = effective_capture_retention_ms(cfg.server)
+    if prepare_delivery_log_with_retention(log_path, capture_retention_ms) is .Some(message) {
         let err: ConfigError = ConfigError {
             message,
             code: ErrorCode.IoFile,
@@ -306,6 +310,11 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         }
         if cfg.server.pending_strategy != "skip" {
             say("pending strategy: ${cfg.server.pending_strategy}\n")
+        }
+        if cfg.server.capture.enabled {
+            say("capture: enabled (retention ${cfg.server.capture.retention})\n")
+        } else if cfg.server.capture.retention != DEFAULT_CAPTURE_RETENTION {
+            say("capture: disabled (retention ${cfg.server.capture.retention})\n")
         }
         say("commands: ${command_count(cfg)} in ${cfg.repositories.len()} repository scope(s)\n")
         for repo in cfg.repositories {
@@ -513,6 +522,84 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
     (name, final_action)
 }
 
+priv fn print_dry_run_results(cfg: Config, vars: EventVars, payload: str) -> u8 needs { std.sys.Stdio } {
+    let matched: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
+        repository: vars.repository.clone(),
+        event_name: vars.event_name.clone(),
+        action: vars.action.clone(),
+        payload: payload.clone(),
+        provider: vars.provider.clone(),
+    })
+    if matched.len() == 0u64 {
+        say("no commands match ${vars.event}\n")
+        if vars.repository.len() == 0u64 {
+            say("hint: commands are scoped per repository; pass --repository owner/repo or a payload with repository.full_name\n")
+        }
+        return 0u8
+    }
+    say("matched ${matched.len()} command(s):\n")
+    for cmd in matched {
+        let events_text: str = std.text.join(event_patterns(cmd), ", ")
+        if cmd.quadlet is .Some(q) {
+            say("  would apply quadlet ${cmd.name}: ${quadlet_file_name(q)} -> ${quadlet_service_name(q)} (${q.action})\n")
+        } else {
+            let key: str = match cmd.shell {
+                .Some(kind) => kind.yaml_key(),
+                .None => "shell",
+            }
+            say("  would run ${cmd.name} ($key): ${cmd.script}\n")
+        }
+        say("    events:  $events_text\n")
+        if cmd.cwd.len() > 0u64 {
+            say("    cwd:     ${cmd.cwd}\n")
+        }
+        let timeout_secs: u64 = if cmd.timeout_secs > 0u64 { cmd.timeout_secs } else { cfg.server.timeout_secs }
+        if timeout_secs > 0u64 {
+            say("    timeout: ${timeout_secs}s\n")
+        }
+        if cmd.concurrency.len() > 0u64 {
+            say("    concurrency: ${cmd.concurrency}\n")
+        }
+        if cmd.pending_strategy.len() > 0u64 {
+            say("    pending strategy: ${cmd.pending_strategy}\n")
+        }
+    }
+    0u8
+}
+
+priv fn execute_and_report(cfg: Config, vars: EventVars, payload: str) -> u8 needs { Runner, std.sys.Stdio } {
+    let results: Vec<CommandResult> = Runner.run(cfg, vars, payload)
+    if results.len() == 0u64 {
+        say("no commands match ${vars.event}\n")
+        if vars.repository.len() == 0u64 {
+            say("hint: commands are scoped per repository; pass --repository owner/repo or a payload with repository.full_name\n")
+        }
+        return 0u8
+    }
+    say("matched ${results.len()} command(s):\n")
+    let failed: u64 = 0u64
+    for res in results {
+        if res.ok {
+            say("  [ok] ${res.name} (${res.status}, ${res.elapsed_ms} ms)\n")
+        } else {
+            failed += 1u64
+            say("  [failed] ${res.name} (${res.status}, ${res.elapsed_ms} ms)\n")
+        }
+        if res.message.len() > 0u64 {
+            say("    error: ${res.message}\n")
+        }
+        print_block("stdout", res.stdout)
+        print_block("stderr", res.stderr)
+    }
+    if failed > 0u64 {
+        say("$failed command(s) failed\n")
+        1u8
+    } else {
+        say("all commands succeeded\n")
+        0u8
+    }
+}
+
 /// Runs the `test` subcommand.
 pub fn cmd_test(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client } {
     let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
@@ -606,79 +693,152 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             say("sender: ${vars.sender}\n")
         }
         if opts.dry_run {
-            let matched: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
-                repository: vars.repository.clone(),
-                event_name: vars.event_name.clone(),
-                action: vars.action.clone(),
-                payload: payload.clone(),
-                provider: vars.provider.clone(),
-            })
-            if matched.len() == 0u64 {
-                say("no commands match ${vars.event}\n")
-                if vars.repository.len() == 0u64 {
-                    say("hint: commands are scoped per repository; pass --repository owner/repo or a payload with repository.full_name\n")
+            return print_dry_run_results(cfg, vars, payload)
+        }
+        execute_and_report(cfg, vars, payload)
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            2u8
+        },
+    }
+}
+
+/// Runs the `deliveries` subcommand: lists captured deliveries, optionally filtered by status.
+pub fn cmd_deliveries(opts: Options) -> u8 needs { std.sys.Host } {
+    try {
+        reject_disallowed("deliveries", opts, ["--config", "--status"])?
+        let log_path: str = delivery_log_path(config_path(opts.config))
+        if !(std.sys.Fs.exists(log_path.clone()) ?? false) {
+            say("no captured deliveries\n")
+            return 0u8
+        }
+        let listed: CaptureList = provide { DeliveryLog.Sqlite(log_path.clone()) } {
+            DeliveryLog.list_captures(opts.status.clone())
+        }
+        match listed {
+            .Loaded { items } => {
+                if items.len() == 0u64 {
+                    say("no captured deliveries\n")
+                    return 0u8
                 }
-                return 0u8
-            }
-            say("matched ${matched.len()} command(s):\n")
-            for cmd in matched {
-                let events_text: str = std.text.join(event_patterns(cmd), ", ")
-                if cmd.quadlet is .Some(q) {
-                    say("  would apply quadlet ${cmd.name}: ${quadlet_file_name(q)} -> ${quadlet_service_name(q)} (${q.action})\n")
-                } else {
-                    let key: str = match cmd.shell {
-                        .Some(kind) => kind.yaml_key(),
-                        .None => "shell",
+                say("captured deliveries: ${items.len()}\n")
+                for item in items {
+                    let vars: EventVars = captured_event_vars(item, Provider.GitHub)
+                    let delivery_label: str = if item.delivery.len() > 0u64 {
+                        item.delivery.clone()
+                    } else {
+                        "-"
                     }
-                    say("  would run ${cmd.name} ($key): ${cmd.script}\n")
+                    let repo_label: str = if vars.repository.len() > 0u64 {
+                        vars.repository.clone()
+                    } else {
+                        "-"
+                    }
+                    let finished_label: str = if item.finished_ms > 0i64 {
+                        format_capture_time(item.finished_ms)
+                    } else {
+                        "-"
+                    }
+                    say("  #${item.id}  ${item.status}  ${vars.event}  delivery=$delivery_label  repository=$repo_label  received=${format_capture_time(item.received_ms)}  finished=$finished_label\n")
+                    if item.detail.len() > 0u64 {
+                        say("      detail: ${item.detail}\n")
+                    }
                 }
-                say("    events:  $events_text\n")
-                if cmd.cwd.len() > 0u64 {
-                    say("    cwd:     ${cmd.cwd}\n")
+                0u8
+            },
+            .Failed { message } => {
+                let err: ConfigError = ConfigError {
+                    message,
+                    code: ErrorCode.IoFile,
+                    hint: "check that the delivery log is a readable SQLite database; run 'hookd serve' once to migrate it",
+                    file: log_path.clone(),
                 }
-                let timeout_secs: u64 = if cmd.timeout_secs > 0u64 { cmd.timeout_secs } else { cfg.server.timeout_secs }
-                if timeout_secs > 0u64 {
-                    say("    timeout: ${timeout_secs}s\n")
-                }
-                if cmd.concurrency.len() > 0u64 {
-                    say("    concurrency: ${cmd.concurrency}\n")
-                }
-                if cmd.pending_strategy.len() > 0u64 {
-                    say("    pending strategy: ${cmd.pending_strategy}\n")
-                }
-            }
-            return 0u8
+                say_diagnostic(err)
+                1u8
+            },
         }
-        let results: Vec<CommandResult> = Runner.run(cfg, vars, payload)
-        if results.len() == 0u64 {
-            say("no commands match ${vars.event}\n")
-            if vars.repository.len() == 0u64 {
-                say("hint: commands are scoped per repository; pass --repository owner/repo or a payload with repository.full_name\n")
-            }
-            return 0u8
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            2u8
+        },
+    }
+}
+
+/// Runs the `replay` subcommand.
+pub fn cmd_replay(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client } {
+    let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
+    provide { Telemetry.FromSettings(move settings), ConcurrencyGate.Disabled, Runner.Shell(default_user_mode) } {
+        cmd_replay_run(opts, default_user_mode)
+    }
+}
+
+priv fn cmd_replay_run(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+    defer Telemetry.flush()
+    try {
+        reject_disallowed("replay", opts, ["--config", "--delivery", "--dry-run"])?
+        if opts.delivery.len() == 0u64 {
+            let err: ConfigError = cli_error_for_command(
+                opts,
+                "replay",
+                issue(ErrorCode.CliMissingRequired, "'replay' requires --delivery ID", "pass a captured delivery id or capture number, for example --delivery d-123; list captures with 'hookd deliveries'"))
+            fail err
         }
-        say("matched ${results.len()} command(s):\n")
-        let failed: u64 = 0u64
-        for res in results {
-            if res.ok {
-                say("  [ok] ${res.name} (${res.status}, ${res.elapsed_ms} ms)\n")
-            } else {
-                failed += 1u64
-                say("  [failed] ${res.name} (${res.status}, ${res.elapsed_ms} ms)\n")
+        let cfg: Config = load_config_for(opts, default_user_mode)?
+        let log_path: str = delivery_log_path(config_path(opts.config))
+        if !(std.sys.Fs.exists(log_path.clone()) ?? false) {
+            let err: ConfigError = ConfigError {
+                message: "no captured delivery '${opts.delivery}' in '$log_path': delivery log does not exist",
+                code: ErrorCode.IoFile,
+                hint: "enable capture with server.capture.enabled: true and run 'hookd serve', or pass --config pointing at the server config",
+                file: log_path.clone(),
             }
-            if res.message.len() > 0u64 {
-                say("    error: ${res.message}\n")
-            }
-            print_block("stdout", res.stdout)
-            print_block("stderr", res.stderr)
+            fail err
         }
-        if failed > 0u64 {
-            say("$failed command(s) failed\n")
-            1u8
+        let selector: str = opts.delivery.trim().clone()
+        let loaded: CaptureLoad = provide { DeliveryLog.Sqlite(log_path.clone()) } {
+            DeliveryLog.find_capture(selector)
+        }
+        let item: CapturedDelivery = match loaded {
+            .Found { item } => item,
+            .Missing => {
+                let err: ConfigError = ConfigError {
+                    message: "no captured delivery '${opts.delivery}' in '$log_path'",
+                    code: ErrorCode.IoFile,
+                    hint: "run 'hookd deliveries' to list captured deliveries",
+                    file: log_path.clone(),
+                }
+                fail err
+            },
+            .Failed { message } => {
+                let err: ConfigError = ConfigError {
+                    message,
+                    code: ErrorCode.IoFile,
+                    hint: "check that the delivery log is a readable SQLite database; run 'hookd serve' once to migrate it",
+                    file: log_path.clone(),
+                }
+                fail err
+            },
+        }
+        let vars: EventVars = captured_event_vars(item, provider_from_config(cfg.server))
+        let delivery_label: str = if item.delivery.len() > 0u64 {
+            item.delivery.clone()
         } else {
-            say("all commands succeeded\n")
-            0u8
+            "capture #${item.id}"
         }
+        say("replaying delivery $delivery_label (status ${item.status})\n")
+        say("event: ${vars.event}\n")
+        if vars.repository.len() > 0u64 {
+            say("repository: ${vars.repository}\n")
+        }
+        if vars.sender.len() > 0u64 {
+            say("sender: ${vars.sender}\n")
+        }
+        if opts.dry_run {
+            return print_dry_run_results(cfg, vars, item.payload.clone())
+        }
+        execute_and_report(cfg, vars, item.payload)
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })

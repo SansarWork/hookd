@@ -15,8 +15,24 @@ CREATE TABLE IF NOT EXISTS pending_deliveries (
     action TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL,
-    accepted_ms INTEGER NOT NULL
-);"#
+    accepted_ms INTEGER NOT NULL,
+    capture_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS captures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery TEXT NOT NULL DEFAULT '',
+    event TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    received_ms INTEGER NOT NULL,
+    finished_ms INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS captures_status ON captures(status);
+CREATE INDEX IF NOT EXISTS captures_received_ms ON captures(received_ms);
+CREATE INDEX IF NOT EXISTS captures_delivery ON captures(delivery);"#
 
 /// Outcome of claiming an `X-GitHub-Delivery` id in the delivery log.
 pub enum ClaimResult {
@@ -27,7 +43,7 @@ pub enum ClaimResult {
 
 /// Outcome of accepting a verified, fresh delivery into the durable pending spool.
 pub enum AcceptResult {
-    Accepted { id: u64 },
+    Accepted { id: u64, capture_id: u64 },
     Duplicate,
     Failed { message: str },
 }
@@ -40,6 +56,7 @@ pub struct PendingDelivery {
     pub action: str = "",
     pub provider: str = "",
     pub payload: str,
+    pub capture_id: u64 = 0,
 }
 
 pub enum PendingLoad {
@@ -58,26 +75,43 @@ pub enum PendingDelete {
     Failed { message: str },
 }
 
-/// Per-server delivery deduplication and durable pending-delivery spool.
+/// Per-server delivery deduplication, durable pending-delivery spool and optional
+/// captured-delivery history.
 pub shareable service DeliveryLog {
     fn claim(delivery: str) -> ClaimResult;
     /// Atomically records the delivery id and queued pending delivery. Duplicate ids are not queued.
     fn accept(delivery: str, event: str, payload: str) -> AcceptResult;
     /// Like `accept`, also persisting the parsed action and provider profile.
     fn accept_full(delivery: str, event: str, action: str, provider: str, payload: str) -> AcceptResult;
+    /// Like `accept_full`, optionally recording the delivery and its full raw payload for replay.
+    /// Captured rows older than `retention_ms` are pruned in the same transaction.
+    fn accept_captured(delivery: str, event: str, action: str, provider: str, payload: str, capture: bool, retention_ms: i64) -> AcceptResult;
     fn load_pending(id: u64) -> PendingLoad;
     fn list_pending() -> PendingList;
     fn delete_pending(id: u64) -> PendingDelete;
+    /// Finds a captured delivery by provider delivery id (preferred) or numeric capture id.
+    fn find_capture(selector: str) -> CaptureLoad;
+    /// Lists captured deliveries newest first, optionally filtered by exact status (empty = all).
+    fn list_captures(status: str) -> CaptureList;
+    /// Marks a captured delivery as running (clears any previous terminal timestamp).
+    fn start_capture(capture_id: u64) -> CaptureUpdate;
+    /// Records the final status/detail and completion time of a captured delivery.
+    fn finish_capture(capture_id: u64, status: str, detail: str) -> CaptureUpdate;
 }
 
-/// Deduplication/spool off: every delivery is fresh and nothing is persisted.
+/// Deduplication/spool/capture off: every delivery is fresh and nothing is persisted.
 pub layer DeliveryLog.Disabled: DeliveryLog {
     fn claim(_delivery: str) -> ClaimResult { ClaimResult.Fresh }
-    fn accept(_delivery: str, _event: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64 } }
-    fn accept_full(_delivery: str, _event: str, _action: str, _provider: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64 } }
+    fn accept(_delivery: str, _event: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64, capture_id: 0u64 } }
+    fn accept_full(_delivery: str, _event: str, _action: str, _provider: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64, capture_id: 0u64 } }
+    fn accept_captured(_delivery: str, _event: str, _action: str, _provider: str, _payload: str, _capture: bool, _retention_ms: i64) -> AcceptResult { AcceptResult.Accepted { id: 0u64, capture_id: 0u64 } }
     fn load_pending(_id: u64) -> PendingLoad { PendingLoad.Missing }
     fn list_pending() -> PendingList { PendingList.Loaded { items: [] } }
     fn delete_pending(_id: u64) -> PendingDelete { PendingDelete.Done }
+    fn find_capture(_selector: str) -> CaptureLoad { CaptureLoad.Missing }
+    fn list_captures(_status: str) -> CaptureList { CaptureList.Loaded { items: [] } }
+    fn start_capture(_capture_id: u64) -> CaptureUpdate { CaptureUpdate.Done }
+    fn finish_capture(_capture_id: u64, _status: str, _detail: str) -> CaptureUpdate { CaptureUpdate.Done }
 }
 
 priv struct DeliveryLogState {
@@ -94,12 +128,19 @@ priv fn wall_ms() -> i64 needs { std.sys.Clock } {
     if ms < 0i64 { 0i64 } else { ms }
 }
 
-priv fn retention_cutoff_ms(now_ms: i64) -> i64 {
-    if now_ms > DELIVERY_LOG_RETENTION_MS {
-        now_ms - DELIVERY_LOG_RETENTION_MS
+priv fn cutoff_ms(now_ms: i64, retention_ms: i64) -> i64 {
+    if retention_ms <= 0i64 {
+        return now_ms
+    }
+    if now_ms > retention_ms {
+        now_ms - retention_ms
     } else {
         0i64
     }
+}
+
+priv fn retention_cutoff_ms(now_ms: i64) -> i64 {
+    cutoff_ms(now_ms, DELIVERY_LOG_RETENTION_MS)
 }
 
 priv fn claim_in_db(path: str, delivery: str) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } {
@@ -130,8 +171,43 @@ priv fn claim_in_db(path: str, delivery: str) -> ClaimResult needs { std.sys.Fs,
     }
 }
 
+priv fn insert_capture(
+    mut tx: bsqlite.Database,
+    delivery: str,
+    event: str,
+    action: str,
+    provider: str,
+    payload: str,
+    status: str,
+    now_ms: i64,
+    finished_ms: i64,
+    detail: str,
+) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO captures(delivery, event, action, provider, payload, status, received_ms, finished_ms, detail) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(delivery),
+            bsqlite.OwnedVal.text(event),
+            bsqlite.OwnedVal.text(action),
+            bsqlite.OwnedVal.text(provider),
+            bsqlite.OwnedVal.text(payload),
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.Int(now_ms),
+            bsqlite.OwnedVal.Int(finished_ms),
+            bsqlite.OwnedVal.text(detail),
+        ],
+    )?
+    let rowid: i64 = tx.last_insert_rowid()
+    if rowid <= 0i64 {
+        Option.None
+    } else {
+        Option.Some(rowid.to_u64())
+    }
+}
+
 priv fn accept_in_db(
     path: str, delivery: str, event: str, action: str, provider: str, payload: str,
+    capture: bool, retention_ms: i64,
 ) -> AcceptResult needs { std.sys.Fs, std.sys.Clock } {
     let now_ms: i64 = wall_ms()
     let db: bsqlite.Database = try {
@@ -141,11 +217,16 @@ priv fn accept_in_db(
     }
     defer bsqlite.Database.close(move db)
     let cutoff: i64 = retention_cutoff_ms(now_ms)
+    let capture_cutoff: i64 = cutoff_ms(now_ms, retention_ms)
     try {
         let result: AcceptResult = db.transaction_immediate<AcceptResult>(|mut tx: bsqlite.Database| -> AcceptResult {
             let _ = tx.exec_params(
                 "DELETE FROM deliveries WHERE seen_ms < ?",
                 [bsqlite.OwnedVal.Int(cutoff)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM captures WHERE received_ms < ?",
+                [bsqlite.OwnedVal.Int(capture_cutoff)],
             )?
             if delivery.len() > 0u64 {
                 let inserted: i64 = tx.exec_params(
@@ -153,11 +234,28 @@ priv fn accept_in_db(
                     [bsqlite.OwnedVal.text(delivery), bsqlite.OwnedVal.Int(now_ms)],
                 )?
                 if inserted == 0i64 {
+                    if capture {
+                        let _ = insert_capture(
+                            mut tx, delivery, event, action, provider, payload,
+                            CAPTURE_STATUS_DUPLICATE, now_ms, now_ms, "duplicate delivery ignored",
+                        )?
+                    }
                     return AcceptResult.Duplicate
                 }
             }
+            let capture_id: u64 = if capture {
+                match insert_capture(
+                    mut tx, delivery, event, action, provider, payload,
+                    CAPTURE_STATUS_PENDING, now_ms, 0i64, "",
+                )? {
+                    .Some(id) => id,
+                    .None => fail bsqlite.Error.Usage,
+                }
+            } else {
+                0u64
+            }
             let _ = tx.exec_params(
-                "INSERT INTO pending_deliveries(delivery, event, action, provider, payload, accepted_ms) VALUES(?, ?, ?, ?, ?, ?)",
+                "INSERT INTO pending_deliveries(delivery, event, action, provider, payload, accepted_ms, capture_id) VALUES(?, ?, ?, ?, ?, ?, ?)",
                 [
                     bsqlite.OwnedVal.text(delivery),
                     bsqlite.OwnedVal.text(event),
@@ -165,13 +263,14 @@ priv fn accept_in_db(
                     bsqlite.OwnedVal.text(provider),
                     bsqlite.OwnedVal.text(payload),
                     bsqlite.OwnedVal.Int(now_ms),
+                    bsqlite.OwnedVal.Int(capture_id.to_i64()),
                 ],
             )?
             let rowid: i64 = tx.last_insert_rowid()
             if rowid <= 0i64 {
                 fail bsqlite.Error.Usage
             }
-            AcceptResult.Accepted { id: rowid.to_u64() }
+            AcceptResult.Accepted { id: rowid.to_u64(), capture_id }
         })?
         result
     } catch {
@@ -180,6 +279,13 @@ priv fn accept_in_db(
 }
 
 priv fn pending_from_row(rows: bsqlite.RowSet, row: u64) -> Option<PendingDelivery> {
+    let capture_id: u64 = match rows.cell(row, 6u64) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => if n > 0i64 { n.to_u64() } else { 0u64 },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
     match (rows.cell(row, 0u64), rows.cell(row, 1u64), rows.cell(row, 2u64), rows.cell(row, 3u64), rows.cell(row, 4u64), rows.cell(row, 5u64)) {
         (.Some(v_id), .Some(v_delivery), .Some(v_event), .Some(v_action), .Some(v_provider), .Some(v_payload)) => {
             match (v_id.as_i64(), v_delivery.as_str(), v_event.as_str(), v_action.as_str(), v_provider.as_str(), v_payload.as_str()) {
@@ -194,6 +300,7 @@ priv fn pending_from_row(rows: bsqlite.RowSet, row: u64) -> Option<PendingDelive
                             action,
                             provider,
                             payload,
+                            capture_id,
                         })
                     }
                 },
@@ -213,7 +320,7 @@ priv fn load_pending_in_db(path: str, id: u64) -> PendingLoad needs { std.sys.Fs
     defer bsqlite.Database.close(move db)
     try {
         let rows: bsqlite.RowSet = db.query_params(
-            "SELECT id, delivery, event, action, provider, payload FROM pending_deliveries WHERE id = ?",
+            "SELECT id, delivery, event, action, provider, payload, capture_id FROM pending_deliveries WHERE id = ?",
             [bsqlite.OwnedVal.Int(id.to_i64())],
         )?
         if rows.len() == 0u64 {
@@ -237,7 +344,7 @@ priv fn list_pending_in_db(path: str) -> PendingList needs { std.sys.Fs } {
     }
     defer bsqlite.Database.close(move db)
     try {
-        let rows: bsqlite.RowSet = db.query("SELECT id, delivery, event, action, provider, payload FROM pending_deliveries ORDER BY id")?
+        let rows: bsqlite.RowSet = db.query("SELECT id, delivery, event, action, provider, payload, capture_id FROM pending_deliveries ORDER BY id")?
         let items: Vec<PendingDelivery> = Vec.with_capacity(rows.len())
         for row in 0..rows.len() {
             match pending_from_row(rows, row) {
@@ -269,9 +376,200 @@ priv fn delete_pending_in_db(path: str, id: u64) -> PendingDelete needs { std.sy
     }
 }
 
-/// Creates the delivery log database/schema if needed and prunes expired delivery ids.
+priv fn capture_cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn capture_cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => Option.None,
+    }
+}
+
+priv fn capture_from_row(rows: bsqlite.RowSet, row: u64) -> Option<CapturedDelivery> {
+    let id: i64 = match capture_cell_i64(rows, row, 0u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if id < 0i64 {
+        return Option.None
+    }
+    let delivery: str = match capture_cell_str(rows, row, 1u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let event: str = match capture_cell_str(rows, row, 2u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let action: str = match capture_cell_str(rows, row, 3u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let provider: str = match capture_cell_str(rows, row, 4u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let payload: str = match capture_cell_str(rows, row, 5u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let status: str = match capture_cell_str(rows, row, 6u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let received_ms: i64 = match capture_cell_i64(rows, row, 7u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let finished_ms: i64 = match capture_cell_i64(rows, row, 8u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let detail: str = match capture_cell_str(rows, row, 9u64) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    Option.Some(CapturedDelivery {
+        id: id.to_u64(),
+        delivery,
+        event,
+        action,
+        provider,
+        payload,
+        status,
+        received_ms,
+        finished_ms,
+        detail,
+    })
+}
+
+priv fn find_capture_in_db(path: str, selector: str) -> CaptureLoad needs { std.sys.Fs } {
+    if selector.len() == 0u64 {
+        return CaptureLoad.Missing
+    }
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return CaptureLoad.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    let numeric: i64 = try {
+        let n: u64 = std.num.parse_u64(selector)?
+        if n <= std.i64.MAX.to_u64() { n.to_i64() } else { -1i64 }
+    } catch {
+        std.Malformed { .. } => -1i64,
+        std.Overflow { .. } => -1i64,
+    }
+    try {
+        let rows: bsqlite.RowSet = db.query_params(
+            "SELECT id, delivery, event, action, provider, payload, status, received_ms, finished_ms, detail FROM captures WHERE delivery = ? OR id = ? ORDER BY CASE WHEN delivery = ? THEN 0 ELSE 1 END, CASE WHEN status = 'duplicate' THEN 1 ELSE 0 END, id DESC LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(selector),
+                bsqlite.OwnedVal.Int(numeric),
+                bsqlite.OwnedVal.text(selector),
+            ],
+        )?
+        if rows.len() == 0u64 {
+            CaptureLoad.Missing
+        } else {
+            match capture_from_row(rows, 0u64) {
+                .Some(item) => CaptureLoad.Found { item },
+                .None => CaptureLoad.Failed { message: "captured delivery row for '$selector' is malformed" },
+            }
+        }
+    } catch {
+        err => CaptureLoad.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn list_captures_in_db(path: str, status: str) -> CaptureList needs { std.sys.Fs } {
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return CaptureList.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    try {
+        let rows: bsqlite.RowSet = if status.len() > 0u64 {
+            db.query_params(
+                "SELECT id, delivery, event, action, provider, payload, status, received_ms, finished_ms, detail FROM captures WHERE status = ? ORDER BY id DESC",
+                [bsqlite.OwnedVal.text(status)],
+            )?
+        } else {
+            db.query("SELECT id, delivery, event, action, provider, payload, status, received_ms, finished_ms, detail FROM captures ORDER BY id DESC")?
+        }
+        let items: Vec<CapturedDelivery> = Vec.with_capacity(rows.len())
+        for row in 0..rows.len() {
+            match capture_from_row(rows, row) {
+                .Some(item) => items.push(item),
+                .None => return CaptureList.Failed { message: "captured delivery row $row is malformed" },
+            }
+        }
+        CaptureList.Loaded { items }
+    } catch {
+        err => CaptureList.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn start_capture_in_db(path: str, capture_id: u64) -> CaptureUpdate needs { std.sys.Fs } {
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return CaptureUpdate.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    try {
+        let changed: i64 = db.exec_params(
+            "UPDATE captures SET status = ?, detail = '', finished_ms = 0 WHERE id = ?",
+            [bsqlite.OwnedVal.text(CAPTURE_STATUS_RUNNING), bsqlite.OwnedVal.Int(capture_id.to_i64())],
+        )?
+        if changed > 0i64 {
+            CaptureUpdate.Done
+        } else {
+            CaptureUpdate.Missing
+        }
+    } catch {
+        err => CaptureUpdate.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn finish_capture_in_db(path: str, capture_id: u64, status: str, detail: str) -> CaptureUpdate needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: i64 = wall_ms()
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return CaptureUpdate.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    try {
+        let changed: i64 = db.exec_params(
+            "UPDATE captures SET status = ?, detail = ?, finished_ms = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(status),
+                bsqlite.OwnedVal.text(detail),
+                bsqlite.OwnedVal.Int(now_ms),
+                bsqlite.OwnedVal.Int(capture_id.to_i64()),
+            ],
+        )?
+        if changed > 0i64 {
+            CaptureUpdate.Done
+        } else {
+            CaptureUpdate.Missing
+        }
+    } catch {
+        err => CaptureUpdate.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+/// Creates the delivery log database/schema if needed and prunes expired delivery ids and
+/// captured deliveries using the configured retention window.
 /// Returns an error message when the log cannot be opened, created or written.
-pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn prepare_delivery_log_with_retention(path: str, capture_retention_ms: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms: i64 = wall_ms()
     let db: bsqlite.Database = try {
         bsqlite.Database.open_rw_trusted(path)?
@@ -280,9 +578,11 @@ pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sy
     }
     defer bsqlite.Database.close(move db)
     let cutoff: i64 = retention_cutoff_ms(now_ms)
+    let retention: i64 = if capture_retention_ms > 0i64 { capture_retention_ms } else { DEFAULT_CAPTURE_RETENTION_MS }
+    let capture_cutoff: i64 = cutoff_ms(now_ms, retention)
     try {
         let _ = db.exec(DELIVERY_LOG_SCHEMA)?
-        // Best-effort migration for delivery logs created before action/provider columns existed.
+        // Best-effort migrations for delivery logs created before newer columns existed.
         try {
             let _ = db.exec("ALTER TABLE pending_deliveries ADD COLUMN action TEXT NOT NULL DEFAULT ''")?
         } catch {
@@ -293,9 +593,18 @@ pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sy
         } catch {
             _err => {},
         }
+        try {
+            let _ = db.exec("ALTER TABLE pending_deliveries ADD COLUMN capture_id INTEGER NOT NULL DEFAULT 0")?
+        } catch {
+            _err => {},
+        }
         let _ = db.exec_params(
             "DELETE FROM deliveries WHERE seen_ms < ?",
             [bsqlite.OwnedVal.Int(cutoff)],
+        )?
+        let _ = db.exec_params(
+            "DELETE FROM captures WHERE received_ms < ?",
+            [bsqlite.OwnedVal.Int(capture_cutoff)],
         )?
         Option.None
     } catch {
@@ -303,11 +612,18 @@ pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sy
     }
 }
 
+/// Creates the delivery log database/schema if needed and prunes expired entries using the
+/// default capture retention window.
+pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    prepare_delivery_log_with_retention(path, DEFAULT_CAPTURE_RETENTION_MS)
+}
+
 priv fn delivery_log_state_new(path: str) -> std.sync.Shared<std.sync.Mutex<DeliveryLogState>> {
     std.sync.Shared.new_mutex<DeliveryLogState>(DeliveryLogState { path: path.clone() })
 }
 
-/// SQLite-backed delivery log and pending spool. `DeliveryLog.Disabled` turns both off.
+/// SQLite-backed delivery log, pending spool and optional capture history.
+/// `DeliveryLog.Disabled` turns all of them off.
 pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<DeliveryLogState>> = delivery_log_state_new(path)
 
@@ -324,14 +640,21 @@ pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys
     fn accept(delivery: str, event: str, payload: str) -> AcceptResult {
         std.sync.Shared.with_mutex<DeliveryLogState, AcceptResult>(state, |mut st: DeliveryLogState| -> AcceptResult {
             let db_path: str = st.path.clone()
-            accept_in_db(db_path, delivery, event, "", "", payload)
+            accept_in_db(db_path, delivery, event, "", "", payload, false, DEFAULT_CAPTURE_RETENTION_MS)
         })
     }
 
     fn accept_full(delivery: str, event: str, action: str, provider: str, payload: str) -> AcceptResult {
         std.sync.Shared.with_mutex<DeliveryLogState, AcceptResult>(state, |mut st: DeliveryLogState| -> AcceptResult {
             let db_path: str = st.path.clone()
-            accept_in_db(db_path, delivery, event, action, provider, payload)
+            accept_in_db(db_path, delivery, event, action, provider, payload, false, DEFAULT_CAPTURE_RETENTION_MS)
+        })
+    }
+
+    fn accept_captured(delivery: str, event: str, action: str, provider: str, payload: str, capture: bool, retention_ms: i64) -> AcceptResult {
+        std.sync.Shared.with_mutex<DeliveryLogState, AcceptResult>(state, |mut st: DeliveryLogState| -> AcceptResult {
+            let db_path: str = st.path.clone()
+            accept_in_db(db_path, delivery, event, action, provider, payload, capture, retention_ms)
         })
     }
 
@@ -353,6 +676,40 @@ pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys
         std.sync.Shared.with_mutex<DeliveryLogState, PendingDelete>(state, |mut st: DeliveryLogState| -> PendingDelete {
             let db_path: str = st.path.clone()
             delete_pending_in_db(db_path, id)
+        })
+    }
+
+    fn find_capture(selector: str) -> CaptureLoad {
+        std.sync.Shared.with_mutex<DeliveryLogState, CaptureLoad>(state, |mut st: DeliveryLogState| -> CaptureLoad {
+            let db_path: str = st.path.clone()
+            find_capture_in_db(db_path, selector)
+        })
+    }
+
+    fn list_captures(status: str) -> CaptureList {
+        std.sync.Shared.with_mutex<DeliveryLogState, CaptureList>(state, |mut st: DeliveryLogState| -> CaptureList {
+            let db_path: str = st.path.clone()
+            list_captures_in_db(db_path, status)
+        })
+    }
+
+    fn start_capture(capture_id: u64) -> CaptureUpdate {
+        if capture_id == 0u64 {
+            return CaptureUpdate.Done
+        }
+        std.sync.Shared.with_mutex<DeliveryLogState, CaptureUpdate>(state, |mut st: DeliveryLogState| -> CaptureUpdate {
+            let db_path: str = st.path.clone()
+            start_capture_in_db(db_path, capture_id)
+        })
+    }
+
+    fn finish_capture(capture_id: u64, status: str, detail: str) -> CaptureUpdate {
+        if capture_id == 0u64 {
+            return CaptureUpdate.Done
+        }
+        std.sync.Shared.with_mutex<DeliveryLogState, CaptureUpdate>(state, |mut st: DeliveryLogState| -> CaptureUpdate {
+            let db_path: str = st.path.clone()
+            finish_capture_in_db(db_path, capture_id, status, detail)
         })
     }
 }

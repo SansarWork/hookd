@@ -8,10 +8,18 @@ pub const DEFAULT_QUEUE_DEPTH: u64 = 64
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1
 pub const DEFAULT_DRAIN_SECS: u64 = 30
 pub const DEFAULT_PROVIDER: str = "auto"
+/// Default ISO 8601 retention window for captured deliveries (two weeks).
+pub const DEFAULT_CAPTURE_RETENTION: str = "P2W"
 /// Automatic `server.workers` mode (the default when the key is omitted).
 pub const AUTO_WORKERS: u64 = 0
 /// Upper bound for automatic worker selection.
 pub const AUTO_WORKER_CAP: u64 = 8
+
+/// Optional delivery capture settings (`server.capture`).
+pub struct CaptureConfig {
+    pub enabled: bool = false
+    pub retention: str = "P2W"
+}
 
 /// Settings for the webhook HTTP listener.
 pub struct ServerConfig {
@@ -31,6 +39,7 @@ pub struct ServerConfig {
     pub retry_after_secs: u64 = 1
     pub drain_secs: u64 = 30
     pub pending_strategy: str = "skip"
+    pub capture: CaptureConfig = CaptureConfig {}
 }
 
 /// Effective Prometheus scrape endpoint path for the server, or empty when disabled.
@@ -519,7 +528,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "provider", "metrics", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "provider", "metrics", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy", "capture"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -695,6 +704,63 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "use 'skip' to log and ignore pending accepted deliveries on start, or 'run' to execute them",
         )?
         out.pending_strategy = trimmed
+    }
+    if map_value(doc, id, "capture") is .Some(capture_id) {
+        let capture_node: yaml.NodeId = resolved(doc, capture_id)
+        if !doc.is_null(capture_node) {
+            if doc.kind(capture_node) != yaml.NodeKind.Map {
+                fail cfg_error_at(
+                    capture_node,
+                    ErrorCode.CfgType,
+                    "'capture' in server must be a mapping with 'enabled' and 'retention'",
+                    "use 'capture: { enabled: true, retention: P2W }', or omit 'capture' to disable capture",
+                )
+            }
+            check_keys(doc, capture_node, ["enabled", "retention"], "server.capture")?
+            if map_value(doc, capture_node, "enabled") is .Some(enabled_id) {
+                let enabled_node: yaml.NodeId = resolved(doc, enabled_id)
+                if !doc.is_null(enabled_node) {
+                    match doc.as_bool(enabled_node) {
+                        .Some(enabled) => out.capture.enabled = enabled,
+                        .None => fail cfg_error_at(
+                            enabled_node,
+                            ErrorCode.CfgType,
+                            "'enabled' in server.capture must be a boolean",
+                            "use 'enabled: true' to save real deliveries for replay, or 'enabled: false' to disable capture",
+                        ),
+                    }
+                }
+            }
+            if optional_str(doc, capture_node, "retention", "server.capture")? is .Some(period) {
+                let trimmed: str = period.trim()
+                let retention_node: yaml.NodeId = field_node(doc, capture_node, "retention")
+                ensure_at(
+                    retention_node,
+                    trimmed.len() > 0u64,
+                    ErrorCode.CfgEmptyValue,
+                    "'retention' in server.capture must not be empty",
+                    "use an ISO 8601 duration such as P2W or P14D",
+                )?
+                match parse_iso8601_duration_ms(trimmed) {
+                    .Some(ms) => {
+                        ensure_at(
+                            retention_node,
+                            ms > 0i64,
+                            ErrorCode.CfgInvalidValue,
+                            "'retention' in server.capture must be a positive ISO 8601 duration",
+                            "use an ISO 8601 duration such as P2W (two weeks) or P14D",
+                        )?
+                        out.capture.retention = trimmed
+                    },
+                    .None => fail cfg_error_at(
+                        retention_node,
+                        ErrorCode.CfgInvalidValue,
+                        "'retention' in server.capture must be an ISO 8601 duration",
+                        "use a duration such as P2W (two weeks), P14D, or PT12H",
+                    ),
+                }
+            }
+        }
     }
     out
 }

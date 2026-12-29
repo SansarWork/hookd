@@ -18,6 +18,10 @@ you configure for one or many events.
   delivery headers) in the same SQLite database.
 - Recovers accepted-but-unexecuted deliveries on start: logs them and applies a local command
   or global server `pending_strategy` (`skip` default, or `run`).
+- Optionally captures accepted/duplicate real deliveries with their full raw payload in the
+  SQLite delivery log (`server.capture.enabled: true`), prunes captures according to an ISO 8601
+  `server.capture.retention` window (default `P2W`), lists/filters them with `hookd deliveries`,
+  and replays a saved delivery exactly with `hookd replay --delivery ID`.
 - Serializes commands that share a `concurrency` group across concurrent deliveries.
 - Scopes commands per repository: each top-level config key is a fully qualified repository name
   (`owner/repo` or `group/sub/repo`) and only runs for matching `repository.full_name` values.
@@ -108,6 +112,9 @@ server:
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
   # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
   # pending_strategy: skip # accepted-but-unexecuted events on start: skip (default) or run
+  capture:
+    enabled: false         # save real deliveries for `hookd replay` and `hookd deliveries`
+    retention: P2W         # ISO 8601 duration; older captures are deleted (default: P2W)
 
 # Each top-level key other than `server:` is a repository scope, named by the
 # repository's fully qualified name. Its commands only match deliveries whose
@@ -237,6 +244,8 @@ name (for example `octocat/hello-world` from GitHub/Gitea `repository.full_name`
 | `retry_after_secs` | `1` | Seconds placed in the `Retry-After` header on a `503 Service Unavailable` rejection. `0` emits `Retry-After: 0`. |
 | `drain_secs` | `30` | Graceful shutdown window for open HTTP connections after `SIGINT`/`SIGTERM`. Running commands/Quadlets always finish before exit; accepted deliveries not started remain pending for the next start. `0` closes HTTP connections immediately. |
 | `pending_strategy` | `skip` | Default start-up policy for accepted deliveries whose commands/Quadlets have not executed yet: `skip` logs and ignores them, `run` executes them. Command-level `pending_strategy` overrides. |
+| `capture.enabled` | `false` | Opt in to saving each accepted (and duplicate) delivery and its full raw payload in the SQLite delivery log for `hookd deliveries` and `hookd replay`. |
+| `capture.retention` | `P2W` | ISO 8601 duration used to prune captured deliveries older than the window at startup and on each delivery; `P2W` is two weeks. A trailing empty `T` (for example `P2WT`) is also tolerated. The full payload is stored and projections (repository/sender/ref) are recomputed when listing or replaying. |
 
 Concurrency and execution: `serve` verifies, deduplicates, and spools a delivery before replying
 `202 Accepted`; matching commands then run asynchronously on up to `workers` background workers.
@@ -668,6 +677,8 @@ hookd <command> [options]
 | --- | --- |
 | `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Reloads config on `SIGHUP`; stops cleanly on `SIGINT`/`SIGTERM`. |
 | `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
+| `deliveries` | Lists captured deliveries from the SQLite delivery log, newest first; `--status` filters by `pending`, `running`, `success`, `failed`, `skipped`, `duplicate`, or `all` (default). |
+| `replay` | Replays a captured delivery synchronously from the delivery log (`--delivery ID`); it does not claim dedup or require a valid signature. |
 | `list` | Validates the config and host environment, then prints the server settings, delivery log path, secret source (never the secret itself), and repository sections with their commands. |
 | `check` (alias: `validate`) | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
 | `init [PATH]` | Writes the starter config (default `hookd.yaml`); `--force` overwrites. |
@@ -709,6 +720,36 @@ cat issue.json | ./hookd test --event issues --payload -
 `test` exits `0` when every matched command succeeded (or nothing matched), `1` when a command
 failed, and `2` for usage or configuration errors (which print a `HOOKD-*` diagnostic to stderr).
 
+### `deliveries` and `replay` options
+
+Enable capture in the server config first:
+
+```yaml
+server:
+  capture:
+    enabled: true
+    retention: P2W         # ISO 8601; default is P2W (two weeks)
+```
+
+Then inspect and replay:
+
+```sh
+./hookd deliveries
+./hookd deliveries --status failed
+./hookd replay --delivery d-4f2a --dry-run
+./hookd replay --delivery d-4f2a
+```
+
+- `deliveries` prints each captured record's numeric capture id, status, event, delivery id,
+  repository (recomputed from the stored payload), timestamps, and status detail.
+- `replay` looks up `--delivery ID` by provider delivery id (preferring non-duplicate captures),
+  or by numeric capture id when no delivery id matches. It loads the saved full payload,
+  recomputes event fields/repository/sender/ref from that payload, prints the event summary, and
+  runs matching commands synchronously with the current config (or prints them with `--dry-run`).
+  Replay exits `0` when every matched command succeeded (or nothing matched), `1` when a command
+  failed, and `2` for usage/config/lookup errors. Replay does not alter the capture's recorded
+  status.
+
 ## Diagnostics and error codes
 
 Config and command-line validation errors are printed to standard error in a consistent
@@ -727,7 +768,7 @@ multi-line form with:
 ```text
 hookd: error [HOOKD-CFG002] hookd.yaml:2:3 (server.prot)
   unknown key 'prot' in server
-  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs, pending_strategy
+  hint: did you mean 'port'? valid keys: host, port, path, provider, metrics, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs, pending_strategy, capture
 
 hookd: error [HOOKD-CLI003] at argument 3 ('abc')
   invalid --port value 'abc': expected an integer 1..65535
@@ -796,8 +837,10 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
   commands, and answers `200` with `ok: true`, `accepted: false`, and `duplicate: true`.
 - Deliveries that match no commands are still recorded and spooled; they run nothing and are
   removed from the pending spool when executed. Deduplication is at most once: a manual
-  redelivery after a failed command is skipped too. To replay an id, stop `hookd`, remove its
-  row with `sqlite3 hookd.deliveries.sqlite3 "DELETE FROM deliveries WHERE delivery = 'THE-ID'"`
+  redelivery after a failed command is skipped too. To replay a captured delivery, use
+  `hookd replay --delivery ID`; to let a provider re-run the same id through the HTTP listener,
+  stop `hookd`, remove its row with
+  `sqlite3 hookd.deliveries.sqlite3 "DELETE FROM deliveries WHERE delivery = 'THE-ID'"`
   (and remove any matching pending row), or delete the file.
 - `serve` creates and validates the database before listening; an unreadable or corrupt log
   stops startup with a `HOOKD-IO001` diagnostic naming the file. If claiming/spooling fails
@@ -806,6 +849,40 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
   not expired by id retention: they stay until executed or skipped on start.
 - `hookd test`, `check`, and `list` do not claim or modify deliveries; `list` prints the
   delivery log path.
+
+## Capture and replay
+
+Capture is opt-in with `server.capture.enabled: true`. When enabled, each valid real delivery (including
+duplicate deliveries, recorded with status `duplicate`) is saved in the `captures` table of the
+delivery log database with its raw full JSON payload plus the provider event/action/delivery
+metadata and a status. The raw payload is the source of truth: repository, sender, and ref
+projections are recomputed from it when listing or replaying rather than stored separately.
+
+Capture status moves through `pending`, `running`, and a terminal state:
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | Accepted/spooled, waiting for execution. |
+| `running` | A worker started executing the delivery. |
+| `success` | All matched commands succeeded (detail reports the command count). |
+| `failed` | At least one matched command failed or timed out. |
+| `skipped` | No commands matched, or startup pending recovery skipped the delivery. |
+| `duplicate` | The delivery id was already seen and no commands were queued. |
+
+- Captured rows older than `server.capture.retention` (an ISO 8601 duration, default `P2W` =
+  two weeks) are deleted from the database at startup and on each accepted delivery. Years and
+  months use fixed 365-day and 30-day lengths; fractional units are not accepted. The `init`
+  template emits `capture: { enabled: false, retention: P2W }`.
+- `hookd deliveries [--status STATUS]` lists captures newest first; filter by `pending`,
+  `running`, `success`, `failed`, `skipped`, `duplicate`, or `all` (default).
+- `hookd replay --delivery ID [--dry-run]` loads a capture by provider delivery id (preferring
+  an accepted capture over a duplicate) or numeric capture id, recomputes the event fields from
+  the saved payload, and runs matching commands synchronously with the current config. Replay
+  bypasses HTTP signature checks and deduplication and leaves the original capture status
+  unchanged.
+- Pending deliveries keep a reference to their capture row, so a capture's status is updated
+  whether the delivery executes normally or is skipped during startup pending recovery. Capture
+  retention does not delete pending spool rows.
 
 ## Graceful shutdown
 
@@ -837,8 +914,9 @@ re-validating it through the normal parser, host checks and existing `HOOKD-*` d
 - On success, the new config is validated completely, including that the webhook and metrics
   routes compile, and then atomically swapped. Webhook requests and background delivery workers
   take a complete config snapshot per request/job, so commands, secrets, provider, `server.path`,
-  `metrics.endpoint`, `cwd`, timeouts, `pending_strategy` and concurrency groups apply without
-  dropping the listener or closing existing connections. The server logs
+  `metrics.endpoint`, `cwd`, timeouts, `pending_strategy`, `capture.enabled`,
+  `capture.retention` and concurrency groups apply without dropping the listener or closing
+  existing connections. The server logs
   `hookd: reloaded configuration from '<path>' (N command(s) in M repository scope(s), generation G)`.
 - Routes are recompiled on the next server turn, so a changed `server.path` or
   `server.metrics.endpoint` takes effect immediately on the same bound address/port.
@@ -993,15 +1071,16 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 ## Project layout
 
 - `main.blood` — minimal entry point wiring the host, task pool, and curl client.
-- `dedup.blood` — SQLite delivery log/pending spool (`DeliveryLog` service) and delivery log path derivation.
-- `executor.blood` — background delivery queue (`DeliveryExecutor`), worker loop, and startup pending recovery.
+- `dedup.blood` — SQLite delivery log/pending spool/capture store (`DeliveryLog` service) and delivery log path derivation.
+- `capture.blood` — captured-delivery types, ISO 8601 retention duration parsing, status filtering, and replay projection helpers.
+- `executor.blood` — background delivery queue (`DeliveryExecutor`), worker loop, capture status updates, and startup pending recovery.
 - `shutdown.blood` — graceful drain counters/logging (`ShutdownTracker`) and signal watch layer.
 - `reload.blood` — hot-reloadable active config store (`ActiveConfig`), config reload/validation,
   CLI override reapplication, and the SIGHUP `Signals.ReloadWatch` layer.
 - `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
-- `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
+- `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, and `init` subcommand implementations.
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.
 - `environment.blood` — OS/shell/systemd capability detection and environment-specific validation.
@@ -1027,12 +1106,13 @@ traces (and renders them as Prometheus text at `GET /metrics`):
   `Disabled` layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
-  `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood` — tests covering
-  CLI parsing, config validation, diagnostics and source locations, matching, signatures,
-  payload parsing, shell execution, telemetry environment settings, Quadlet naming/execution,
-  delivery deduplication, background execution, pending recovery strategies, concurrency
-  groups, graceful shutdown tracking/signals, config hot reload, and the HTTP handler through
-  in-memory calls.
+  `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood`,
+  `capture_tests.blood` — tests covering CLI parsing, config validation, diagnostics and source
+  locations, matching, signatures, payload parsing, shell execution, telemetry environment
+  settings, Quadlet naming/execution, delivery deduplication, background execution, pending
+  recovery strategies, capture storage/retention/status tracking, replay, concurrency groups,
+  graceful shutdown tracking/signals, config hot reload, and the HTTP handler through in-memory
+  calls.
 
 ## Notes and limits
 
@@ -1047,6 +1127,10 @@ traces (and renders them as Prometheus text at `GET /metrics`):
   `X-Gitea-Delivery`, GitLab UUID, `X-Request-UUID` for Bitbucket, ...), backed by a SQLite file
   beside the config; ids expire after 30 days and deliveries without an id are not tracked.
   Pending accepted deliveries live in the same file until executed or skipped on start.
+- Capture is off by default and stores full raw payloads only when
+  `server.capture.enabled: true`. Captured rows expire according to `server.capture.retention`
+  (default `P2W`); `hookd replay` executes from the saved payload with the current config and
+  does not change the capture's recorded status.
 - Commands sharing a `concurrency` group serialize on an in-process lock; a command waiting for
   its group occupies its background worker until the group is free, and the wait is not bounded
   by `timeout_secs`.

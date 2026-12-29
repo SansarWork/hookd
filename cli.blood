@@ -2,14 +2,15 @@ namespace hookd
 
 const VERSION: str = "0.1.0"
 
-const OPTION_CANDIDATES: [str; 16] = [
+const OPTION_CANDIDATES: [str; 17] = [
     "--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env",
-    "--event", "--action", "--repository", "--payload", "--delivery",
+    "--event", "--action", "--repository", "--payload", "--delivery", "--status",
     "--dry-run", "--force", "--help", "--version",
 ]
 
-const COMMAND_CANDIDATES: [str; 10] = [
-    "serve", "test", "simulate", "trigger", "list", "check", "validate", "init", "help", "version",
+const COMMAND_CANDIDATES: [str; 12] = [
+    "serve", "test", "simulate", "trigger", "list", "deliveries", "replay",
+    "check", "validate", "init", "help", "version",
 ]
 
 const HELP_BODY: str = r#" - run commands when GitHub webhook events arrive
@@ -18,13 +19,15 @@ USAGE:
   hookd <command> [options]
 
 COMMANDS:
-  serve     Listen for GitHub webhooks and run matching commands
-  test      Simulate an event locally and run matching commands
-  list      List configured commands and their event patterns
-  check     Validate the configuration file
-  init      Write an example hookd.yaml
-  help      Show this help
-  version   Print the version
+  serve      Listen for GitHub webhooks and run matching commands
+  test       Simulate an event locally and run matching commands
+  replay     Replay a captured real delivery from the delivery log
+  deliveries List captured real deliveries (optionally filtered by status)
+  list       List configured commands and their event patterns
+  check      Validate the configuration file
+  init       Write an example hookd.yaml
+  help       Show this help
+  version    Print the version
 
 GLOBAL OPTIONS:
   -c, --config PATH     Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
@@ -48,6 +51,19 @@ TEST OPTIONS:
   -p, --payload PATH    GitHub JSON payload file, or - for stdin
   --delivery ID         Delivery id (default local-test)
   --dry-run             Show matching commands without running them
+
+REPLAY OPTIONS:
+  --delivery ID         Captured provider delivery id or numeric capture id
+  --dry-run             Show matching commands without running them
+
+DELIVERIES OPTIONS:
+  --status STATUS       Filter by status: all (default), pending, running,
+                        success, failed, skipped or duplicate
+
+CAPTURE AND REPLAY:
+  Set server.capture.enabled: true to save accepted deliveries and their full
+  raw payloads in the delivery log. Old captures are pruned after
+  server.capture.retention (ISO 8601 duration, default P2W = two weeks).
 
 INIT OPTIONS:
   --force               Overwrite an existing config file
@@ -175,6 +191,7 @@ pub struct Options {
     pub repository: str = "",
     pub payload: str = "",
     pub delivery: str = "",
+    pub status: str = "",
     pub dry_run: bool = false,
     pub force: bool = false,
     pub help: bool = false,
@@ -523,6 +540,21 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--delivery", value: clean, position })
                 used
             },
+            "--status" => {
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "status", value_pos, label)?
+                let canonical: str = match canonical_capture_status_filter(clean) {
+                    .Some(status) => status,
+                    .None => fail cli_error_at(
+                        value_pos,
+                        label,
+                        issue(ErrorCode.CliInvalidValue, "invalid --status '${clean}': expected all, pending, running, success, failed, skipped or duplicate", "use --status failed (or all) to filter captured deliveries")),
+                }
+                opts.status = canonical.clone()
+                opts.arg_uses.push(ArgUse { name: "--status", value: canonical, position })
+                used
+            },
             _ => {
                 if flag.starts_with("-") && flag != "-" {
                     let hint: str = if flag.starts_with("--") {
@@ -583,6 +615,8 @@ pub fn run_cli(args: Vec<str>, default_user_mode: bool) -> u8 needs { std.sys.Ho
         },
         "serve" => cmd_serve(opts, default_user_mode),
         "test" | "simulate" | "trigger" => cmd_test(opts, default_user_mode),
+        "replay" => cmd_replay(opts, default_user_mode),
+        "deliveries" => cmd_deliveries(opts),
         "list" => cmd_list(opts, default_user_mode),
         "check" | "validate" => cmd_check(opts, default_user_mode),
         "init" => cmd_init(opts),

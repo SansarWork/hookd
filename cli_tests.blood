@@ -96,6 +96,18 @@ test "cli parses test options and aliases" {
     assert simulate.event == "issues.opened"
     assert simulate.action == "opened"
     assert simulate.repository == "my-org/group/repo"
+
+    let replay = parse_args(["replay", "--delivery", "d-1", "--dry-run"])?
+    assert replay.command == "replay"
+    assert replay.delivery == "d-1"
+    assert replay.dry_run
+
+    let deliveries = parse_args(["deliveries", "--status", "FAILED"])?
+    assert deliveries.command == "deliveries"
+    assert deliveries.status == "failed"
+
+    let all_deliveries = parse_args(["deliveries", "--status=all"])?
+    assert all_deliveries.status == ""
 }
 
 test "cli collects positionals and boolean flags" {
@@ -133,6 +145,8 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["test", "--event", " "]).contains("option '--event' requires a non-empty event name")
     assert cli_error(["--config", ""]).contains("option '--config' requires a non-empty path")
     assert cli_error(["--secret-env", " "]).contains("option '--secret-env' requires a non-empty variable name")
+    assert cli_error(["deliveries", "--status", "bogus"]).contains("invalid --status 'bogus'")
+    assert cli_error(["deliveries", "--status", " "]).contains("option '--status' requires a non-empty status")
 }
 
 test "cli validates port numbers" {

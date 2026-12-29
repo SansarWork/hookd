@@ -23,6 +23,9 @@ server:
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
   # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
   # pending_strategy: skip # accepted-but-unexecuted events on start: skip (default) or run
+  capture:
+    enabled: false         # save real deliveries for `hookd replay` and `hookd deliveries`
+    retention: P2W         # ISO 8601 duration; older captures are deleted (default: P2W)
 
 # Each top-level key other than `server` is a repository scope, named by the
 # repository's fully qualified name (owner/repo, or group/sub/repo). Commands
