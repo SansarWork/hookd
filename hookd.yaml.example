@@ -12,6 +12,7 @@ server:
   port: 8787
   path: /                  # root path; a trailing slash is optional
   # provider: auto         # auto (default), github, gitea, gitlab, bitbucket or generic
+  # log_format: text       # text (default) or json for structured delivery/result logs
   health:
     enabled: true          # opt out with false; health endpoints are enabled by default
     liveness: /healthz     # liveness probe path

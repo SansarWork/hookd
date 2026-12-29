@@ -16,6 +16,7 @@ test "cli defaults describe an empty invocation" {
     assert opts.host == ""
     assert opts.port is .None
     assert opts.path == ""
+    assert opts.log_format == ""
     assert opts.secret is .None
     assert opts.secret_env == ""
     assert opts.event == ""
@@ -115,6 +116,11 @@ test "cli accepts short aliases for every option" {
 
     let init = parse_args(["init", "-f"])?
     assert init.force
+
+    let json_logs = parse_args(["serve", "--log-format=JSON"])?
+    assert json_logs.log_format == "json"
+    assert arg_use_by_name(json_logs, "--log-format") is .Some(_)
+    assert parse_args(["serve", "--log-format", "text"])?.log_format == "text"
 }
 
 test "cli parses test, replay and deliveries options" {
@@ -219,6 +225,8 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["-V"]).contains("unknown option '-V'")
     assert cli_error(["serve", "--host", "  "]).contains("option '--host' requires a non-empty host")
     assert cli_error(["serve", "--path", "  "]).contains("option '--path' requires a non-empty path")
+    assert cli_error(["serve", "--log-format", "  "]).contains("option '--log-format' requires a non-empty log format")
+    assert cli_error(["serve", "--log-format", "xml"]).contains("invalid --log-format 'xml': expected text or json")
     assert cli_error(["test", "--event", " "]).contains("option '--event' requires a non-empty event name")
     assert cli_error(["--config", ""]).contains("option '--config' requires a non-empty path")
     assert cli_error(["--secret-env", " "]).contains("option '--secret-env' requires a non-empty variable name")
@@ -270,6 +278,7 @@ test "help prints a short command summary and per-command help" {
         assert serve_page.contains("-o, --provider")
         assert serve_page.contains("-s, --secret")
         assert serve_page.contains("-S, --secret-env")
+        assert serve_page.contains("--log-format")
         assert serve_page.contains("SIGHUP")
         assert !serve_page.contains("--dry-run")
 
@@ -328,6 +337,7 @@ test "init config showcases full capabilities with commented optional entries" {
     assert cfg.server.secret_env == "GITHUB_WEBHOOK_SECRET"
     assert !cfg.server.capture.enabled
     assert cfg.server.capture.retention == "P2W"
+    assert cfg.server.log_format == "text"
     assert cfg.repositories.len() == 1u64
     assert cfg.repositories[0].commands.len() == 2u64
     assert EXAMPLE_CONFIG.contains("# provider: auto")
@@ -342,6 +352,7 @@ test "init config showcases full capabilities with commented optional entries" {
     assert EXAMPLE_CONFIG.contains("# retry_after_secs:")
     assert EXAMPLE_CONFIG.contains("# drain_secs:")
     assert EXAMPLE_CONFIG.contains("# pending_strategy:")
+    assert EXAMPLE_CONFIG.contains("# log_format: text")
     assert EXAMPLE_CONFIG.contains("concurrency:")
     assert EXAMPLE_CONFIG.contains("package.package_type: [container, docker]")
     assert EXAMPLE_CONFIG.contains("cmd:")

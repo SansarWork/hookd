@@ -36,6 +36,8 @@ you configure for one or many events.
 - Passes event metadata to commands through `HOOKD_*` environment variables and writes the
   raw JSON payload to an owner-only temporary file (`0600` on POSIX) named by `HOOKD_PAYLOAD_PATH`.
 - Redacts configured webhook secrets as `[REDACTED]` from logged command output and errors.
+- Optionally emits structured JSON logs (`server.log_format: json` or `hookd serve --log-format json`),
+  one JSON object per line on standard error, for deliveries and command results.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
   optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
@@ -110,6 +112,7 @@ server:
   port: 8787
   path: /                  # root by default; trailing slash is optional
   provider: auto           # auto (default), github, gitea, gitlab, bitbucket or generic
+  # log_format: text       # text (default) or json for structured delivery/result logs
   health:                  # enabled by default; set enabled: false to opt out
     enabled: true
     liveness: /healthz     # liveness probe path
@@ -247,6 +250,7 @@ name (for example `octocat/hello-world` from GitHub/Gitea `repository.full_name`
 | `port` | `8787` | TCP port (`1..65535`). |
 | `path` | `/` | HTTP route that accepts `POST` deliveries. `/hooks` and `/hooks/` are treated as the same route; the root `/` accepts both `http://host:port` and `http://host:port/`. |
 | `provider` | `auto` | Provider profile: `auto` detects GitHub, Gitea, GitLab, Bitbucket, or generic from request headers. Setting `github`, `gitea`, `gitlab`, `bitbucket`, or `generic` forces that profile. Selects header names, signature/token verification, and payload field extraction (`repository`, `sender`, `action`, `ref`). |
+| `log_format` | `text` | Log output format on stderr: `text` for human-readable lines or `json` for one JSON object per line. A top-level `log_format` key is accepted as an alias; `--log-format` overrides both for `serve`. |
 | `health.enabled` | `true` | Health endpoints are enabled by default; set `false` to opt out and register no health routes (`404`). |
 | `health.liveness` | `/healthz` | Route path for the liveness probe (`GET`). |
 | `health.readiness` | `/readyz` | Route path for the readiness probe (`GET`). |
@@ -274,7 +278,7 @@ durable SQLite pending spool regardless of `queue_depth`. Setting `workers` abov
 worker limit makes `serve` exit with an error naming the limit.
 
 CLI flags override the matching `server` settings: `-H`/`--host`, `-P`/`--port`,
-`-w`/`--path`, `-o`/`--provider`, `-s`/`--secret`, `-S`/`--secret-env`.
+`-w`/`--path`, `-o`/`--provider`, `--log-format`, `-s`/`--secret`, `-S`/`--secret-env`.
 
 ### Command fields
 
@@ -712,8 +716,9 @@ separate `help`/`version` subcommands: use `-h`/`--help` and `-v`/`--version` di
 ### `serve` options
 
 `-H, --host HOST`, `-P, --port PORT`, `-w, --path PATH`, `-o, --provider NAME`,
-`-s, --secret SECRET`, `-S, --secret-env VAR`.
+`--log-format FORMAT`, `-s, --secret SECRET`, `-S, --secret-env VAR`.
 `--provider` accepts `auto` (default), `github`, `gitea`, `gitlab`, `bitbucket`, or `generic`.
+`--log-format` accepts `text` (default) or `json`.
 
 Startup logs list every loaded command with its repository scope and event patterns, and log
 any pending accepted deliveries found from a previous run with their strategy decisions. Each
@@ -721,6 +726,29 @@ accepted delivery replies `202` immediately; executed commands log status, durat
 trimmed stdout/stderr to standard error. Configured webhook secret values (`server.secret`,
 `server.secret_env`, `--secret`, or `--secret-env`) are replaced with `[REDACTED]` in logged
 command error/stdout/stderr text and in `hookd test`/`hookd replay` command reports.
+
+### Structured (JSON) logs
+
+Set `server.log_format: json` in the config (or a top-level `log_format: json`) or pass
+`hookd serve --log-format json` to emit one JSON object per line on standard error instead of
+the default text lines. `--log-format` wins over config and survives `SIGHUP` reloads.
+
+- Delivery records have `"type":"delivery"` with `status` (`accepted`, `duplicate`, `rejected`,
+  `error`, `pending`, or `skipped`), `event`, `event_name`, `action`, `delivery`, `repository`,
+  `sender`, `ref`, `provider`, `message`, `level`, and where applicable `http_status`,
+  `pending_id` and `capture_id`.
+- Command results have `"type":"command_result"` with `name` (also `command`), `ok`, `status`,
+  `timed_out`, `elapsed_ms`, trimmed `stdout` and `stderr`, `error`, `message`, `level`, and the
+  event metadata (`event`, `event_name`, `action`, `delivery`, `repository`, `sender`, `ref`,
+  `provider`).
+- Server lifecycle, pending recovery, reload, shutdown and error records use `"type"` values
+  such as `server_start`, `command_loaded`, `pending`, `reload`, `shutdown`, `server_stop` and
+  `error`, with `level` and `message` plus structured context fields.
+- Configured webhook secrets are redacted as `[REDACTED]` in JSON fields too.
+
+```sh
+./hookd serve --log-format json 2>&1 | jq -c 'select(.type == "command_result")'
+```
 
 ### `test` options
 
@@ -982,7 +1010,7 @@ re-validating it through the normal parser, host checks and existing `HOOKD-*` d
   workers take a complete config snapshot per request/job, so commands, secrets, provider,
   `server.path`, `health.enabled`, `health.liveness`, `health.readiness`, `metrics.enabled`,
   `metrics.endpoint`, `cwd`, timeouts, `pending_strategy`, `capture.enabled`,
-  `capture.retention` and concurrency groups apply without dropping the listener or closing
+  `capture.retention`, `log_format` and concurrency groups apply without dropping the listener or closing
   existing connections. The server logs
   `hookd: reloaded configuration from '<path>' (N command(s) in M repository scope(s), generation G)`.
 - Routes are recompiled on the next server turn, so a changed `server.path`, health endpoint or
@@ -1179,6 +1207,8 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   model/export through `otel.http.Exporter`.
 - `webhook.blood` — provider-compatible signature verification/payload wrappers, environment snapshot helpers,
   `Runner` service and shell layer, and temp payload file handling.
+- `logs.blood` — text/JSON log format selection, structured delivery/command-result/server records,
+  and JSON-safe diagnostic emission.
 - `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
   system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
@@ -1193,12 +1223,13 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
   `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood`,
-  `capture_tests.blood` — tests covering CLI parsing, `init` output, bash/zsh/fish completion
+  `capture_tests.blood`, `logs_tests.blood` — tests covering CLI parsing, `init` output, bash/zsh/fish completion
   scripts, config validation, diagnostics and source locations, matching, signatures, payload
   parsing, shell execution, telemetry environment settings, Quadlet naming/execution, delivery
   deduplication, background execution, pending recovery strategies, capture
   storage/retention/status tracking, replay, concurrency groups, graceful shutdown
-  tracking/signals, config hot reload, and the HTTP handler through in-memory calls.
+  tracking/signals, config hot reload, structured JSON logs, and the HTTP handler through
+  in-memory calls.
 
 ## Notes and limits
 

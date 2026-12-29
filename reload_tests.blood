@@ -154,7 +154,7 @@ octocat/demo:
 "#)?
         provide { std.sys.Env.Test } {
             let opts = parse_args([
-                "serve", "--config", path.clone(), "--path", "/override", "--secret-env", "HOOKD_TEST_SECRET",
+                "serve", "--config", path.clone(), "--path", "/override", "--log-format", "json", "--secret-env", "HOOKD_TEST_SECRET",
             ])?
             std.sys.Env.Test.set("HOOKD_TEST_SECRET", "env-secret")
             let settings: ReloadSettings = ReloadSettings {
@@ -164,6 +164,7 @@ octocat/demo:
             }
             let initial: Config = load_serve_config_at(path, opts, true)?
             assert initial.server.path == "/override"
+            assert initial.server.log_format == "json"
             assert initial.server.secret == "env-secret"
             provide { ActiveConfig.Live(move initial) } {
                 std.sys.write_text(path, r#"

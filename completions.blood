@@ -19,7 +19,7 @@ _hookd_complete() {
     while [ "$i" -lt "$COMP_CWORD" ]; do
         word="${COMP_WORDS[$i]}"
         case "$word" in
-            -c|--config|-H|--host|-P|--port|-w|--path|-o|--provider|-s|--secret|-S|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|-d|--delivery|-t|--status)
+            -c|--config|-H|--host|-P|--port|-w|--path|-o|--provider|--log-format|-s|--secret|-S|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|-d|--delivery|-t|--status)
                 i=$((i + 2))
                 continue
                 ;;
@@ -41,6 +41,10 @@ _hookd_complete() {
             ;;
         -o|--provider)
             COMPREPLY=( $(compgen -W "auto github gitea gitlab bitbucket generic" -- "$cur") )
+            return 0
+            ;;
+        --log-format)
+            COMPREPLY=( $(compgen -W "text json" -- "$cur") )
             return 0
             ;;
         -t|--status)
@@ -71,7 +75,7 @@ _hookd_complete() {
 
     case "$cmd" in
         serve)
-            opts="-c --config -h --help -H --host -P --port -w --path -o --provider -s --secret -S --secret-env"
+            opts="-c --config -h --help -H --host -P --port -w --path -o --provider --log-format -s --secret -S --secret-env"
             ;;
         test)
             opts="-c --config -h --help -e --event -a --action -r --repository -p --payload -d --delivery -n --dry-run"
@@ -151,6 +155,7 @@ _hookd() {
             '(-P --port)'{-P,--port}'[Bind port]:port:' \
             '(-w --path)'{-w,--path}'[Webhook route path]:path:' \
             '(-o --provider)'{-o,--provider}'[Webhook provider]:provider:(auto github gitea gitlab bitbucket generic)' \
+            '(--log-format)--log-format[Log format]:format:(text json)' \
             '(-s --secret)'{-s,--secret}'[Webhook secret]:secret:' \
             '(-S --secret-env)'{-S,--secret-env}'[Secret environment variable]:variable:'
           ;;
@@ -223,6 +228,7 @@ complete -c hookd -n "__fish_seen_subcommand_from serve" -s H -l host -r -d "Bin
 complete -c hookd -n "__fish_seen_subcommand_from serve" -s P -l port -r -d "Bind port"
 complete -c hookd -n "__fish_seen_subcommand_from serve" -s w -l path -r -d "Webhook route path"
 complete -c hookd -n "__fish_seen_subcommand_from serve" -s o -l provider -x -a "auto github gitea gitlab bitbucket generic" -d "Webhook provider"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l log-format -x -a "text json" -d "Log format"
 complete -c hookd -n "__fish_seen_subcommand_from serve" -s s -l secret -r -d "Webhook secret"
 complete -c hookd -n "__fish_seen_subcommand_from serve" -s S -l secret-env -r -d "Secret environment variable"
 

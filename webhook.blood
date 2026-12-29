@@ -101,6 +101,54 @@ pub fn log_result_redacted(vars: EventVars, res: CommandResult, secrets: [str]) 
     }
 }
 
+/// Logs one command result using `format` (`text` or `json`) and redacting secret values.
+pub fn log_result_with_format(
+    vars: EventVars, res: CommandResult, secrets: [str], format: str,
+) needs { std.sys.Stdio } {
+    if !is_json_log_format(format) {
+        log_result_redacted(vars, res, secrets)
+        return
+    }
+    let name: str = redact_secrets(res.name, secrets)
+    let status: str = redact_secrets(res.status, secrets)
+    let event: str = redact_secrets(vars.event, secrets)
+    let event_name: str = redact_secrets(vars.event_name, secrets)
+    let action: str = redact_secrets(vars.action, secrets)
+    let delivery: str = redact_secrets(vars.delivery, secrets)
+    let repository: str = redact_secrets(vars.repository, secrets)
+    let sender: str = redact_secrets(vars.sender, secrets)
+    let ref: str = redact_secrets(vars.ref, secrets)
+    let provider: str = redact_secrets(vars.provider, secrets)
+    let message: str = redact_secrets(res.message, secrets)
+    let out_text: str = redact_secrets(res.stdout.trim(), secrets)
+    let err_text: str = redact_secrets(res.stderr.trim(), secrets)
+    let marker: str = if res.ok { "[ok]" } else { "[failed]" }
+    let headline: str = "$marker $name ($status, ${res.elapsed_ms} ms) event=$event delivery=$delivery"
+    let record: JsonCommandResultLog = JsonCommandResultLog {
+        kind: "command_result",
+        level: if res.ok { "info" } else { "error" },
+        message: headline,
+        name: name.clone(),
+        command: name,
+        ok: res.ok,
+        status,
+        timed_out: res.timed_out,
+        elapsed_ms: res.elapsed_ms,
+        stdout: out_text,
+        stderr: err_text,
+        error: message,
+        event,
+        event_name,
+        action,
+        delivery,
+        repository,
+        sender,
+        ref,
+        provider,
+    }
+    std.sys.Stdio.eprintln(std.json.encode(record))
+}
+
 /// Runs the configured commands that match an event.
 pub service Runner {
     fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult>

@@ -37,6 +37,7 @@ server:
   host: 0.0.0.0
   port: 9000
   path: /hooks/
+  log_format: JSON
   secret: abc
   cwd: /tmp/work
   timeout_secs: 15
@@ -57,6 +58,7 @@ octocat/demo:
     assert cfg.server.host == "0.0.0.0"
     assert cfg.server.port == 9000
     assert cfg.server.path == "/hooks"
+    assert cfg.server.log_format == "json"
     assert cfg.server.secret == "abc"
     assert cfg.server.secret_env == ""
     assert cfg.server.cwd == "/tmp/work"
@@ -132,6 +134,7 @@ octocat/demo:
     assert cfg.server.retry_after_secs == 1
     assert cfg.server.drain_secs == 30
     assert cfg.server.pending_strategy == "skip"
+    assert cfg.server.log_format == "text"
     assert !cfg.server.capture.enabled
     assert cfg.server.capture.retention == "P2W"
     assert cfg.repositories[0].commands.len() == 1
@@ -229,6 +232,19 @@ test "config reports useful YAML errors" {
 
     let bad_pending = config_error_of("server:\n  pending_strategy: maybe\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert bad_pending.contains("'pending_strategy' in server must be 'skip' or 'run'")
+    let bad_log_format = config_error_of("server:\n  log_format: xml\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
+    assert bad_log_format.contains("'log_format' in server must be 'text' or 'json'")
+    let empty_log_format = config_error_of("server:\n  log_format: '  '\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
+    assert empty_log_format.contains("'log_format' in server must not be empty")
+    let top_level_log_format = parse_config(r#"
+log_format: json
+octocat/demo:
+  - sh: x
+    events: ['*']
+"#)?
+    assert top_level_log_format.server.log_format == "json"
+    assert config_error_of("log_format: xml\noctocat/demo:\n  - sh: x\n    events: ['*']\n").contains("'log_format' in config must be 'text' or 'json'")
+    assert config_error_of("log_format: 5\noctocat/demo:\n  - sh: x\n    events: ['*']\n").contains("'log_format' in config must be 'text' or 'json'")
 
     let bad_command_pending = config_error_of("octocat/demo:\n  - name: deploy\n    sh: x\n    events: ['*']\n    pending_strategy: maybe\n")
     assert bad_command_pending.contains("'pending_strategy' in command 'deploy' must be 'inherit', 'skip' or 'run'")

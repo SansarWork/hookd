@@ -14,6 +14,7 @@ server:
   port: 8787
   path: /                  # root path; a trailing slash is optional
   # provider: auto         # auto (default), github, gitea, gitlab, bitbucket or generic
+  # log_format: text       # text (default) or json for structured delivery/result logs
   health:
     enabled: true          # opt out with false; health endpoints are enabled by default
     liveness: /healthz     # liveness probe path
@@ -215,7 +216,7 @@ priv fn has_serve_options(opts: Options) -> bool {
 }
 
 priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
-    reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env"])?
+    reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--provider", "--log-format", "--secret", "--secret-env"])?
     let path: str = config_path(opts.config)
     load_serve_config_at(path, opts, default_user_mode)?
 }
@@ -223,11 +224,12 @@ priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config n
 /// Runs the `serve` subcommand.
 pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
     let config_file: str = config_path(opts.config)
+    let requested_format: str = canonical_log_format(opts.log_format) ?? DEFAULT_LOG_FORMAT.clone()
     let cfg: Config = try {
         prepare_serve_config(opts, default_user_mode)?
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
-            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            log_config_diagnostic(requested_format, ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             return 1u8
         },
     }
@@ -240,7 +242,7 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
             hint: "check that the directory next to the config is writable, and that an existing delivery log is a valid SQLite file",
             file: log_path.clone(),
         }
-        say_diagnostic(err)
+        log_config_diagnostic(cfg.server.log_format, err)
         return 1u8
     }
     let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
@@ -284,6 +286,9 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         say("server: $addr\n")
         if cfg.server.provider != DEFAULT_PROVIDER {
             say("provider: ${cfg.server.provider}\n")
+        }
+        if cfg.server.log_format != DEFAULT_LOG_FORMAT {
+            say("log format: ${cfg.server.log_format}\n")
         }
         let configured_healthz: str = effective_healthz_endpoint(cfg.server)
         let configured_readyz: str = effective_readyz_endpoint(cfg.server)

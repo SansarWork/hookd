@@ -34,44 +34,97 @@ pub fn signal_name(signal: std.sys.Signal) -> str {
     }
 }
 
-/// Tracks shutdown drain counts and logs them to stderr.
+priv fn shutdown_signal_log(
+    state: std.sync.Shared<std.sync.Mutex<ShutdownState>>, format: str, signal: str, in_flight: u64, drain_secs: u64,
+) needs { std.sys.Stdio } {
+    let outcome: (str, bool) = std.sync.Shared.with_mutex<ShutdownState, (str, bool)>(state, |mut st: ShutdownState| -> (str, bool) {
+        if st.triggered {
+            return ("$signal received while already draining", true)
+        }
+        st.triggered = true
+        st.signal = signal.clone()
+        st.in_flight = in_flight
+        st.drain_secs = drain_secs
+        st.finished_before = st.finished_total
+        ("$signal received; draining $in_flight in-flight delivery(ies) (timeout ${drain_secs}s)", false)
+    })
+    let (message, repeated) = outcome
+    let record: JsonMessageLog = JsonMessageLog {
+        kind: "shutdown",
+        level: if repeated { "warn" } else { "info" },
+        message: message.clone(),
+        status: if repeated { "already_draining" } else { "draining" },
+        signal: signal.clone(),
+        in_flight: Option.Some(in_flight),
+        drain_secs: Option.Some(drain_secs),
+    }
+    emit_message_log(format, record, "hookd: $message")
+}
+
+priv fn shutdown_finish_log(
+    state: std.sync.Shared<std.sync.Mutex<ShutdownState>>, format: str,
+) needs { std.sys.Stdio } {
+    let outcome: (str, u64, u64) = std.sync.Shared.with_mutex<ShutdownState, (str, u64, u64)>(state, |mut st: ShutdownState| -> (str, u64, u64) {
+        if !st.triggered {
+            return ("", 0u64, 0u64)
+        }
+        let finished: u64 = st.finished_total.saturating_sub(st.finished_before)
+        let pending: u64 = st.in_flight.saturating_sub(finished)
+        st.triggered = false
+        ("drain complete: $finished delivery(ies) drained, $pending left pending", finished, pending)
+    })
+    let (message, drained, pending) = outcome
+    if message.len() == 0u64 {
+        return
+    }
+    let record: JsonMessageLog = JsonMessageLog {
+        kind: "shutdown",
+        level: "info",
+        message: message.clone(),
+        status: "drained",
+        drained: Option.Some(drained),
+        pending: Option.Some(pending),
+    }
+    emit_message_log(format, record, "hookd: $message")
+}
+
+priv fn shutdown_mark_finished(state: std.sync.Shared<std.sync.Mutex<ShutdownState>>) {
+    std.sync.Shared.with_mutex<ShutdownState, ()>(state, |mut st: ShutdownState| {
+        st.finished_total = st.finished_total.saturating_add(1u64)
+    })
+}
+
+/// Tracks shutdown drain counts and logs them to stderr in the default text format.
 pub layer ShutdownTracker.Live: ShutdownTracker needs { std.sys.Stdio } {
     let state: std.sync.Shared<std.sync.Mutex<ShutdownState>> = shutdown_state_new()
 
     fn signal_received(signal: str, in_flight: u64, drain_secs: u64) {
-        let message: str = std.sync.Shared.with_mutex<ShutdownState, str>(state, |mut st: ShutdownState| -> str {
-            if st.triggered {
-                return "hookd: $signal received while already draining"
-            }
-            st.triggered = true
-            st.signal = signal.clone()
-            st.in_flight = in_flight
-            st.drain_secs = drain_secs
-            st.finished_before = st.finished_total
-            "hookd: $signal received; draining $in_flight in-flight delivery(ies) (timeout ${drain_secs}s)"
-        })
-        std.sys.Stdio.eprintln(message)
+        shutdown_signal_log(state, LOG_FORMAT_TEXT, signal, in_flight, drain_secs)
     }
 
     fn delivery_finished() {
-        std.sync.Shared.with_mutex<ShutdownState, ()>(state, |mut st: ShutdownState| {
-            st.finished_total = st.finished_total.saturating_add(1u64)
-        })
+        shutdown_mark_finished(state)
     }
 
     fn finish() {
-        let message: str = std.sync.Shared.with_mutex<ShutdownState, str>(state, |mut st: ShutdownState| -> str {
-            if !st.triggered {
-                return ""
-            }
-            let finished: u64 = st.finished_total.saturating_sub(st.finished_before)
-            let pending: u64 = st.in_flight.saturating_sub(finished)
-            st.triggered = false
-            "hookd: drain complete: $finished delivery(ies) drained, $pending left pending"
-        })
-        if message.len() > 0u64 {
-            std.sys.Stdio.eprintln(message)
-        }
+        shutdown_finish_log(state, LOG_FORMAT_TEXT)
+    }
+}
+
+/// Tracks shutdown drain counts and logs them in `format` (`text` or `json`).
+pub layer ShutdownTracker.Formatted(format: str): ShutdownTracker needs { std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<ShutdownState>> = shutdown_state_new()
+
+    fn signal_received(signal: str, in_flight: u64, drain_secs: u64) {
+        shutdown_signal_log(state, format, signal, in_flight, drain_secs)
+    }
+
+    fn delivery_finished() {
+        shutdown_mark_finished(state)
+    }
+
+    fn finish() {
+        shutdown_finish_log(state, format)
     }
 }
 

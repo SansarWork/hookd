@@ -160,10 +160,16 @@ priv fn command_kind(cmd: CommandConfig) -> str {
 /// (`skip` default, or `run`). Selected pending jobs are queued and their rows stay until done;
 /// skipped rows are removed immediately.
 pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExecutor, std.sys.Stdio } {
+    let format: str = cfg.server.log_format.clone()
     let items: Vec<PendingDelivery> = match DeliveryLog.list_pending() {
         .Loaded { items } => items,
         .Failed { message } => {
-            std.sys.Stdio.eprintln("hookd: cannot read pending deliveries: $message")
+            let text: str = "cannot read pending deliveries: $message"
+            emit_message_log(
+                format,
+                JsonMessageLog { kind: "error", level: "error", message: text.clone() },
+                "hookd: $text",
+            )
             return
         },
     }
@@ -174,7 +180,28 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
         } else {
             "pending #${item.id}"
         }
-        std.sys.Stdio.eprintln("hookd: pending accepted $label event=${vars.event} repository=${vars.repository} (id=${item.id})")
+        let accepted_message: str = "pending accepted $label event=${vars.event} repository=${vars.repository} (id=${item.id})"
+        let capture_ref: Option<u64> = if item.capture_id > 0u64 { Option.Some(item.capture_id) } else { Option.None }
+        emit_message_log(
+            format,
+            JsonMessageLog {
+                kind: "delivery",
+                level: "info",
+                message: accepted_message.clone(),
+                status: "pending",
+                event: vars.event.clone(),
+                event_name: vars.event_name.clone(),
+                action: vars.action.clone(),
+                delivery: vars.delivery.clone(),
+                repository: vars.repository.clone(),
+                sender: vars.sender.clone(),
+                ref: vars.ref.clone(),
+                provider: vars.provider.clone(),
+                pending_id: Option.Some(item.id),
+                capture_id: capture_ref,
+            },
+            "hookd: $accepted_message",
+        )
         let matched: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
             repository: vars.repository.clone(),
             event_name: vars.event_name.clone(),
@@ -183,67 +210,163 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
             provider: vars.provider.clone(),
         })
         if matched.len() == 0u64 {
-            std.sys.Stdio.eprintln("hookd:   no matching commands; ignored")
+            let ignored_message: str = "no matching commands; ignored"
+            emit_message_log(
+                format,
+                JsonMessageLog {
+                    kind: "delivery",
+                    level: "info",
+                    message: ignored_message.clone(),
+                    status: "skipped",
+                    event: vars.event.clone(),
+                    delivery: vars.delivery.clone(),
+                    repository: vars.repository.clone(),
+                    pending_id: Option.Some(item.id),
+                },
+                "hookd:   $ignored_message",
+            )
             match DeliveryLog.delete_pending(item.id) {
                 .Done => {
-                    finish_capture(item.capture_id, CAPTURE_STATUS_SKIPPED, "no matching commands")
+                    finish_capture(item.capture_id, CAPTURE_STATUS_SKIPPED, "no matching commands", format)
                 },
-                .Failed { message } => std.sys.Stdio.eprintln("hookd:   could not remove pending event #${item.id}: $message"),
+                .Failed { message } => {
+                    let error_text: str = "could not remove pending event #${item.id}: $message"
+                    emit_message_log(
+                        format,
+                        JsonMessageLog {
+                            kind: "error",
+                            level: "error",
+                            message: error_text.clone(),
+                            delivery: vars.delivery.clone(),
+                            repository: vars.repository.clone(),
+                            pending_id: Option.Some(item.id),
+                        },
+                        "hookd:   $error_text",
+                    )
+                },
             }
         } else {
             let run_any: bool = false
             for cmd in matched {
                 let strategy: str = effective_pending_strategy(cmd, cfg.server)
                 let verb: str = if strategy == "run" { "run" } else { "ignored" }
-                std.sys.Stdio.eprintln("hookd:   pending ${command_kind(cmd)} '${cmd.name}' -> $verb (pending_strategy=$strategy)")
+                let decision: str = "pending ${command_kind(cmd)} '${cmd.name}' -> $verb (pending_strategy=$strategy)"
+                emit_message_log(
+                    format,
+                    JsonMessageLog {
+                        kind: "pending",
+                        level: "info",
+                        message: decision.clone(),
+                        status: verb,
+                        command: cmd.name.clone(),
+                        command_kind: command_kind(cmd),
+                        strategy: strategy.clone(),
+                        event: vars.event.clone(),
+                        delivery: vars.delivery.clone(),
+                        repository: vars.repository.clone(),
+                        pending_id: Option.Some(item.id),
+                    },
+                    "hookd:   $decision",
+                )
                 if strategy == "run" {
                     run_any = true
                 }
             }
             if run_any {
                 if !DeliveryExecutor.submit(item.id, true) {
-                    std.sys.Stdio.eprintln("hookd:   could not queue pending event #${item.id}")
+                    let queue_error: str = "could not queue pending event #${item.id}"
+                    emit_message_log(
+                        format,
+                        JsonMessageLog {
+                            kind: "error",
+                            level: "error",
+                            message: queue_error.clone(),
+                            delivery: vars.delivery.clone(),
+                            repository: vars.repository.clone(),
+                            pending_id: Option.Some(item.id),
+                        },
+                        "hookd:   $queue_error",
+                    )
                 }
             } else {
                 match DeliveryLog.delete_pending(item.id) {
                     .Done => {
-                        finish_capture(item.capture_id, CAPTURE_STATUS_SKIPPED, "pending strategy skipped")
+                        finish_capture(item.capture_id, CAPTURE_STATUS_SKIPPED, "pending strategy skipped", format)
                     },
-                    .Failed { message } => std.sys.Stdio.eprintln("hookd:   could not remove pending event #${item.id}: $message"),
+                    .Failed { message } => {
+                        let error_text: str = "could not remove pending event #${item.id}: $message"
+                        emit_message_log(
+                            format,
+                            JsonMessageLog {
+                                kind: "error",
+                                level: "error",
+                                message: error_text.clone(),
+                                delivery: vars.delivery.clone(),
+                                repository: vars.repository.clone(),
+                                pending_id: Option.Some(item.id),
+                            },
+                            "hookd:   $error_text",
+                        )
+                    },
                 }
             }
         }
     }
 }
 
-priv fn finish_capture(capture_id: u64, status: str, detail: str) needs { DeliveryLog, std.sys.Stdio } {
+priv fn finish_capture(capture_id: u64, status: str, detail: str, format: str) needs { DeliveryLog, std.sys.Stdio } {
     if capture_id == 0u64 {
         return
     }
     match DeliveryLog.finish_capture(capture_id, status, detail) {
         .Done => {},
         .Missing => {},
-        .Failed { message } => std.sys.Stdio.eprintln("hookd: could not update captured delivery #$capture_id: $message"),
+        .Failed { message } => {
+            let text: str = "could not update captured delivery #$capture_id: $message"
+            emit_message_log(
+                format,
+                JsonMessageLog {
+                    kind: "error",
+                    level: "error",
+                    message: text.clone(),
+                    capture_id: Option.Some(capture_id),
+                },
+                "hookd: $text",
+            )
+        },
     }
 }
 
-priv fn start_capture(capture_id: u64) needs { DeliveryLog, std.sys.Stdio } {
+priv fn start_capture(capture_id: u64, format: str) needs { DeliveryLog, std.sys.Stdio } {
     if capture_id == 0u64 {
         return
     }
     match DeliveryLog.start_capture(capture_id) {
         .Done => {},
         .Missing => {},
-        .Failed { message } => std.sys.Stdio.eprintln("hookd: could not mark captured delivery #$capture_id running: $message"),
+        .Failed { message } => {
+            let text: str = "could not mark captured delivery #$capture_id running: $message"
+            emit_message_log(
+                format,
+                JsonMessageLog {
+                    kind: "error",
+                    level: "error",
+                    message: text.clone(),
+                    capture_id: Option.Some(capture_id),
+                },
+                "hookd: $text",
+            )
+        },
     }
 }
 
 /// Executes one dequeued delivery and removes its pending row once all selected commands finish.
 pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, default_user_mode: bool, job: ExecJob) needs { DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let format: str = cfg.server.log_format.clone()
     match DeliveryLog.load_pending(job.id) {
         .Found { item } => {
             let vars: EventVars = vars_for_pending(cfg, item)
-            start_capture(item.capture_id)
+            start_capture(item.capture_id, format)
             let trace: TraceSession = Telemetry.begin_commands()
             let secrets: Vec<str> = secret_values(cfg.server, env_map)
             let local_env: std.sys.EnvMap = env_map.clone()
@@ -279,13 +402,25 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
             Telemetry.counts(mut trace, total, succeeded, failed)
             for res in results {
                 Telemetry.command(mut trace, res)
-                log_result_redacted(vars, res, secrets.view_of())
+                log_result_with_format(vars, res, secrets.view_of(), format)
             }
             Telemetry.flush()
-            finish_capture(item.capture_id, final_status, detail)
+            finish_capture(item.capture_id, final_status, detail, format)
             match DeliveryLog.delete_pending(job.id) {
                 .Done => {},
-                .Failed { message } => std.sys.Stdio.eprintln("hookd: could not remove completed delivery #${job.id}: $message"),
+                .Failed { message } => {
+                    let text: str = "could not remove completed delivery #${job.id}: $message"
+                    emit_message_log(
+                        format,
+                        JsonMessageLog {
+                            kind: "error",
+                            level: "error",
+                            message: text.clone(),
+                            pending_id: Option.Some(job.id),
+                        },
+                        "hookd: $text",
+                    )
+                },
             }
             ShutdownTracker.delivery_finished()
         },
@@ -293,7 +428,17 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
             ShutdownTracker.delivery_finished()
         },
         .Failed { message } => {
-            std.sys.Stdio.eprintln("hookd: could not load pending delivery #${job.id}: $message")
+            let text: str = "could not load pending delivery #${job.id}: $message"
+            emit_message_log(
+                format,
+                JsonMessageLog {
+                    kind: "error",
+                    level: "error",
+                    message: text.clone(),
+                    pending_id: Option.Some(job.id),
+                },
+                "hookd: $text",
+            )
         },
     }
 }

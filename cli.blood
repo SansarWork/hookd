@@ -2,10 +2,10 @@ namespace hookd
 
 const VERSION: str = "0.1.0"
 
-const OPTION_CANDIDATES: [str; 17] = [
+const OPTION_CANDIDATES: [str; 18] = [
     "--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env",
-    "--event", "--action", "--repository", "--payload", "--delivery", "--status",
-    "--dry-run", "--force", "--help", "--version",
+    "--log-format", "--event", "--action", "--repository", "--payload", "--delivery",
+    "--status", "--dry-run", "--force", "--help", "--version",
 ]
 
 const COMMAND_CANDIDATES: [str; 8] = [
@@ -50,11 +50,13 @@ OPTIONS:
   -o, --provider NAME   Webhook provider: auto (default), github, gitea, gitlab, bitbucket or generic
   -s, --secret SECRET   Webhook secret (overrides config)
   -S, --secret-env VAR  Read the webhook secret from environment variable VAR
+  --log-format FORMAT   Log format: text (default) or json for structured logs
   -h, --help            Show this help
 
 SIGHUP reloads the config file without dropping the listener.
 Configured webhook secrets are redacted from logs and command output.
 Capture is controlled by server.capture.enabled and server.capture.retention.
+Log format is controlled by server.log_format or --log-format.
 "#
 
 const TEST_HELP: str = r#" - simulate an event locally and run matching commands
@@ -189,6 +191,7 @@ pub struct Options {
     pub port: Option<u16> = Option.None,
     pub path: str = "",
     pub provider: str = "",
+    pub log_format: str = "",
     pub secret: Option<str> = Option.None,
     pub secret_env: str = "",
     pub event: str = "",
@@ -506,6 +509,21 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 }
                 opts.provider = canonical.clone()
                 opts.arg_uses.push(ArgUse { name: "--provider", value: canonical, position })
+                used
+            },
+            "--log-format" => {
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "log format", value_pos, label)?
+                let canonical: str = match canonical_log_format(clean) {
+                    .Some(name) => name,
+                    .None => fail cli_error_at(
+                        value_pos,
+                        label,
+                        issue(ErrorCode.CliInvalidValue, "invalid --log-format '${clean}': expected text or json", "use --log-format text (default) or --log-format json for structured logs")),
+                }
+                opts.log_format = canonical.clone()
+                opts.arg_uses.push(ArgUse { name: "--log-format", value: canonical, position })
                 used
             },
             "-s" | "--secret" => {

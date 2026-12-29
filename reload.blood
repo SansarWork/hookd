@@ -85,6 +85,9 @@ pub fn apply_serve_options(move cfg: Config, opts: Options) -> Config needs { st
     if opts.provider.len() > 0u64 {
         cfg.server.provider = canonical_provider_setting(opts.provider) ?? DEFAULT_PROVIDER
     }
+    if opts.log_format.len() > 0u64 {
+        cfg.server.log_format = canonical_log_format(opts.log_format) ?? DEFAULT_LOG_FORMAT.clone()
+    }
     if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
         let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
         let env_use: Option<ArgUse> = arg_use_by_name(opts, "--secret-env")
@@ -126,36 +129,78 @@ pub fn load_serve_config_at(
 /// Re-reads and validates a config file, then atomically swaps the active configuration.
 /// Validation failures log the standard `HOOKD-*` diagnostic and keep the previous config.
 pub fn reload_active_config(settings: ReloadSettings) -> bool needs { ActiveConfig, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let previous_format: str = ActiveConfig.current().server.log_format.clone()
     let next: Config = try {
         load_serve_config_at(settings.config_file, settings.opts, settings.default_user_mode)?
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
-            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
-            std.sys.Stdio.eprintln("hookd: config reload failed; keeping the previous configuration")
+            log_config_diagnostic(previous_format, ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            let failed: str = "config reload failed; keeping the previous configuration"
+            emit_message_log(
+                previous_format,
+                JsonMessageLog { kind: "reload", level: "error", message: failed.clone() },
+                "hookd: $failed",
+            )
             return false
         },
     }
     if route_config_error(next) is .Some(err) {
-        say_diagnostic(err)
-        std.sys.Stdio.eprintln("hookd: config reload failed; keeping the previous configuration")
+        log_config_diagnostic(previous_format, err)
+        let failed: str = "config reload failed; keeping the previous configuration"
+        emit_message_log(
+            previous_format,
+            JsonMessageLog { kind: "reload", level: "error", message: failed.clone() },
+            "hookd: $failed",
+        )
         return false
     }
     let previous: Config = ActiveConfig.current()
+    let format: str = next.server.log_format.clone()
     if previous.server.host != next.server.host || previous.server.port != next.server.port {
-        std.sys.Stdio.eprintln("hookd: listener stays on ${previous.server.host}:${previous.server.port}; restart hookd to apply server.host or server.port changes")
+        let message: str = "listener stays on ${previous.server.host}:${previous.server.port}; restart hookd to apply server.host or server.port changes"
+        emit_message_log(
+            format,
+            JsonMessageLog {
+                kind: "reload",
+                level: "warn",
+                message: message.clone(),
+                host: previous.server.host.clone(),
+                port: Option.Some(previous.server.port),
+                path: previous.server.path.clone(),
+            },
+            "hookd: $message",
+        )
     }
     if previous.server.workers != next.server.workers
         || previous.server.queue_depth != next.server.queue_depth
         || previous.server.retry_after_secs != next.server.retry_after_secs
         || previous.server.drain_secs != next.server.drain_secs
         || previous.server.max_body_bytes != next.server.max_body_bytes {
-        std.sys.Stdio.eprintln("hookd: server workers, queue_depth, retry_after_secs, drain_secs and max_body_bytes changes require a restart")
+        let message: str = "server workers, queue_depth, retry_after_secs, drain_secs and max_body_bytes changes require a restart"
+        emit_message_log(
+            format,
+            JsonMessageLog { kind: "reload", level: "warn", message: message.clone() },
+            "hookd: $message",
+        )
     }
     let commands: u64 = command_count(next)
     let repositories: u64 = next.repositories.len()
     ActiveConfig.replace(move next)
     let generation: u64 = ActiveConfig.generation()
-    std.sys.Stdio.eprintln("hookd: reloaded configuration from '${settings.config_file}' ($commands command(s) in $repositories repository scope(s), generation $generation)")
+    let message: str = "reloaded configuration from '${settings.config_file}' ($commands command(s) in $repositories repository scope(s), generation $generation)"
+    emit_message_log(
+        format,
+        JsonMessageLog {
+            kind: "reload",
+            level: "info",
+            message: message.clone(),
+            path: settings.config_file.clone(),
+            commands: Option.Some(commands),
+            repositories: Option.Some(repositories),
+            generation: Option.Some(generation),
+        },
+        "hookd: $message",
+    )
     true
 }
 

@@ -95,18 +95,22 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         traceparent,
         tracestate,
     })
+    let log_format: str = cfg.server.log_format.clone()
+    let secret: str = cfg.server.secret.clone()
     let provider: Provider = provider_for_request(cfg.server, req)
     let header_event: str = Provider.event_header_value(provider, req)
     if header_event.len() == 0u64 && !Provider.accepts_payload_event(provider) {
         let header_name: str = Provider.event_header(provider)
         let message: str = "missing $header_name header"
+        let delivery: str = Provider.delivery_header_value(provider, req)
+        log_delivery_bad_request(log_format, message, header_event, delivery, provider_name(provider), 400u16, secret)
         Telemetry.finish(mut trace, 400u16, message)
         return error_reply(400u16, message)
     }
     let delivery: str = Provider.delivery_header_value(provider, req)
     let raw: [u8] = req.body_bytes()
     if cfg.server.secret.len() > 0u64 && !verify_request_signature(provider, cfg.server.secret, raw, req) {
-        std.sys.Stdio.eprintln("hookd: rejected delivery (invalid signature) event=$header_event delivery=$delivery")
+        log_delivery_rejected(log_format, header_event, delivery, provider_name(provider), secret)
         let header_name: str = Provider.signature_header(provider)
         let message: str = "invalid or missing $header_name"
         Telemetry.finish(mut trace, 401u16, message)
@@ -116,14 +120,17 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         std.bytes.to_str(raw)?
     } catch {
         std.Malformed { .. } => {
-            Telemetry.finish(mut trace, 400u16, "request body is not valid UTF-8")
-            return error_reply(400u16, "request body is not valid UTF-8")
+            let message: str = "request body is not valid UTF-8"
+            log_delivery_bad_request(log_format, message, header_event, delivery, provider_name(provider), 400u16, secret)
+            Telemetry.finish(mut trace, 400u16, message)
+            return error_reply(400u16, message)
         },
     }
     let event_name: str = event_name_for(provider, header_event, payload)
     if event_name.len() == 0u64 {
         let header_name: str = Provider.event_header(provider)
         let message: str = "missing $header_name header"
+        log_delivery_bad_request(log_format, message, header_event, delivery, provider_name(provider), 400u16, secret)
         Telemetry.finish(mut trace, 400u16, message)
         return error_reply(400u16, message)
     }
@@ -142,7 +149,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     Telemetry.event(mut trace, vars)
     let capture_retention_ms: i64 = effective_capture_retention_ms(cfg.server)
     match DeliveryLog.accept_captured(vars.delivery, vars.event_name, vars.action, vars.provider, payload, cfg.server.capture.enabled, capture_retention_ms) {
-        .Accepted { id, capture_id: _ } => {
+        .Accepted { id, capture_id } => {
             let _queued: bool = DeliveryExecutor.submit(id, false)
             Telemetry.finish(mut trace, 202u16, "")
             let reply: WebhookReply = WebhookReply {
@@ -152,10 +159,11 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
                 delivery: vars.delivery.clone(),
                 duplicate: false,
             }
+            log_delivery_accepted(log_format, vars, id, capture_id, secret)
             http.Response.json(202u16, reply)
         },
         .Duplicate => {
-            std.sys.Stdio.eprintln("hookd: duplicate delivery ignored event=${vars.event} delivery=${vars.delivery}")
+            log_delivery_duplicate(log_format, vars, secret)
             Telemetry.finish(mut trace, 200u16, "")
             let reply: WebhookReply = WebhookReply {
                 ok: true,
@@ -167,7 +175,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
             http.Response.json(200u16, reply)
         },
         .Failed { message } => {
-            std.sys.Stdio.eprintln("hookd: delivery log error for delivery=${vars.delivery}: $message")
+            log_delivery_error(log_format, vars, message, secret)
             Telemetry.finish(mut trace, 500u16, message)
             error_reply(500u16, message)
         },
@@ -420,6 +428,7 @@ pub fn serve_config_reloadable(move cfg: Config, move settings: ReloadSettings) 
 priv fn serve_config_inner(
     move cfg: Config, reload: Option<ReloadSettings>,
 ) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
+    let log_format: str = cfg.server.log_format.clone()
     defer Telemetry.shutdown()
     try {
         let user_mode_default: bool = cfg.default_user_mode
@@ -445,7 +454,19 @@ priv fn serve_config_inner(
         for repo in cfg.repositories {
             for cmd in repo.commands {
                 let events_text: str = std.text.join(event_patterns(cmd), ", ")
-                std.sys.Stdio.eprintln("hookd: loaded '${repo.name}: ${cmd.name}' on $events_text")
+                let message: str = "loaded '${repo.name}: ${cmd.name}' on $events_text"
+                emit_message_log(
+                    log_format,
+                    JsonMessageLog {
+                        kind: "command_loaded",
+                        level: "info",
+                        message: message.clone(),
+                        repository: repo.name.clone(),
+                        command: cmd.name.clone(),
+                        events: events_text,
+                    },
+                    "hookd: $message",
+                )
             }
         }
         let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -459,7 +480,7 @@ priv fn serve_config_inner(
         })?
         defer pool.release()
         provide { ActiveConfig.Live(move active_initial) } {
-            provide { ShutdownTracker.Live } {
+            provide { ShutdownTracker.Formatted(log_format) } {
                 provide { DeliveryExecutor.Queue } {
                     recover_pending_deliveries(cfg.clone())
                     provide { DeliveryWorker.Reloadable(base_env, env_map, user_mode_default) } {
@@ -488,23 +509,69 @@ priv fn serve_config_inner(
                                         config: http.Config { max_body },
                                     })?
                                     defer handle.release()
-                                    std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
-                                    std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
+                                    let listen_message: str = "listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))"
+                                    emit_message_log(
+                                        log_format,
+                                        JsonMessageLog {
+                                            kind: "server_start",
+                                            level: "info",
+                                            message: listen_message.clone(),
+                                            host: host.clone(),
+                                            port: Option.Some(port),
+                                            path: path.clone(),
+                                            commands: Option.Some(total_commands),
+                                            repositories: Option.Some(total_repositories),
+                                        },
+                                        "hookd: $listen_message",
+                                    )
+                                    let concurrency_message: str = "concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s"
+                                    emit_message_log(
+                                        log_format,
+                                        JsonMessageLog {
+                                            kind: "server_start",
+                                            level: "info",
+                                            message: concurrency_message.clone(),
+                                            workers: Option.Some(workers),
+                                            queue_depth: Option.Some(queue_depth),
+                                            retry_after_secs: Option.Some(retry_after_secs),
+                                        },
+                                        "hookd: $concurrency_message",
+                                    )
                                     if Telemetry.enabled() {
-                                        std.sys.Stdio.eprintln("hookd: OpenTelemetry enabled")
+                                        emit_message_log(
+                                            log_format,
+                                            JsonMessageLog { kind: "server_start", level: "info", message: "OpenTelemetry enabled" },
+                                            "hookd: OpenTelemetry enabled",
+                                        )
                                     }
                                     if !has_secret {
-                                        std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                                        let warning: str = "warning: no secret configured; webhook signatures are not verified"
+                                        emit_message_log(
+                                            log_format,
+                                            JsonMessageLog { kind: "server_start", level: "warn", message: warning.clone() },
+                                            "hookd: $warning",
+                                        )
                                     }
-                                    let endpoints_log: str = "hookd: send webhooks to http://$host:$port$path"
+                                    let endpoints_text: str = "send webhooks to http://$host:$port$path"
                                     if healthz_endpoint.len() > 0u64 {
-                                        endpoints_log.push("; health: http://$host:$port$healthz_endpoint and http://$host:$port$readyz_endpoint")
+                                        endpoints_text.push("; health: http://$host:$port$healthz_endpoint and http://$host:$port$readyz_endpoint")
                                     }
                                     if metrics_endpoint.len() > 0u64 {
-                                        endpoints_log.push("; metrics: http://$host:$port$metrics_endpoint")
+                                        endpoints_text.push("; metrics: http://$host:$port$metrics_endpoint")
                                     }
-                                    endpoints_log.push("; press Ctrl-C to stop")
-                                    std.sys.Stdio.eprintln(endpoints_log)
+                                    endpoints_text.push("; press Ctrl-C to stop")
+                                    emit_message_log(
+                                        log_format,
+                                        JsonMessageLog {
+                                            kind: "server_start",
+                                            level: "info",
+                                            message: endpoints_text.clone(),
+                                            host: host.clone(),
+                                            port: Option.Some(port),
+                                            path: path.clone(),
+                                        },
+                                        "hookd: $endpoints_text",
+                                    )
                                     server.run_on_signals(signals)?
                                 }
                                 }
@@ -515,27 +582,54 @@ priv fn serve_config_inner(
                 }
             }
         }
-        std.sys.Stdio.eprintln("hookd: stopped")
+        emit_message_log(
+            log_format,
+            JsonMessageLog { kind: "server_stop", level: "info", message: "stopped" },
+            "hookd: stopped",
+        )
         0u8
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
-            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            log_config_diagnostic(log_format, ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             1u8
         },
         std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("hookd: ${std.sys.IoKind.message(kind)}: $path")
+            let message: str = "${std.sys.IoKind.message(kind)}: $path"
+            emit_message_log(
+                log_format,
+                JsonMessageLog { kind: "error", level: "error", message: message.clone(), path: path.clone() },
+                "hookd: $message",
+            )
             1u8
         },
         http.RouteConflict.InvalidPattern { path, reason, .. } => {
-            std.sys.Stdio.eprintln("hookd: invalid webhook path '$path': $reason")
+            let message: str = "invalid webhook path '$path': $reason"
+            emit_message_log(
+                log_format,
+                JsonMessageLog { kind: "error", level: "error", message: message.clone(), path: path.clone() },
+                "hookd: $message",
+            )
             1u8
         },
         http.WorkerLimitExceeded { requested, limit } => {
-            std.sys.Stdio.eprintln("hookd: server.workers=$requested exceeds the host limit of $limit worker(s); lower server.workers or omit it for the default")
+            let message: str = "server.workers=$requested exceeds the host limit of $limit worker(s); lower server.workers or omit it for the default"
+            emit_message_log(
+                log_format,
+                JsonMessageLog { kind: "error", level: "error", message: message.clone(), workers: Option.Some(requested) },
+                "hookd: $message",
+            )
             1u8
         },
         _ => {
-            std.sys.Stdio.eprintln("hookd: could not register the configured routes; check server.path, server.health and server.metrics.endpoint in the config")
+            emit_message_log(
+                log_format,
+                JsonMessageLog {
+                    kind: "error",
+                    level: "error",
+                    message: "could not register the configured routes; check server.path, server.health and server.metrics.endpoint in the config",
+                },
+                "hookd: could not register the configured routes; check server.path, server.health and server.metrics.endpoint in the config",
+            )
             1u8
         },
     }

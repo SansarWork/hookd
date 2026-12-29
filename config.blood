@@ -8,6 +8,7 @@ pub const DEFAULT_QUEUE_DEPTH: u64 = 64
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1
 pub const DEFAULT_DRAIN_SECS: u64 = 30
 pub const DEFAULT_PROVIDER: str = "auto"
+pub const DEFAULT_LOG_FORMAT: str = "text"
 /// Default ISO 8601 retention window for captured deliveries (two weeks).
 pub const DEFAULT_CAPTURE_RETENTION: str = "P2W"
 /// Automatic `server.workers` mode (the default when the key is omitted).
@@ -34,6 +35,7 @@ pub struct ServerConfig {
     pub port: u16 = 8787
     pub path: str = "/"
     pub provider: str = "auto"
+    pub log_format: str = "text"
     pub metrics: bool = false
     pub metrics_endpoint: str = ""
     pub health: HealthConfig = HealthConfig {}
@@ -597,7 +599,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "provider", "metrics", "health", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy", "capture"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "provider", "log_format", "metrics", "health", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy", "capture"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -660,6 +662,26 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "use 'auto' (default) to detect providers per request, or name a provider to force it",
         )?
         out.provider = canonical_provider_setting(trimmed) ?? DEFAULT_PROVIDER
+    }
+    if optional_str(doc, id, "log_format", "server")? is .Some(format) {
+        let trimmed: str = format.trim()
+        let format_id: yaml.NodeId = field_node(doc, id, "log_format")
+        ensure_at(
+            format_id,
+            trimmed.len() > 0u64,
+            ErrorCode.CfgEmptyValue,
+            "'log_format' in server must not be empty",
+            "use 'text' for human-readable logs (default) or 'json' for one JSON object per line",
+        )?
+        match canonical_log_format(trimmed) {
+            .Some(canonical) => out.log_format = canonical,
+            .None => fail cfg_error_at(
+                format_id,
+                ErrorCode.CfgInvalidValue,
+                "'log_format' in server must be 'text' or 'json'",
+                "use 'text' for human-readable logs (default) or 'json' for structured JSON log lines",
+            ),
+        }
     }
     if map_value(doc, id, "metrics") is .Some(metrics_id) {
         let metrics_node: yaml.NodeId = resolved(doc, metrics_id)
@@ -1943,6 +1965,34 @@ priv fn parse_config_doc(doc: yaml.Doc, root: yaml.NodeId) -> Config fails { Con
                 }
                 match key {
                     "server" => {},
+                    "log_format" => {
+                        let format_node: yaml.NodeId = resolved(doc, value_id)
+                        let .Some(raw_format) = doc.as_str(format_node) else {
+                            fail cfg_error_at(
+                                format_node,
+                                ErrorCode.CfgType,
+                                "'log_format' in config must be 'text' or 'json'",
+                                "use 'log_format: text' (default) or 'log_format: json'",
+                            )
+                        }
+                        let trimmed: str = raw_format.trim()
+                        ensure_at(
+                            format_node,
+                            trimmed.len() > 0u64,
+                            ErrorCode.CfgEmptyValue,
+                            "'log_format' in config must not be empty",
+                            "use 'log_format: text' (default) or 'log_format: json'",
+                        )?
+                        match canonical_log_format(trimmed) {
+                            .Some(canonical) => server.log_format = canonical,
+                            .None => fail cfg_error_at(
+                                format_node,
+                                ErrorCode.CfgInvalidValue,
+                                "'log_format' in config must be 'text' or 'json'",
+                                "use 'log_format: text' (default) or 'log_format: json' for one JSON object per line",
+                            ),
+                        }
+                    },
                     "commands" => fail cfg_error_at(
                         key_node,
                         ErrorCode.CfgUnsupportedSyntax,
@@ -1954,7 +2004,7 @@ priv fn parse_config_doc(doc: yaml.Doc, root: yaml.NodeId) -> Config fails { Con
                             fail cfg_error_at(
                                 key_node,
                                 ErrorCode.CfgUnknownKey,
-                                "unknown key '$key' in config: top-level keys are 'server' and repository scopes like 'octocat/hello-world' or '[gitlab]:group/repo'",
+                                "unknown key '$key' in config: top-level keys are 'server', 'log_format' and repository scopes like 'octocat/hello-world' or '[gitlab]:group/repo'",
                                 "use a fully qualified repository name (optionally prefixed with [github]:, [gitea]:, [gitlab]:, [bitbucket]: or [generic]:) with at least two '/'-separated parts, e.g. octocat/hello-world",
                             )
                         }

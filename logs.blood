@@ -1,0 +1,313 @@
+namespace hookd
+
+/// Human-readable text logs (the default).
+pub const LOG_FORMAT_TEXT: str = "text"
+/// One JSON object per line on standard error.
+pub const LOG_FORMAT_JSON: str = "json"
+
+/// Canonicalizes a log format name case-insensitively: `text` or `json`.
+pub fn canonical_log_format(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim()
+    let bytes: [u8] = trimmed
+    let lower: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            lower.push_byte(b + 32u8)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let name: str = try {
+        lower.to_str()?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    match name {
+        "text" => Option.Some(LOG_FORMAT_TEXT.clone()),
+        "json" => Option.Some(LOG_FORMAT_JSON.clone()),
+        _ => Option.None,
+    }
+}
+
+/// Whether `format` selects structured JSON lines. Unknown/empty values fall back to text.
+pub fn is_json_log_format(format: str) -> bool {
+    match canonical_log_format(format) {
+        .Some(name) => name == LOG_FORMAT_JSON,
+        .None => false,
+    }
+}
+
+/// One structured delivery record on stderr (`type: "delivery"`).
+@derive(std.Json)
+pub struct JsonDeliveryLog {
+    @std.Json(rename: "type") pub kind: str = "delivery"
+    pub level: str = "info"
+    pub message: str = ""
+    pub status: str = ""
+    pub event: str = ""
+    pub event_name: str = ""
+    pub action: str = ""
+    pub delivery: str = ""
+    pub repository: str = ""
+    pub sender: str = ""
+    pub ref: str = ""
+    pub provider: str = ""
+    @std.Json(omit_empty: true) pub http_status: Option<u16> = Option.None
+    @std.Json(omit_empty: true) pub pending_id: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub capture_id: Option<u64> = Option.None
+}
+
+/// One structured command-result record on stderr (`type: "command_result"`).
+@derive(std.Json)
+pub struct JsonCommandResultLog {
+    @std.Json(rename: "type") pub kind: str = "command_result"
+    pub level: str = "info"
+    pub message: str = ""
+    pub name: str = ""
+    pub command: str = ""
+    pub ok: bool = false
+    pub status: str = ""
+    pub timed_out: bool = false
+    pub elapsed_ms: u64 = 0u64
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub error: str = ""
+    pub event: str = ""
+    pub event_name: str = ""
+    pub action: str = ""
+    pub delivery: str = ""
+    pub repository: str = ""
+    pub sender: str = ""
+    pub ref: str = ""
+    pub provider: str = ""
+}
+
+/// Flexible structured record for server, pending, reload and shutdown messages.
+@derive(std.Json)
+pub struct JsonMessageLog {
+    @std.Json(rename: "type") pub kind: str = "log"
+    pub level: str = "info"
+    pub message: str = ""
+    @std.Json(omit_empty: true) pub status: str = ""
+    @std.Json(omit_empty: true) pub event: str = ""
+    @std.Json(omit_empty: true) pub event_name: str = ""
+    @std.Json(omit_empty: true) pub action: str = ""
+    @std.Json(omit_empty: true) pub delivery: str = ""
+    @std.Json(omit_empty: true) pub repository: str = ""
+    @std.Json(omit_empty: true) pub sender: str = ""
+    @std.Json(omit_empty: true) pub ref: str = ""
+    @std.Json(omit_empty: true) pub provider: str = ""
+    @std.Json(omit_empty: true) pub command: str = ""
+    @std.Json(omit_empty: true) pub command_kind: str = ""
+    @std.Json(omit_empty: true) pub strategy: str = ""
+    @std.Json(omit_empty: true) pub events: str = ""
+    @std.Json(omit_empty: true) pub capture_id: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub pending_id: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub http_status: Option<u16> = Option.None
+    @std.Json(omit_empty: true) pub in_flight: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub drain_secs: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub drained: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub pending: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub signal: str = ""
+    @std.Json(omit_empty: true) pub generation: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub path: str = ""
+    @std.Json(omit_empty: true) pub host: str = ""
+    @std.Json(omit_empty: true) pub port: Option<u16> = Option.None
+    @std.Json(omit_empty: true) pub workers: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub queue_depth: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub retry_after_secs: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub commands: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub repositories: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub code: str = ""
+    @std.Json(omit_empty: true) pub hint: str = ""
+    @std.Json(omit_empty: true) pub file: str = ""
+    @std.Json(omit_empty: true) pub line: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub col: Option<u64> = Option.None
+    @std.Json(omit_empty: true) pub trace: str = ""
+}
+
+/// Emits a configuration diagnostic as text or as a structured JSON error record.
+pub fn log_config_diagnostic(format: str, err: ConfigError) needs { std.sys.Stdio } {
+    if !is_json_log_format(format) {
+        say_diagnostic(err)
+        return
+    }
+    let code: str = err.code.label()
+    let hint: str = err.hint.clone()
+    let file: str = err.file.clone()
+    let line: Option<u64> = if err.line > 0u64 { Option.Some(err.line) } else { Option.None }
+    let col: Option<u64> = if err.col > 0u64 { Option.Some(err.col) } else { Option.None }
+    let trace: str = err.trace.clone()
+    let detailed: str = render_error(err)
+    let record: JsonMessageLog = JsonMessageLog {
+        kind: "error",
+        level: "error",
+        message: detailed,
+        code,
+        hint,
+        file,
+        line,
+        col,
+        trace,
+    }
+    std.sys.Stdio.eprintln(std.json.encode(record))
+}
+
+/// Emits `record` as JSON when JSON logging is selected, otherwise the plain text line.
+pub fn emit_message_log(format: str, record: JsonMessageLog, text: str) needs { std.sys.Stdio } {
+    if is_json_log_format(format) {
+        std.sys.Stdio.eprintln(std.json.encode(record))
+    } else if text.len() > 0u64 {
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
+/// Emits a structured delivery record for an accepted delivery. Text mode keeps the
+/// existing silent acceptance behavior.
+pub fn log_delivery_accepted(
+    format: str, vars: EventVars, pending_id: u64, capture_id: u64, secret: str,
+) needs { std.sys.Stdio } {
+    if !is_json_log_format(format) {
+        return
+    }
+    let event: str = redact_secret(vars.event, secret)
+    let event_name: str = redact_secret(vars.event_name, secret)
+    let action: str = redact_secret(vars.action, secret)
+    let delivery: str = redact_secret(vars.delivery, secret)
+    let repository: str = redact_secret(vars.repository, secret)
+    let sender: str = redact_secret(vars.sender, secret)
+    let ref: str = redact_secret(vars.ref, secret)
+    let provider: str = redact_secret(vars.provider, secret)
+    let message: str = "accepted delivery event=$event delivery=$delivery repository=$repository (id=$pending_id)"
+    let capture: Option<u64> = if capture_id > 0u64 { Option.Some(capture_id) } else { Option.None }
+    let record: JsonDeliveryLog = JsonDeliveryLog {
+        kind: "delivery",
+        level: "info",
+        message,
+        status: "accepted",
+        event,
+        event_name,
+        action,
+        delivery,
+        repository,
+        sender,
+        ref,
+        provider,
+        http_status: Option.Some(202u16),
+        pending_id: Option.Some(pending_id),
+        capture_id: capture,
+    }
+    std.sys.Stdio.eprintln(std.json.encode(record))
+}
+
+/// Logs a duplicate delivery in text or JSON form.
+pub fn log_delivery_duplicate(format: str, vars: EventVars, secret: str) needs { std.sys.Stdio } {
+    let event: str = redact_secret(vars.event, secret)
+    let event_name: str = redact_secret(vars.event_name, secret)
+    let action: str = redact_secret(vars.action, secret)
+    let delivery: str = redact_secret(vars.delivery, secret)
+    let repository: str = redact_secret(vars.repository, secret)
+    let sender: str = redact_secret(vars.sender, secret)
+    let ref: str = redact_secret(vars.ref, secret)
+    let provider: str = redact_secret(vars.provider, secret)
+    let message: str = "duplicate delivery ignored event=$event delivery=$delivery"
+    if is_json_log_format(format) {
+        let record: JsonDeliveryLog = JsonDeliveryLog {
+            kind: "delivery",
+            level: "info",
+            message,
+            status: "duplicate",
+            event,
+            event_name,
+            action,
+            delivery,
+            repository,
+            sender,
+            ref,
+            provider,
+            http_status: Option.Some(200u16),
+        }
+        std.sys.Stdio.eprintln(std.json.encode(record))
+    } else {
+        std.sys.Stdio.eprintln("hookd: $message")
+    }
+}
+
+/// Logs a delivery rejected before payload parsing (for example an invalid signature).
+pub fn log_delivery_rejected(
+    format: str, event: str, delivery: str, provider: str, secret: str,
+) needs { std.sys.Stdio } {
+    let event_text: str = redact_secret(event, secret)
+    let delivery_text: str = redact_secret(delivery, secret)
+    let provider_text: str = redact_secret(provider, secret)
+    let message: str = "rejected delivery (invalid signature) event=$event_text delivery=$delivery_text"
+    if is_json_log_format(format) {
+        let record: JsonDeliveryLog = JsonDeliveryLog {
+            kind: "delivery",
+            level: "warn",
+            message,
+            status: "rejected",
+            event: event_text,
+            delivery: delivery_text,
+            provider: provider_text,
+            http_status: Option.Some(401u16),
+        }
+        std.sys.Stdio.eprintln(std.json.encode(record))
+    } else {
+        std.sys.Stdio.eprintln("hookd: $message")
+    }
+}
+
+/// Logs a failure to accept/spool a delivery in text or JSON form.
+pub fn log_delivery_error(format: str, vars: EventVars, detail: str, secret: str) needs { std.sys.Stdio } {
+    let event: str = redact_secret(vars.event, secret)
+    let event_name: str = redact_secret(vars.event_name, secret)
+    let action: str = redact_secret(vars.action, secret)
+    let delivery: str = redact_secret(vars.delivery, secret)
+    let repository: str = redact_secret(vars.repository, secret)
+    let sender: str = redact_secret(vars.sender, secret)
+    let ref: str = redact_secret(vars.ref, secret)
+    let provider: str = redact_secret(vars.provider, secret)
+    let reason: str = redact_secret(detail, secret)
+    let message: str = "delivery log error for delivery=$delivery: $reason"
+    if is_json_log_format(format) {
+        let record: JsonDeliveryLog = JsonDeliveryLog {
+            kind: "delivery",
+            level: "error",
+            message,
+            status: "error",
+            event,
+            event_name,
+            action,
+            delivery,
+            repository,
+            sender,
+            ref,
+            provider,
+            http_status: Option.Some(500u16),
+        }
+        std.sys.Stdio.eprintln(std.json.encode(record))
+    } else {
+        std.sys.Stdio.eprintln("hookd: $message")
+    }
+}
+
+/// Logs a rejected pre-payload delivery when JSON logging is on (silent in text mode).
+pub fn log_delivery_bad_request(
+    format: str, message: str, event: str, delivery: str, provider: str, status: u16, secret: str,
+) needs { std.sys.Stdio } {
+    if !is_json_log_format(format) {
+        return
+    }
+    let record: JsonDeliveryLog = JsonDeliveryLog {
+        kind: "delivery",
+        level: "warn",
+        message: redact_secret(message, secret),
+        status: "rejected",
+        event: redact_secret(event, secret),
+        delivery: redact_secret(delivery, secret),
+        provider: redact_secret(provider, secret),
+        http_status: Option.Some(status),
+    }
+    std.sys.Stdio.eprintln(std.json.encode(record))
+}
