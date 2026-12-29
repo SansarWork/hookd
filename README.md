@@ -39,6 +39,9 @@ you configure for one or many events.
 - Exposes loopback-safe `GET /healthz` and `GET /readyz` endpoints for watchdog and monitoring probes.
 - Exports OpenTelemetry traces and metrics over OTLP/HTTP when standard `OTEL_*` environment variables are set.
 - Optionally serves Prometheus text metrics at `server.metrics.endpoint` (for example `/metrics`).
+- Reloads its configuration on `SIGHUP`: validates with existing diagnostics, atomically swaps the
+  active config, recompiles routes, and keeps the listener open (failed reloads keep the previous
+  config).
 
 ## Build
 
@@ -663,7 +666,7 @@ hookd <command> [options]
 
 | Command | What it does |
 | --- | --- |
-| `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Stops cleanly on `SIGINT`/`SIGTERM`. |
+| `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Reloads config on `SIGHUP`; stops cleanly on `SIGINT`/`SIGTERM`. |
 | `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
 | `list` | Validates the config and host environment, then prints the server settings, delivery log path, secret source (never the secret itself), and repository sections with their commands. |
 | `check` (alias: `validate`) | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
@@ -825,6 +828,31 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
   exits with status `0`. Additional signals received while draining are logged as ignored.
 - A running command is still bounded by its own `timeout_secs`.
 
+## Config hot reload
+
+`serve` handles `SIGHUP` by re-reading the same config file (with the same `--config`,
+`--host`, `--port`, `--path`, `--provider`, `--secret` and `--secret-env` overrides) and
+re-validating it through the normal parser, host checks and existing `HOOKD-*` diagnostics:
+
+- On success, the new config is validated completely, including that the webhook and metrics
+  routes compile, and then atomically swapped. Webhook requests and background delivery workers
+  take a complete config snapshot per request/job, so commands, secrets, provider, `server.path`,
+  `metrics.endpoint`, `cwd`, timeouts, `pending_strategy` and concurrency groups apply without
+  dropping the listener or closing existing connections. The server logs
+  `hookd: reloaded configuration from '<path>' (N command(s) in M repository scope(s), generation G)`.
+- Routes are recompiled on the next server turn, so a changed `server.path` or
+  `server.metrics.endpoint` takes effect immediately on the same bound address/port.
+- On failure (missing/unreadable file, YAML/config/host error, missing `secret_env`, or route
+  conflict), the standard diagnostic is printed to stderr followed by
+  `hookd: config reload failed; keeping the previous configuration`; the active config, routes
+  and listener stay unchanged.
+- Listener and process-level settings cannot be swapped live: `server.host`, `server.port`,
+  `server.workers`, `server.queue_depth`, `server.retry_after_secs`, `server.drain_secs` and
+  `server.max_body_bytes` keep their startup values (a warning is logged when changed); restart
+  `hookd` to apply them.
+- Running deliveries keep the config snapshot they started with; queued deliveries that start
+  after the swap use the new config. `SIGHUP` does not trigger draining or exit.
+
 ## HTTP behavior
 
 | Request | Response |
@@ -968,6 +996,8 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 - `dedup.blood` — SQLite delivery log/pending spool (`DeliveryLog` service) and delivery log path derivation.
 - `executor.blood` — background delivery queue (`DeliveryExecutor`), worker loop, and startup pending recovery.
 - `shutdown.blood` — graceful drain counters/logging (`ShutdownTracker`) and signal watch layer.
+- `reload.blood` — hot-reloadable active config store (`ActiveConfig`), config reload/validation,
+  CLI override reapplication, and the SIGHUP `Signals.ReloadWatch` layer.
 - `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
@@ -997,11 +1027,12 @@ traces (and renders them as Prometheus text at `GET /metrics`):
   `Disabled` layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
-  `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood` — tests covering
+  `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood` — tests covering
   CLI parsing, config validation, diagnostics and source locations, matching, signatures,
   payload parsing, shell execution, telemetry environment settings, Quadlet naming/execution,
   delivery deduplication, background execution, pending recovery strategies, concurrency
-  groups, graceful shutdown tracking/signals, and the HTTP handler through in-memory calls.
+  groups, graceful shutdown tracking/signals, config hot reload, and the HTTP handler through
+  in-memory calls.
 
 ## Notes and limits
 

@@ -39,6 +39,8 @@ SERVE OPTIONS:
   --secret SECRET       Webhook secret (overrides config)
   --secret-env VAR      Read the webhook secret from environment variable VAR
 
+  SIGHUP reloads the config file without dropping the listener.
+
 TEST OPTIONS:
   -e, --event EVENT     GitHub event name, e.g. push or issues.opened
   -a, --action ACTION   Event action; overrides the payload's action field

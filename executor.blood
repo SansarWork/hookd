@@ -263,6 +263,21 @@ pub fn executor_loop(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, defa
     }
 }
 
+/// Like [[executor_loop]], but snapshots the active config for each delivery so hot reloads
+/// apply to work that starts after the swap.
+pub fn executor_loop_reloadable(base_env: [str], env_map: std.sys.EnvMap, default_user_mode: bool) needs { ActiveConfig, DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        match DeliveryExecutor.next() {
+            .Some(job) => {
+                let cfg: Config = ActiveConfig.current()
+                execute_exec_job(cfg, base_env, env_map, default_user_mode, job)
+                DeliveryExecutor.done()
+            },
+            .None => break,
+        }
+    }
+}
+
 /// Shareable worker facade hiding host services from `fork` closures in `serve_config`.
 pub shareable service DeliveryWorker {
     fn run();
@@ -271,5 +286,12 @@ pub shareable service DeliveryWorker {
 pub layer DeliveryWorker.Runner(cfg: Config, base_env: Vec<str>, env_map: std.sys.EnvMap, default_user_mode: bool): DeliveryWorker needs { DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn run() {
         executor_loop(cfg, base_env.view_of(), env_map, default_user_mode)
+    }
+}
+
+/// Hot-reloadable worker facade reading the active config per job.
+pub layer DeliveryWorker.Reloadable(base_env: Vec<str>, env_map: std.sys.EnvMap, default_user_mode: bool): DeliveryWorker needs { ActiveConfig, DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn run() {
+        executor_loop_reloadable(base_env.view_of(), env_map, default_user_mode)
     }
 }

@@ -207,67 +207,10 @@ priv fn has_serve_options(opts: Options) -> bool {
 
 priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
     reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env"])?
-    let cfg: Config = load_config_for(opts, default_user_mode)?
-    if opts.host.len() > 0u64 {
-        let host: str = opts.host.trim()
-        let parsed_ok: bool = try {
-            let _ = parse_host(host)?
-            true
-        } catch {
-            ConfigError { message, hint, .. } => {
-                let err: ConfigError = cli_error_for_option(opts,  "--host", issue(ErrorCode.CliInvalidValue, message, hint))
-                fail err
-            },
-        }
-        let _ = parsed_ok
-        cfg.server.host = host
-    }
-    if opts.port is .Some(port) {
-        cfg.server.port = port
-    }
-    if opts.path.len() > 0u64 {
-        let path: str = opts.path.trim()
-        if !valid_route_path(path) {
-            let err: ConfigError = cli_error_for_option(
-                opts, 
-                "--path", 
-                issue(ErrorCode.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
-            fail err
-        }
-        cfg.server.path = normalize_route_path(path)
-    }
-    if opts.provider.len() > 0u64 {
-        cfg.server.provider = canonical_provider_setting(opts.provider) ?? DEFAULT_PROVIDER
-    }
-    if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
-        let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
-        let env_use: Option<ArgUse> = arg_use_by_name(opts, "--secret-env")
-        let picked: Option<ArgUse> = match (secret_use, env_use) {
-            (.Some(a), .Some(b)) => if a.position >= b.position { Option.Some(a) } else { Option.Some(b) },
-            (.Some(a), .None) => Option.Some(a),
-            (.None, .Some(b)) => Option.Some(b),
-            (.None, .None) => Option.None,
-        }
-        let message: str = "use only one of --secret and --secret-env"
-        let hint: str = "pass either --secret SECRET or --secret-env VAR, not both"
-        match picked {
-            .Some(use) => fail cli_error_from_use(use, issue(ErrorCode.CliConflict, message, hint)),
-            .None => fail cfg_error(ErrorCode.CliConflict, message, hint),
-        }
-    }
-    if opts.secret is .Some(secret) {
-        cfg.server.secret = secret.clone()
-        cfg.server.secret_env = ""
-    }
-    if opts.secret_env.len() > 0u64 {
-        cfg.server.secret_env = opts.secret_env.trim()
-        cfg.server.secret = ""
-    }
-    let secret: str = resolve_secret(cfg.server, Option.None)?
-    cfg.server.secret = secret
-    cfg.server.secret_env = ""
-    cfg
+    let path: str = config_path(opts.config)
+    load_serve_config_at(path, opts, default_user_mode)?
 }
+
 /// Runs the `serve` subcommand.
 pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
     let config_file: str = config_path(opts.config)
@@ -292,8 +235,13 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
     }
     let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
     let groups: Vec<str> = concurrency_groups(cfg)
+    let reload_settings: ReloadSettings = ReloadSettings {
+        config_file: config_file.clone(),
+        opts: opts.clone(),
+        default_user_mode,
+    }
     provide { Telemetry.FromSettings(move settings), DeliveryLog.Sqlite(log_path), ConcurrencyGate.Locks(move groups) } {
-        serve_config(move cfg)
+        serve_config_reloadable(move cfg, move reload_settings)
     }
 }
 

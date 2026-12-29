@@ -1,0 +1,247 @@
+namespace hookd
+
+priv fn reload_base_config() -> Config fails { ConfigError } {
+    parse_config(r#"
+server:
+  path: /
+  secret: old-secret
+
+octocat/demo:
+  - name: old-command
+    event: push
+    sh: "true"
+"#)?
+}
+
+priv fn reload_next_config() -> Config fails { ConfigError } {
+    parse_config(r#"
+server:
+  path: /hooks
+  secret: new-secret
+  metrics:
+    endpoint: /metrics
+
+octocat/demo:
+  - name: new-command
+    event: issues.opened
+    sh: "true"
+"#)?
+}
+
+test "active config swaps snapshots and bumps generation" {
+    provide { ActiveConfig.Live(reload_base_config()?) } {
+        assert ActiveConfig.generation() == 0u64
+        let first: Config = ActiveConfig.current()
+        assert first.server.path == "/"
+        assert first.repositories[0].commands[0].name == "old-command"
+        ActiveConfig.replace(reload_next_config()?)
+        assert ActiveConfig.generation() == 1u64
+        let second: Config = ActiveConfig.current()
+        assert second.server.path == "/hooks"
+        assert second.server.secret == "new-secret"
+        assert second.repositories[0].commands[0].name == "new-command"
+    }
+}
+
+test "reload validates and swaps config, keeping previous config on diagnostics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-reload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = std.r#test.TempDir.join(tmp, "hookd.yaml")?
+        std.sys.write_text(path, r#"
+server:
+  path: /
+  secret: old-secret
+
+octocat/demo:
+  - name: old-command
+    event: push
+    sh: "true"
+"#)?
+        let opts: Options = Options {}
+        let settings: ReloadSettings = ReloadSettings {
+            config_file: path.clone(),
+            opts: opts.clone(),
+            default_user_mode: true,
+        }
+        let initial: Config = load_serve_config_at(path, opts, true)?
+        provide { std.sys.Stdio.Capture, ActiveConfig.Live(move initial) } {
+            std.sys.write_text(path, r#"
+server:
+  path: /hooks
+  secret: new-secret
+  metrics:
+    endpoint: /metrics
+
+octocat/demo:
+  - name: new-command
+    event: issues.opened
+    sh: "true"
+"#)?
+            assert reload_active_config(settings)
+            assert ActiveConfig.generation() == 1u64
+            let cfg: Config = ActiveConfig.current()
+            assert cfg.server.path == "/hooks"
+            assert cfg.server.secret == "new-secret"
+            assert effective_metrics_endpoint(cfg.server) == "/metrics"
+            assert cfg.repositories[0].commands[0].name == "new-command"
+
+            std.sys.write_text(path, r#"
+server:
+  path: /bad
+  port: 99999
+
+octocat/demo:
+  - name: broken
+    event: push
+    sh: "true"
+"#)?
+            assert !reload_active_config(settings)
+            assert ActiveConfig.generation() == 1u64
+            let kept: Config = ActiveConfig.current()
+            assert kept.server.path == "/hooks"
+            assert kept.repositories[0].commands[0].name == "new-command"
+
+            std.sys.write_text(path, r#"
+server:
+  path: /hooks
+  metrics:
+    endpoint: /healthz
+
+octocat/demo:
+  - name: conflicting
+    event: push
+    sh: "true"
+"#)?
+            assert !reload_active_config(settings)
+            assert ActiveConfig.generation() == 1u64
+            assert ActiveConfig.current().repositories[0].commands[0].name == "new-command"
+
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("hookd: reloaded configuration from '$path' (1 command(s) in 1 repository scope(s), generation 1)")
+            assert err.contains("hookd: error [HOOKD-CFG005] $path:")
+            assert err.contains("configured webhook and metrics routes conflict")
+            assert err.contains("hookd: config reload failed; keeping the previous configuration")
+        }
+    }
+}
+
+test "reload reapplies CLI overrides and resolves secret_env" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-reload-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = std.r#test.TempDir.join(tmp, "hookd.yaml")?
+        std.sys.write_text(path, r#"
+server:
+  path: /
+  secret: file-secret
+
+octocat/demo:
+  - name: from-file
+    event: push
+    sh: "true"
+"#)?
+        provide { std.sys.Env.Test } {
+            let opts = parse_args([
+                "serve", "--config", path.clone(), "--path", "/override", "--secret-env", "HOOKD_TEST_SECRET",
+            ])?
+            std.sys.Env.Test.set("HOOKD_TEST_SECRET", "env-secret")
+            let settings: ReloadSettings = ReloadSettings {
+                config_file: path.clone(),
+                opts: opts.clone(),
+                default_user_mode: true,
+            }
+            let initial: Config = load_serve_config_at(path, opts, true)?
+            assert initial.server.path == "/override"
+            assert initial.server.secret == "env-secret"
+            provide { ActiveConfig.Live(move initial) } {
+                std.sys.write_text(path, r#"
+server:
+  path: /new-file-path
+  secret: other-file-secret
+
+octocat/demo:
+  - name: from-file-2
+    event: push
+    sh: "true"
+"#)?
+                assert reload_active_config(settings)
+                let cfg: Config = ActiveConfig.current()
+                assert cfg.server.path == "/override"
+                assert cfg.server.secret == "env-secret"
+                assert cfg.repositories[0].commands[0].name == "from-file-2"
+
+                std.sys.Env.Test.unset("HOOKD_TEST_SECRET")
+                assert !reload_active_config(settings)
+                assert ActiveConfig.current().repositories[0].commands[0].name == "from-file-2"
+            }
+        }
+    }
+}
+
+test "reload watch layer handles SIGHUP and forwards it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-reload-signal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = std.r#test.TempDir.join(tmp, "hookd.yaml")?
+        std.sys.write_text(path, r#"
+server:
+  path: /
+
+octocat/demo:
+  - name: first
+    event: push
+    sh: "true"
+"#)?
+        let opts: Options = Options {}
+        let settings: ReloadSettings = ReloadSettings {
+            config_file: path.clone(),
+            opts: opts.clone(),
+            default_user_mode: true,
+        }
+        let initial: Config = load_serve_config_at(path, opts, true)?
+        provide { std.sys.Signals.Test } {
+            provide { std.sys.Stdio.Capture, ActiveConfig.Live(move initial) } {
+                let sig = std.sys.Signals.open([std.sys.Signal.Hup])?
+                defer { std.sys.Signals.close(move sig) ?? () }
+                std.sys.write_text(path, r#"
+server:
+  path: /hooks
+
+octocat/demo:
+  - name: second
+    event: push
+    sh: "true"
+"#)?
+                provide { Signals.ReloadWatch(Option.Some(settings)) } {
+                    std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+                    let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(sig)?
+                    assert got is .Some(.Hup)
+                    let cfg: Config = ActiveConfig.current()
+                    assert cfg.server.path == "/hooks"
+                    assert cfg.repositories[0].commands[0].name == "second"
+                    let err: str = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("hookd: reloaded configuration from '$path'")
+                }
+            }
+        }
+    }
+}
+
+test "reloadable hook app routes and authenticates from the active config" {
+    provide {
+        std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue,
+        ActiveConfig.Live(reload_base_config()?),
+    } {
+        provide { HookApp.Reloadable } {
+            let payload: str = r#"{"repository":{"full_name":"octocat/demo"}}"#
+            let first = http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-old", payload)
+            assert first.status == 401u16
+            ActiveConfig.replace(reload_next_config()?)
+            assert http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-old-2", payload).status == 404u16
+            let unauth = http.call(http.Method.Post, "/hooks", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-new", payload)
+            assert unauth.status == 401u16
+            assert http.call(http.Method.Get, "/metrics").status == 200u16
+        }
+    }
+}

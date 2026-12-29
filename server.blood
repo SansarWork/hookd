@@ -198,6 +198,34 @@ pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, Delivery
     }
 }
 
+/// Hot-reloadable in-memory app: routes and webhook handling read the active config per call.
+pub layer HookApp.Reloadable: http.App needs { ActiveConfig, DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let cfg: Config = ActiveConfig.current()
+        add_webhook_routes(mut b, cfg.server.path)?
+        add_health_routes(mut b)?
+        let metrics_endpoint: str = effective_metrics_endpoint(cfg.server)
+        if metrics_endpoint.len() > 0u64 {
+            b.add(http.Method.Get, metrics_endpoint, METRICS_ROUTE_ID)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match http.Request.route_id(req) {
+            HEALTHZ_ROUTE_ID => healthz_response(),
+            READYZ_ROUTE_ID => readyz_response(),
+            METRICS_ROUTE_ID => metrics_response(),
+            _ => {
+                let cfg: Config = ActiveConfig.current()
+                handle_webhook(cfg, req)
+            },
+        }
+    }
+}
+
 priv fn add_webhook_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
     let canonical: str = normalize_route_path(path)
     b.add(http.Method.Post, canonical, 0u32)?
@@ -240,6 +268,18 @@ pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecu
         let response: http.Response = std.sync.Shared.with<WorkerState, http.Response>(state, |st: WorkerState| -> http.Response {
             handle_webhook(st.cfg, req)
         })
+        http.Outcome.Reply(move response)
+    }
+}
+
+/// Hot-reloadable webhook worker: reads the current config snapshot per request.
+pub layer HookWorker.Reloadable: http.WorkerHandler needs { ActiveConfig, DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.Request.route_id(req) == METRICS_ROUTE_ID {
+            return http.Outcome.Reply(metrics_response())
+        }
+        let cfg: Config = ActiveConfig.current()
+        let response: http.Response = handle_webhook(cfg, req)
         http.Outcome.Reply(move response)
     }
 }
@@ -297,8 +337,58 @@ pub layer HookExchange.WithMetricsAt(path: str, metrics_endpoint: str): http.Exc
     }
 }
 
+/// Reactor-side routes rebuilt from the active configuration on every reload.
+pub layer HookExchange.Reloadable: http.Exchange needs { DeliveryExecutor, ActiveConfig } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let cfg: Config = ActiveConfig.current()
+        add_exchange_routes(mut b, cfg.server.path, effective_metrics_endpoint(cfg.server))?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_exchange_request(mut req)
+    }
+}
+
+/// Validates that the configured webhook/metrics routes compile before swapping a reloaded config.
+pub fn route_config_error(cfg: Config) -> Option<ConfigError> {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    try {
+        add_exchange_routes(mut b, cfg.server.path.clone(), effective_metrics_endpoint(cfg.server))?
+        let _router: http.Router = b.compile()?
+        Option.None
+    } catch {
+        http.RouteConflict.InvalidPattern { path, reason, .. } => {
+            let err: ConfigError = ConfigError {
+                message: "invalid webhook path '$path': $reason",
+                code: ErrorCode.CfgInvalidValue,
+                hint: "use a path starting with '/', for example / or /hooks",
+            }
+            Option.Some(err)
+        },
+        _ => {
+            let err: ConfigError = ConfigError {
+                message: "configured webhook and metrics routes conflict with each other or /healthz and /readyz",
+                code: ErrorCode.CfgConflict,
+                hint: "keep server.path and server.metrics.endpoint distinct from /healthz and /readyz and from each other",
+            }
+            Option.Some(err)
+        },
+    }
+}
+
 /// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
 pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
+    serve_config_inner(move cfg, Option.None)
+}
+
+/// Like [[serve_config]], also enabling SIGHUP config hot reload from `settings.config_file`.
+pub fn serve_config_reloadable(move cfg: Config, move settings: ReloadSettings) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
+    serve_config_inner(move cfg, Option.Some(move settings))
+}
+
+priv fn serve_config_inner(
+    move cfg: Config, reload: Option<ReloadSettings>,
+) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
     defer Telemetry.shutdown()
     try {
         let user_mode_default: bool = cfg.default_user_mode
@@ -318,14 +408,14 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         let drain_ms: u64 = drain_secs.saturating_mul(1000u64)
         let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
         let base_env: Vec<str> = base_env_from_map(env_map)
-        let executor_cfg: Config = cfg.clone()
+        let active_initial: Config = cfg.clone()
         for repo in cfg.repositories {
             for cmd in repo.commands {
                 let events_text: str = std.text.join(event_patterns(cmd), ", ")
                 std.sys.Stdio.eprintln("hookd: loaded '${repo.name}: ${cmd.name}' on $events_text")
             }
         }
-        let signals = std.sys.Signals.open([.Int, .Term])?
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
         defer signals.close() ?? ()
         let max_workers: u64 = http.WorkerPool.max_workers()
         let workers: u64 = resolve_workers(configured_workers, max_workers)
@@ -335,54 +425,56 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
             offload: http.OffloadOptions { max_in_flight, retry_after_secs: Option.Some(retry_after_secs) },
         })?
         defer pool.release()
-        provide { ShutdownTracker.Live } {
-            provide { DeliveryExecutor.Queue } {
-                recover_pending_deliveries(executor_cfg)
-                provide { DeliveryWorker.Runner(executor_cfg, base_env, env_map, user_mode_default) } {
-                    provide { Signals.DrainWatch(drain_secs) } {
-                        provide { HookWorker(move cfg), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
-                            scope {
-                                let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
-                                let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                                for _ in 0u64..workers {
-                                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { DeliveryWorker.run() }
-                                    worker_tasks.push_linear(move task)
+        provide { ActiveConfig.Live(move active_initial) } {
+            provide { ShutdownTracker.Live } {
+                provide { DeliveryExecutor.Queue } {
+                    recover_pending_deliveries(cfg.clone())
+                    provide { DeliveryWorker.Reloadable(base_env, env_map, user_mode_default) } {
+                        provide { Signals.DrainWatch(drain_secs), Signals.ReloadWatch(reload) } {
+                            provide { HookWorker.Reloadable, http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+                                scope {
+                                    let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+                                    let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                                    for _ in 0u64..workers {
+                                        let task: std.tasks.Task<(), std.tasks.NoError> = fork { DeliveryWorker.run() }
+                                        worker_tasks.push_linear(move task)
+                                    }
+                                defer {
+                                    DeliveryExecutor.shutdown()
+                                    for task in move worker_tasks {
+                                        std.tasks.Task.join_ok<()>(move task)
+                                    }
+                                    pool.close()
+                                    std.tasks.Task.join_ok<()>(move pool_task)
                                 }
-                            defer {
-                                DeliveryExecutor.shutdown()
-                                for task in move worker_tasks {
-                                    std.tasks.Task.join_ok<()>(move task)
+                                provide { http.WorkerLane.FromPool(pool), HookExchange.Reloadable } {
+                                    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                                        addr,
+                                        port,
+                                        drain_ms,
+                                        config: http.Config { max_body },
+                                    })?
+                                    defer handle.release()
+                                    std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
+                                    std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
+                                    if Telemetry.enabled() {
+                                        std.sys.Stdio.eprintln("hookd: OpenTelemetry enabled")
+                                    }
+                                    if !has_secret {
+                                        std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                                    }
+                                    if metrics_endpoint.len() > 0u64 {
+                                        std.sys.Stdio.eprintln("hookd: Prometheus metrics enabled at http://$host:$port$metrics_endpoint")
+                                    }
+                                    std.sys.Stdio.eprintln("hookd: send webhooks to http://$host:$port$path; health: http://$host:$port$HEALTHZ_PATH and $READYZ_PATH; press Ctrl-C to stop")
+                                    server.run_on_signals(signals)?
                                 }
-                                pool.close()
-                                std.tasks.Task.join_ok<()>(move pool_task)
-                            }
-                            provide { http.WorkerLane.FromPool(pool), HookExchange.WithMetricsAt(path.clone(), metrics_endpoint.clone()) } {
-                                let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-                                    addr,
-                                    port,
-                                    drain_ms,
-                                    config: http.Config { max_body },
-                                })?
-                                defer handle.release()
-                                std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
-                                std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
-                                if Telemetry.enabled() {
-                                    std.sys.Stdio.eprintln("hookd: OpenTelemetry enabled")
                                 }
-                                if !has_secret {
-                                    std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
-                                }
-                                if metrics_endpoint.len() > 0u64 {
-                                    std.sys.Stdio.eprintln("hookd: Prometheus metrics enabled at http://$host:$port$metrics_endpoint")
-                                }
-                                std.sys.Stdio.eprintln("hookd: send webhooks to http://$host:$port$path; health: http://$host:$port$HEALTHZ_PATH and $READYZ_PATH; press Ctrl-C to stop")
-                                server.run_on_signals(signals)?
-                            }
                             }
                         }
                     }
+                    ShutdownTracker.finish()
                 }
-                ShutdownTracker.finish()
             }
         }
         std.sys.Stdio.eprintln("hookd: stopped")

@@ -14,7 +14,7 @@ pub layer ConcurrencyGate.Disabled: ConcurrencyGate {
 
 priv struct ConcurrencyState {
     keys: Vec<str>,
-    locks: Vec<std.sync.Semaphore>,
+    locks: Vec<std.sync.Shared<std.sync.Semaphore>>,
 }
 
 /// Unique non-empty `concurrency` groups configured on any command, in config order.
@@ -30,16 +30,16 @@ pub fn concurrency_groups(cfg: Config) -> Vec<str> {
     groups
 }
 
-priv fn make_group_locks(count: u64) -> Vec<std.sync.Semaphore> {
-    let locks: Vec<std.sync.Semaphore> = Vec.with_capacity(count)
+priv fn make_group_locks(count: u64) -> Vec<std.sync.Shared<std.sync.Semaphore>> {
+    let locks: Vec<std.sync.Shared<std.sync.Semaphore>> = Vec.new_linear<std.sync.Shared<std.sync.Semaphore>>()
     for _ in 0..count {
-        locks.push(std.sync.Semaphore.new(1u64))
+        locks.push_linear(std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64)))
     }
     locks
 }
 
 priv fn concurrency_state_new(move keys: Vec<str>) -> ConcurrencyState {
-    let locks: Vec<std.sync.Semaphore> = make_group_locks(keys.len())
+    let locks: Vec<std.sync.Shared<std.sync.Semaphore>> = make_group_locks(keys.len())
     ConcurrencyState { keys, locks }
 }
 
@@ -54,25 +54,66 @@ priv fn concurrency_group_index(keys: [str], group: str) -> Option<u64> {
     Option.None
 }
 
-/// Layer holding one exclusive semaphore per configured concurrency group.
+/// Returns a shared handle to the group's semaphore, creating it on first use so concurrency
+/// groups added by a hot config reload are enforced without restarting.
+priv fn concurrency_group_lock(state: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>, group: str) -> std.sync.Shared<std.sync.Semaphore> {
+    std.sync.Shared.with_mutex<ConcurrencyState, std.sync.Shared<std.sync.Semaphore>>(state, |mut st: ConcurrencyState| -> std.sync.Shared<std.sync.Semaphore> {
+        match concurrency_group_index(st.keys.view_of(), group) {
+            .Some(index) => std.sync.Shared.share<std.sync.Semaphore>(st.locks[index]),
+            .None => {
+                let created: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64))
+                let handle: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.share<std.sync.Semaphore>(created)
+                st.keys.push(group.clone())
+                st.locks.push_linear(move created)
+                handle
+            },
+        }
+    })
+}
+
+priv fn concurrency_state_init(move groups: Vec<str>) -> std.sync.Shared<std.sync.Mutex<ConcurrencyState>> {
+    std.sync.Shared.new_mutex<ConcurrencyState>(concurrency_state_new(move groups))
+}
+
+priv fn concurrency_state_drop(move state: std.sync.Shared<std.sync.Mutex<ConcurrencyState>>) {
+    std.sync.Shared.release_mutex_with<ConcurrencyState>(move state, |move st: ConcurrencyState| {
+        for handle in move st.locks {
+            std.sync.Shared.release<std.sync.Semaphore>(move handle)
+        }
+    })
+}
+
+/// Layer holding one exclusive semaphore per concurrency group, created on demand.
 pub layer ConcurrencyGate.Locks(move groups: Vec<str>): ConcurrencyGate {
-    let state: ConcurrencyState = concurrency_state_new(move groups)
+    let state: std.sync.Shared<std.sync.Mutex<ConcurrencyState>> = concurrency_state_init(move groups)
+    defer concurrency_state_drop(move state)
 
     fn acquire(group: str) {
-        match concurrency_group_index(state.keys.view_of(), group) {
-            .Some(index) => {
-                state.locks[index].acquire(1u64)
-            },
-            .None => {},
+        if group.len() == 0u64 {
+            return
         }
+        let handle: std.sync.Shared<std.sync.Semaphore> = concurrency_group_lock(state, group)
+        std.sync.Shared.with<std.sync.Semaphore, ()>(handle, |sem: std.sync.Semaphore| {
+            sem.acquire(1u64)
+        })
+        std.sync.Shared.release<std.sync.Semaphore>(move handle)
     }
 
     fn release(group: str) {
-        match concurrency_group_index(state.keys.view_of(), group) {
-            .Some(index) => {
-                state.locks[index].release(1u64)
-            },
-            .None => {},
+        if group.len() == 0u64 {
+            return
+        }
+        let found: Option<std.sync.Shared<std.sync.Semaphore>> = std.sync.Shared.with_mutex<ConcurrencyState, Option<std.sync.Shared<std.sync.Semaphore>>>(state, |mut st: ConcurrencyState| -> Option<std.sync.Shared<std.sync.Semaphore>> {
+            match concurrency_group_index(st.keys.view_of(), group) {
+                .Some(index) => Option.Some(std.sync.Shared.share<std.sync.Semaphore>(st.locks[index])),
+                .None => Option.None,
+            }
+        })
+        if move found is .Some(handle) {
+            std.sync.Shared.with<std.sync.Semaphore, ()>(handle, |sem: std.sync.Semaphore| {
+                sem.release(1u64)
+            })
+            std.sync.Shared.release<std.sync.Semaphore>(move handle)
         }
     }
 }

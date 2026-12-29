@@ -3,6 +3,7 @@
 # Point a GitHub repository or organization webhook at:
 #   http://<host>:<port><path>   (Content type: application/json)
 # Set the same secret in GitHub and in GITHUB_WEBHOOK_SECRET (or server.secret).
+# Send SIGHUP to reload this file without dropping the listener; invalid reloads keep the old config.
 # Test locally without GitHub:
 #   hookd test --event issues --repository octocat/hello-world --action opened --dry-run
 

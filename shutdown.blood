@@ -76,7 +76,8 @@ pub layer ShutdownTracker.Live: ShutdownTracker needs { std.sys.Stdio } {
 }
 
 /// Intercepts SIGINT/SIGTERM read by `run_on_signals`, logs the in-flight execution count
-/// from `DeliveryExecutor`, and forwards every signal to the HTTP server unchanged.
+/// from `DeliveryExecutor`, and forwards every signal to the HTTP server unchanged. SIGHUP is
+/// handled separately by `Signals.ReloadWatch` and does not start draining.
 pub layer Signals.DrainWatch(drain_secs: u64): std.sys.Signals needs { std.sys.Signals, ShutdownTracker, DeliveryExecutor } {
     fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
         let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(w)?

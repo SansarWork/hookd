@@ -1,0 +1,175 @@
+namespace hookd
+
+/// Immutable snapshot of the active configuration plus its generation counter.
+priv struct ActiveConfigState {
+    cfg: Config,
+    generation: u64 = 0u64,
+}
+
+/// Atomically swappable configuration shared by the webhook workers and delivery runners.
+/// Readers take a complete snapshot, so a reload never exposes a half-applied config.
+pub shareable service ActiveConfig {
+    /// Returns the current configuration snapshot.
+    fn current() -> Config;
+    /// Atomically replaces the active configuration and bumps the generation.
+    fn replace(move next: Config);
+    /// Number of successful swaps since startup (0 for the initial configuration).
+    fn generation() -> u64;
+}
+
+priv fn active_config_state_new(move initial: Config) -> std.sync.Shared<std.sync.Mutex<ActiveConfigState>> {
+    std.sync.Shared.new_mutex<ActiveConfigState>(ActiveConfigState { cfg: move initial })
+}
+
+/// Process-wide active configuration store.
+pub layer ActiveConfig.Live(move initial: Config): ActiveConfig {
+    let state: std.sync.Shared<std.sync.Mutex<ActiveConfigState>> = active_config_state_new(move initial)
+
+    fn current() -> Config {
+        std.sync.Shared.with_mutex<ActiveConfigState, Config>(state, |mut st: ActiveConfigState| -> Config {
+            st.cfg.clone()
+        })
+    }
+
+    fn replace(move next: Config) {
+        std.sync.Shared.with_mutex<ActiveConfigState, ()>(state, |mut st: ActiveConfigState| {
+            let _old: Config = std.mem.replace<Config>(mut st.cfg, move next)
+            st.generation = st.generation.saturating_add(1u64)
+        })
+    }
+
+    fn generation() -> u64 {
+        std.sync.Shared.with_mutex<ActiveConfigState, u64>(state, |mut st: ActiveConfigState| -> u64 {
+            st.generation
+        })
+    }
+}
+
+/// Everything needed to reload `serve` from the same config path with the same CLI overrides.
+pub struct ReloadSettings {
+    pub config_file: str
+    pub opts: Options = Options {}
+    pub default_user_mode: bool = true
+}
+
+/// Applies the same CLI overrides and secret resolution used at `serve` startup.
+pub fn apply_serve_options(move cfg: Config, opts: Options) -> Config needs { std.sys.Env } fails { ConfigError } {
+    if opts.host.len() > 0u64 {
+        let host: str = opts.host.trim()
+        let parsed_ok: bool = try {
+            let _ = parse_host(host)?
+            true
+        } catch {
+            ConfigError { message, hint, .. } => {
+                let err: ConfigError = cli_error_for_option(opts, "--host", issue(ErrorCode.CliInvalidValue, message, hint))
+                fail err
+            },
+        }
+        let _ = parsed_ok
+        cfg.server.host = host
+    }
+    if opts.port is .Some(port) {
+        cfg.server.port = port
+    }
+    if opts.path.len() > 0u64 {
+        let path: str = opts.path.trim()
+        if !valid_route_path(path) {
+            let err: ConfigError = cli_error_for_option(
+                opts,
+                "--path",
+                issue(ErrorCode.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
+            fail err
+        }
+        cfg.server.path = normalize_route_path(path)
+    }
+    if opts.provider.len() > 0u64 {
+        cfg.server.provider = canonical_provider_setting(opts.provider) ?? DEFAULT_PROVIDER
+    }
+    if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
+        let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
+        let env_use: Option<ArgUse> = arg_use_by_name(opts, "--secret-env")
+        let picked: Option<ArgUse> = match (secret_use, env_use) {
+            (.Some(a), .Some(b)) => if a.position >= b.position { Option.Some(a) } else { Option.Some(b) },
+            (.Some(a), .None) => Option.Some(a),
+            (.None, .Some(b)) => Option.Some(b),
+            (.None, .None) => Option.None,
+        }
+        let message: str = "use only one of --secret and --secret-env"
+        let hint: str = "pass either --secret SECRET or --secret-env VAR, not both"
+        match picked {
+            .Some(use) => fail cli_error_from_use(use, issue(ErrorCode.CliConflict, message, hint)),
+            .None => fail cfg_error(ErrorCode.CliConflict, message, hint),
+        }
+    }
+    if opts.secret is .Some(secret) {
+        cfg.server.secret = secret.clone()
+        cfg.server.secret_env = ""
+    }
+    if opts.secret_env.len() > 0u64 {
+        cfg.server.secret_env = opts.secret_env.trim()
+        cfg.server.secret = ""
+    }
+    let secret: str = resolve_secret(cfg.server, Option.None)?
+    cfg.server.secret = secret
+    cfg.server.secret_env = ""
+    cfg
+}
+
+/// Reads, validates and overrides a config file at the explicit path `config_file`.
+pub fn load_serve_config_at(
+    config_file: str, opts: Options, default_user_mode: bool,
+) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {
+    let cfg: Config = load_config_file_for_host(config_file, default_user_mode)?
+    apply_serve_options(move cfg, opts)?
+}
+
+/// Re-reads and validates a config file, then atomically swaps the active configuration.
+/// Validation failures log the standard `HOOKD-*` diagnostic and keep the previous config.
+pub fn reload_active_config(settings: ReloadSettings) -> bool needs { ActiveConfig, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let next: Config = try {
+        load_serve_config_at(settings.config_file, settings.opts, settings.default_user_mode)?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            std.sys.Stdio.eprintln("hookd: config reload failed; keeping the previous configuration")
+            return false
+        },
+    }
+    if route_config_error(next) is .Some(err) {
+        say_diagnostic(err)
+        std.sys.Stdio.eprintln("hookd: config reload failed; keeping the previous configuration")
+        return false
+    }
+    let previous: Config = ActiveConfig.current()
+    if previous.server.host != next.server.host || previous.server.port != next.server.port {
+        std.sys.Stdio.eprintln("hookd: listener stays on ${previous.server.host}:${previous.server.port}; restart hookd to apply server.host or server.port changes")
+    }
+    if previous.server.workers != next.server.workers
+        || previous.server.queue_depth != next.server.queue_depth
+        || previous.server.retry_after_secs != next.server.retry_after_secs
+        || previous.server.drain_secs != next.server.drain_secs
+        || previous.server.max_body_bytes != next.server.max_body_bytes {
+        std.sys.Stdio.eprintln("hookd: server workers, queue_depth, retry_after_secs, drain_secs and max_body_bytes changes require a restart")
+    }
+    let commands: u64 = command_count(next)
+    let repositories: u64 = next.repositories.len()
+    ActiveConfig.replace(move next)
+    let generation: u64 = ActiveConfig.generation()
+    std.sys.Stdio.eprintln("hookd: reloaded configuration from '${settings.config_file}' ($commands command(s) in $repositories repository scope(s), generation $generation)")
+    true
+}
+
+/// Intercepts SIGHUP as read by `run_on_signals`, validates and swaps the config, and forwards
+/// every signal (including SIGHUP so the HTTP server recompiles its routes).
+pub layer Signals.ReloadWatch(settings: Option<ReloadSettings>): std.sys.Signals needs { std.sys.Signals, ActiveConfig, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(w)?
+        if sig is .Some(.Hup) {
+            if settings is .Some(spec) {
+                let _ = reload_active_config(spec)
+            }
+        }
+        sig
+    }
+    ..
+}
