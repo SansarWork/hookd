@@ -34,7 +34,8 @@ you configure for one or many events.
 - Works with any GitHub webhook event, including branch/tag `create` and `delete`, `release`
   (including drafts), `package`, and `registry_package` (including container images).
 - Passes event metadata to commands through `HOOKD_*` environment variables and writes the
-  raw JSON payload to a temporary file named by `HOOKD_PAYLOAD_PATH`.
+  raw JSON payload to an owner-only temporary file (`0600` on POSIX) named by `HOOKD_PAYLOAD_PATH`.
+- Redacts configured webhook secrets as `[REDACTED]` from logged command output and errors.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
   optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
@@ -638,7 +639,8 @@ Quadlet commands:
 - Windows-style paths are accepted for `--config`, `--payload`, `server.cwd`, command `cwd`, and
   other path fields; CLI values are not Unix-path-normalized.
 - Payload temp files use the host temp directory (`TEMP`, `TMP`, `TMPDIR`, then
-  `%SystemRoot%\Temp` on Windows) instead of a hard-coded `/tmp`.
+  `%SystemRoot%\Temp` on Windows) instead of a hard-coded `/tmp`, with an unpredictable name
+  and owner-only permissions (`0600` on POSIX).
 - Quadlet configs and their systemd-only options (`file`, `container`, `pod`, ..., `user`, `dir`,
   `service`, `action`) are rejected on Windows with `HOOKD-CFG011`.
 
@@ -655,7 +657,7 @@ Commands inherit the server's environment plus these overrides:
 | `HOOKD_REPOSITORY` | `octocat/hello-world` | Extracted repository (`repository.full_name` on GitHub/Gitea/Bitbucket, `project.path_with_namespace` on GitLab), or empty. |
 | `HOOKD_SENDER` | `octocat` | Extracted sender (`sender.login` on GitHub/Gitea, `user.username` or `user_username` on GitLab, `actor.nickname` on Bitbucket), or empty. |
 | `HOOKD_REF` | `refs/heads/main` | Top-level `ref` from the payload (push events), or empty. |
-| `HOOKD_PAYLOAD_PATH` | `/tmp/hookd-1234-1735392000000.json` | Temporary file with the raw JSON body; removed after all matching commands finish. |
+| `HOOKD_PAYLOAD_PATH` | `/tmp/hookd-payload-1234-...` | Owner-only temporary file (`0600` on POSIX) with the raw JSON body; removed after all matching commands finish. |
 
 Example command using the payload with `jq`:
 
@@ -697,7 +699,9 @@ Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
 Startup logs list every loaded command with its repository scope and event patterns, and log
 any pending accepted deliveries found from a previous run with their strategy decisions. Each
 accepted delivery replies `202` immediately; executed commands log status, duration, and any
-trimmed stdout/stderr to standard error.
+trimmed stdout/stderr to standard error. Configured webhook secret values (`server.secret`,
+`server.secret_env`, `--secret`, or `--secret-env`) are replaced with `[REDACTED]` in logged
+command error/stdout/stderr text and in `hookd test`/`hookd replay` command reports.
 
 ### `test` options
 
@@ -1168,6 +1172,9 @@ traces (and renders them as Prometheus text at `GET /metrics`):
   `X-Gitea-Delivery`, GitLab UUID, `X-Request-UUID` for Bitbucket, ...), backed by a SQLite file
   beside the config; ids expire after 30 days and deliveries without an id are not tracked.
   Pending accepted deliveries live in the same file until executed or skipped on start.
+- Logged command stdout/stderr and errors redact configured webhook secret values, and payload
+  temp files are created exclusively with owner-only permissions (`0600` on POSIX) under an
+  unpredictable name.
 - Capture is off by default and stores full raw payloads only when
   `server.capture.enabled: true`. Captured rows expire according to `server.capture.retention`
   (default `P2W`); `hookd replay` executes from the saved payload with the current config and

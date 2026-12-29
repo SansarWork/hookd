@@ -196,6 +196,43 @@ test "init config showcases full capabilities with commented optional entries" {
     assert EXAMPLE_CONFIG.contains("HOOKD_PAYLOAD_PATH")
 }
 
+test "test command output redacts configured secret" {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stdout()
+            let cfg = Config {
+                server: ServerConfig { secret: "top-secret", cwd: "/tmp", timeout_secs: 5 },
+                repositories: [
+                    RepositoryConfig {
+                        name: "ada/demo"
+                        commands: [
+                            CommandConfig {
+                                name: "leaky"
+                                events: [EventRule.new("push")]
+                                shell: Option.Some(ShellKind.Sh)
+                                script: "echo top-secret; echo top-secret >&2; exit 1"
+                            },
+                        ]
+                    },
+                ],
+            }
+            let vars = EventVars {
+                event: "push",
+                event_name: "push",
+                action: "",
+                delivery: "d-cli-redact",
+                repository: "ada/demo",
+                sender: "s",
+                ref: "",
+            }
+            assert execute_and_report(cfg, vars, "") == 1u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert !out.contains("top-secret")
+            assert out.contains("[REDACTED]")
+        }
+    }
+}
+
 test "cmd_init writes the full config and refuses overwrite without -f or --force" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {

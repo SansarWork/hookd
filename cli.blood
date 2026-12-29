@@ -163,7 +163,7 @@ QUADLET COMMANDS:
 EVENT ENVIRONMENT:
   Commands receive HOOKD_EVENT, HOOKD_EVENT_NAME, HOOKD_ACTION,
   HOOKD_DELIVERY, HOOKD_REPOSITORY, HOOKD_SENDER, HOOKD_REF and
-  HOOKD_PAYLOAD_PATH (a temporary file holding the raw JSON payload).
+  HOOKD_PAYLOAD_PATH (a private temporary file holding the raw JSON payload).
 
 DIAGNOSTICS:
   Errors include a code such as [HOOKD-CLI003] or [HOOKD-CFG005],

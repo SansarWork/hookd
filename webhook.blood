@@ -32,21 +32,70 @@ pub struct CommandResult {
     pub message: str,
 }
 
+/// Marker substituted for configured secrets in logs and command output.
+pub const REDACTED_VALUE: str = "[REDACTED]"
+
+/// Replaces every occurrence of a non-empty `secret` in `text` with `[REDACTED]`.
+pub fn redact_secret(text: str, secret: str) -> str {
+    if secret.len() == 0u64 {
+        return text.clone()
+    }
+    text.replace(secret, REDACTED_VALUE)
+}
+
+/// Replaces every occurrence of each non-empty secret in `secrets` with `[REDACTED]`.
+pub fn redact_secrets(text: str, secrets: [str]) -> str {
+    let out: str = text.clone()
+    for secret in secrets {
+        if secret.len() > 0u64 {
+            out = out.replace(secret, REDACTED_VALUE)
+        }
+    }
+    out
+}
+
+/// Known secret values for a server config: the resolved literal secret plus the current
+/// value of `server.secret_env` when that variable is set.
+pub fn secret_values(server: ServerConfig, env: std.sys.EnvMap) -> Vec<str> {
+    let values: Vec<str> = []
+    if server.secret.len() > 0u64 {
+        values.push(server.secret.clone())
+    }
+    if server.secret_env.len() > 0u64 {
+        if env.get(server.secret_env) is .Some(value) {
+            if value.len() > 0u64 {
+                values.push(value.clone())
+            }
+        }
+    }
+    values
+}
+
 /// Logs one command result to stderr in the standard hookd format.
 pub fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } {
+    log_result_redacted(vars, res, [])
+}
+
+/// Logs one command result to stderr after redacting the given secret values.
+pub fn log_result_redacted(vars: EventVars, res: CommandResult, secrets: [str]) needs { std.sys.Stdio } {
+    let name: str = redact_secrets(res.name, secrets)
+    let status: str = redact_secrets(res.status, secrets)
+    let event: str = redact_secrets(vars.event, secrets)
+    let delivery: str = redact_secrets(vars.delivery, secrets)
     if res.ok {
-        std.sys.Stdio.eprintln("hookd: [ok] ${res.name} (${res.status}, ${res.elapsed_ms} ms) event=${vars.event} delivery=${vars.delivery}")
+        std.sys.Stdio.eprintln("hookd: [ok] $name ($status, ${res.elapsed_ms} ms) event=$event delivery=$delivery")
     } else {
-        std.sys.Stdio.eprintln("hookd: [failed] ${res.name} (${res.status}, ${res.elapsed_ms} ms) event=${vars.event} delivery=${vars.delivery}")
+        std.sys.Stdio.eprintln("hookd: [failed] $name ($status, ${res.elapsed_ms} ms) event=$event delivery=$delivery")
     }
-    if res.message.len() > 0u64 {
-        std.sys.Stdio.eprintln("hookd:   error: ${res.message}")
+    let message: str = redact_secrets(res.message, secrets)
+    if message.len() > 0u64 {
+        std.sys.Stdio.eprintln("hookd:   error: $message")
     }
-    let out_text: str = res.stdout.trim()
+    let out_text: str = redact_secrets(res.stdout.trim(), secrets)
     if out_text.len() > 0u64 {
         std.sys.Stdio.eprintln("hookd:   stdout: $out_text")
     }
-    let err_text: str = res.stderr.trim()
+    let err_text: str = redact_secrets(res.stderr.trim(), secrets)
     if err_text.len() > 0u64 {
         std.sys.Stdio.eprintln("hookd:   stderr: $err_text")
     }
@@ -303,23 +352,37 @@ pub fn run_shell_commands_filtered(cfg: Config, vars: EventVars, payload: str, b
     if cmds.len() == 0u64 {
         return results
     }
-    let tmpdir: str = std.sys.temp_dir()
-    let pid: u32 = std.sys.Process.pid()
-    let stamp: u64 = std.sys.Clock.now()
-    let payload_path: str = std.path.join(tmpdir, "hookd-$pid-$stamp.json")
-    let wrote: bool = try {
-        std.sys.write_text(payload_path, payload)?
-        true
+    let payload_file: Option<std.fs_ops.TempFile> = try {
+        let temp: std.fs_ops.TempFile = std.fs_ops.TempFile.create("hookd-payload")?
+        try {
+            temp.write_all(payload)?
+            Option.Some(temp)
+        } catch {
+            std.sys.IoError { .. } => {
+                temp.remove()
+                Option.None
+            },
+        }
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => Option.None,
     }
-    defer { std.sys.Fs.remove(payload_path) ?? () }
-    let env_path: str = if wrote { payload_path.clone() } else { "" }
+    let env_path: str = ""
+    if payload_file is .Some(temp) {
+        env_path = std.fs_ops.TempFile.path(temp).clone()
+    }
+    defer remove_payload_file(move payload_file)
     for cmd in cmds {
         let result: CommandResult = run_one_command(cfg.server, cmd, vars, env_path, base_env, default_user_mode)
         results.push(result)
     }
     results
+}
+
+priv fn remove_payload_file(move file: Option<std.fs_ops.TempFile>) needs { std.sys.Fs } {
+    match move file {
+        .Some(temp) => temp.remove(),
+        .None => {},
+    }
 }
 
 /// Executes each matching command with the host shell using a pre-snapshotted environment.

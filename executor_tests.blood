@@ -50,6 +50,51 @@ test "accepted webhook returns 202 before command runs and executor runs it late
     }
 }
 
+test "executor logs redact configured secrets from command output" {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Telemetry.Disabled } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("hookd-redact")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
+            assert prepare_delivery_log(log_path.clone()) is .None
+            let cfg = Config {
+                server: ServerConfig { secret_env: "HOOKD_EXEC_SECRET", cwd: "/tmp", timeout_secs: 5 },
+                repositories: [
+                    RepositoryConfig {
+                        name: "ada/demo"
+                        commands: [
+                            CommandConfig {
+                                name: "leaky"
+                                events: [EventRule.new("push")]
+                                shell: Option.Some(ShellKind.Sh)
+                                script: "echo exec-secret; echo exec-secret >&2; exit 1"
+                            },
+                        ]
+                    },
+                ],
+            }
+            let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOOKD_EXEC_SECRET", "exec-secret")])?
+            let base_env: Vec<str> = []
+            provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue, ShutdownTracker.Live } {
+                let payload: str = r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#
+                let job_id: u64 = match DeliveryLog.accept("d-exec-redact", "push", payload) {
+                    .Accepted { id, .. } => id,
+                    _ => {
+                        assert false
+                        0u64
+                    },
+                }
+                execute_exec_job(cfg, base_env.view_of(), env_map, true, ExecJob { id: job_id, pending: false })
+                DeliveryExecutor.done()
+            }
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert !err.contains("exec-secret")
+            assert err.contains("stdout: [REDACTED]")
+            assert err.contains("stderr: [REDACTED]")
+        }
+    }
+}
+
 test "startup pending recovery logs and skips by default" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {

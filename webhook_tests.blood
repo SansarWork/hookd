@@ -207,6 +207,81 @@ test "shell runner exposes payload path, reports failures and enforces timeout" 
     }
 }
 
+test "redact helpers and log_result redact secrets" {
+    assert redact_secret("before s3cret after", "s3cret") == "before [REDACTED] after"
+    assert redact_secret("unchanged", "") == "unchanged"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOOKD_REDACT_TEST", "env-secret")])?
+    let values: Vec<str> = secret_values(ServerConfig { secret: "literal-secret", secret_env: "HOOKD_REDACT_TEST" }, env)
+    assert values.len() == 2
+    assert redact_secrets("literal-secret and env-secret", values.view_of()) == "[REDACTED] and [REDACTED]"
+    provide { std.sys.Stdio.Capture } {
+        let vars = EventVars {
+            event: "push",
+            event_name: "push",
+            action: "",
+            delivery: "d-redact",
+            repository: "a/b",
+            sender: "s",
+            ref: "",
+        }
+        let res = CommandResult {
+            name: "leaky",
+            ok: false,
+            status: "exit 1",
+            timed_out: false,
+            elapsed_ms: 12u64,
+            stdout: "out literal-secret",
+            stderr: "err literal-secret",
+            message: "failed with literal-secret",
+        }
+        log_result_redacted(vars, res, values.view_of())
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.contains("literal-secret")
+        assert !err.contains("env-secret")
+        assert err.contains("stdout: out [REDACTED]")
+        assert err.contains("stderr: err [REDACTED]")
+        assert err.contains("error: failed with [REDACTED]")
+    }
+}
+
+test "payload temp files use private permissions" {
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled } {
+            let cfg = Config {
+                server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
+                repositories: [
+                    RepositoryConfig {
+                        name: "a/b"
+                        commands: [
+                            CommandConfig {
+                                name: "mode"
+                                events: [EventRule.new("push")]
+                                shell: Option.Some(ShellKind.Sh)
+                                script: r#"stat -c '%a' "$HOOKD_PAYLOAD_PATH" 2>/dev/null || stat -f '%Lp' "$HOOKD_PAYLOAD_PATH""#
+                            },
+                        ]
+                    },
+                ],
+            }
+            let vars = EventVars {
+                event: "push",
+                event_name: "push",
+                action: "",
+                delivery: "d-mode",
+                repository: "a/b",
+                sender: "s",
+                ref: "",
+            }
+            let results: Vec<CommandResult> = Runner.run(cfg, vars, r#"{"ok":true}"#)
+            assert results.len() == 1
+            assert results[0].ok
+            assert results[0].stdout.trim() == "600"
+        }
+    } else {
+        assert std.os.target() is .Windows || std.os.target() is .Wasm
+    }
+}
+
 test "webhook handler checks signatures and accepts deliveries asynchronously" {
     provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
         let cfg = Config {

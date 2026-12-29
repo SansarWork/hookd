@@ -50,7 +50,7 @@ server:
 #   HOOKD_REPOSITORY     e.g. octocat/hello-world
 #   HOOKD_SENDER         e.g. octocat
 #   HOOKD_REF            e.g. refs/heads/main (push events)
-#   HOOKD_PAYLOAD_PATH   path to a temporary JSON file with the raw payload
+#   HOOKD_PAYLOAD_PATH   path to a private temporary JSON file with the raw payload
 
 octocat/hello-world:
   - name: log-issue
@@ -609,7 +609,8 @@ priv fn print_dry_run_results(cfg: Config, vars: EventVars, payload: str) -> u8 
     0u8
 }
 
-priv fn execute_and_report(cfg: Config, vars: EventVars, payload: str) -> u8 needs { Runner, std.sys.Stdio } {
+priv fn execute_and_report(cfg: Config, vars: EventVars, payload: str) -> u8 needs { Runner, std.sys.Stdio, std.sys.Env } {
+    let secrets: Vec<str> = secret_values(cfg.server, std.sys.Env.snapshot())
     let results: Vec<CommandResult> = Runner.run(cfg, vars, payload)
     if results.len() == 0u64 {
         say("no commands match ${vars.event}\n")
@@ -621,17 +622,20 @@ priv fn execute_and_report(cfg: Config, vars: EventVars, payload: str) -> u8 nee
     say("matched ${results.len()} command(s):\n")
     let failed: u64 = 0u64
     for res in results {
+        let name: str = redact_secrets(res.name, secrets.view_of())
+        let status: str = redact_secrets(res.status, secrets.view_of())
         if res.ok {
-            say("  [ok] ${res.name} (${res.status}, ${res.elapsed_ms} ms)\n")
+            say("  [ok] $name ($status, ${res.elapsed_ms} ms)\n")
         } else {
             failed += 1u64
-            say("  [failed] ${res.name} (${res.status}, ${res.elapsed_ms} ms)\n")
+            say("  [failed] $name ($status, ${res.elapsed_ms} ms)\n")
         }
         if res.message.len() > 0u64 {
-            say("    error: ${res.message}\n")
+            let message: str = redact_secrets(res.message, secrets.view_of())
+            say("    error: $message\n")
         }
-        print_block("stdout", res.stdout)
-        print_block("stderr", res.stderr)
+        print_block("stdout", redact_secrets(res.stdout, secrets.view_of()))
+        print_block("stderr", redact_secrets(res.stderr, secrets.view_of()))
     }
     if failed > 0u64 {
         say("$failed command(s) failed\n")

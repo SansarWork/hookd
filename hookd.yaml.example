@@ -48,7 +48,7 @@ server:
 #   HOOKD_REPOSITORY     e.g. octocat/hello-world
 #   HOOKD_SENDER         e.g. octocat
 #   HOOKD_REF            e.g. refs/heads/main (push events)
-#   HOOKD_PAYLOAD_PATH   path to a temporary JSON file with the raw payload
+#   HOOKD_PAYLOAD_PATH   path to a private temporary JSON file with the raw payload
 
 octocat/hello-world:
   - name: log-issue
