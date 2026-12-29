@@ -83,6 +83,7 @@ pub layer Signals.DrainWatch(drain_secs: u64): std.sys.Signals needs { std.sys.S
         match sig {
             .Some(.Hup) | .None => {},
             .Some(s) => {
+                DeliveryExecutor.begin_drain()
                 ShutdownTracker.signal_received(signal_name(s), DeliveryExecutor.in_flight(), drain_secs)
             },
         }

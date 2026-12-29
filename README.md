@@ -36,6 +36,7 @@ you configure for one or many events.
 - Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
 - Checks environment-specific config up front: Quadlet requires Linux with a healthy systemd manager, and
   non-Linux hosts reject Quadlet commands before validating/starting other work.
+- Exposes loopback-safe `GET /healthz` and `GET /readyz` endpoints for watchdog and monitoring probes.
 - Exports OpenTelemetry traces over OTLP/HTTP when standard `OTEL_*` environment variables are set.
 
 ## Build
@@ -828,6 +829,8 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 | Repeated `X-GitHub-Delivery` id | `200` with `ok: true`, `accepted: false`, `duplicate: true`, and no commands queued. |
 | Missing provider event header (e.g. `X-GitHub-Event`, `X-Gitea-Event`, `X-Gitlab-Event`, `X-Event-Key`) | `400` with a JSON error. |
 | Invalid or missing provider signature/token when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
+| `GET /healthz` | `200` JSON liveness reply (`{"ok":true,"status":"ok"}`), outside the webhook route. |
+| `GET /readyz` | `200` JSON ready reply, or `503` with `status: "draining"` while shutting down. |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
@@ -843,6 +846,21 @@ Commands within one delivery run sequentially in configuration order on backgrou
 while the HTTP reactor stays free. Concurrent deliveries run in parallel up to
 `server.workers`; extra accepted deliveries wait in the durable pending spool. A `timeout_secs`
 on the command or `server` bounds each command run.
+
+## Health endpoints
+
+`hookd` serves two fixed-path `GET` endpoints on the webhook listener for systemd watchdogs and
+monitoring:
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /healthz` | `200` with `{"ok":true,"status":"ok"}` while the process is alive. |
+| `GET /readyz` | `200` with `{"ok":true,"status":"ready"}` while accepting deliveries; `503` with `{"ok":false,"status":"draining"}` during graceful shutdown drain. |
+
+- They are distinct from the configurable webhook route (`server.path`), require no secret,
+  signature, or provider event header, and are safe to probe over loopback.
+- Health requests are answered inline without occupying worker slots, writing to the delivery
+  log/pending spool, or running commands. `POST`/other methods on these paths return `405`.
 
 ## OpenTelemetry
 
@@ -930,8 +948,9 @@ tracing without stopping the server.
   system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
   writing/starting/restarting generated units.
-- `server.blood` — webhook acceptance handler (`202`), in-memory `http.App` layer, offloaded
-  `http.Exchange` / `http.WorkerHandler` layers, HTTP responses, and the serve lifecycle.
+- `server.blood` — webhook acceptance handler (`202`), loopback-safe `GET /healthz` and
+  `GET /readyz` endpoints, in-memory `http.App` layer, offloaded `http.Exchange` /
+  `http.WorkerHandler` layers, HTTP responses, and the serve lifecycle.
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, per-delivery trace sessions, span
   recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
   layers).

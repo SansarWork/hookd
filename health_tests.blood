@@ -1,0 +1,96 @@
+namespace hookd
+
+test "health endpoints answer GET on fixed paths without webhook auth or worker use" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = Config {
+            server: ServerConfig { path: "/hooks", secret: "secret", cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move cfg) } {
+            let health = http.call(http.Method.Get, "/healthz")
+            assert health.status == 200u16
+            match health.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"ok\":true")
+                    assert text.contains("\"status\":\"ok\"")
+                },
+                _ => assert false,
+            }
+
+            let ready = http.call(http.Method.Get, "/readyz")
+            assert ready.status == 200u16
+            match ready.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"ok\":true")
+                    assert text.contains("\"status\":\"ready\"")
+                },
+                _ => assert false,
+            }
+
+            // Health endpoints are not aliases for the webhook route and do not accept POSTs.
+            assert http.call(http.Method.Post, "/healthz", "", "").status == 405u16
+            assert http.call(http.Method.Post, "/readyz", "", "").status == 405u16
+            assert http.call(http.Method.Get, "/hooks").status == 405u16
+            assert http.call(http.Method.Get, "/healthz/").status == 404u16
+        }
+    }
+}
+
+test "readyz returns 503 while draining and healthz stays 200" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = Config {
+            server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        DeliveryExecutor.begin_drain()
+        provide { HookApp(move cfg) } {
+            assert http.call(http.Method.Get, "/healthz").status == 200u16
+            let ready = http.call(http.Method.Get, "/readyz")
+            assert ready.status == 503u16
+            match ready.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"ok\":false")
+                    assert text.contains("\"status\":\"draining\"")
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "HookExchange serves health endpoints inline without offloading" {
+    provide { DeliveryExecutor.Queue, HookExchange("/hooks".clone()) } {
+        let srv = http.TestServer.new()?
+        let health = http.TestServer.get(srv, "/healthz")
+        assert health.status == 200u16
+        assert health.body_text()?.contains("\"ok\":true")
+        let ready = http.TestServer.get(srv, "/readyz")
+        assert ready.status == 200u16
+        assert ready.body_text()?.contains("\"status\":\"ready\"")
+        assert http.TestServer.get(srv, "/missing").status == 404u16
+    }
+}

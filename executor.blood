@@ -20,12 +20,17 @@ pub shareable service DeliveryExecutor {
     fn in_flight() -> u64;
     /// Stops taking new work, drops queued ids (their pending rows stay), and wakes workers.
     fn shutdown();
+    /// Marks the server as draining so readiness probes report not ready during shutdown.
+    fn begin_drain();
+    /// Whether shutdown/draining has started.
+    fn draining() -> bool;
 }
 
 priv struct ExecState {
     queue: std.VecDeque<ExecJob>,
     active: u64,
     stopping: bool,
+    draining: bool = false,
 }
 
 priv fn exec_state_new() -> std.sync.Shared<std.sync.Mutex<ExecState>> {
@@ -96,9 +101,22 @@ pub layer DeliveryExecutor.Queue: DeliveryExecutor {
     fn shutdown() {
         std.sync.Shared.with_mutex<ExecState, ()>(state, |mut st: ExecState| {
             st.stopping = true
+            st.draining = true
             st.queue.clear()
         })
         wake.notify_all()
+    }
+
+    fn begin_drain() {
+        std.sync.Shared.with_mutex<ExecState, ()>(state, |mut st: ExecState| {
+            st.draining = true
+        })
+    }
+
+    fn draining() -> bool {
+        std.sync.Shared.with_mutex<ExecState, bool>(state, |mut st: ExecState| -> bool {
+            st.draining || st.stopping
+        })
     }
 }
 

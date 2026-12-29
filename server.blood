@@ -15,8 +15,33 @@ pub struct ErrorReply {
     pub error: str,
 }
 
+@derive(std.Json)
+pub struct HealthReply {
+    pub ok: bool,
+    pub status: str,
+}
+
+pub const HEALTHZ_PATH: str = "/healthz"
+pub const READYZ_PATH: str = "/readyz"
+const HEALTHZ_ROUTE_ID: u32 = 2u32
+const READYZ_ROUTE_ID: u32 = 3u32
+
 pub fn error_reply(status: u16, message: str) -> http.Response {
     http.Response.json(status, ErrorReply { ok: false, error: message.clone() })
+}
+
+/// Liveness response: the process is running and serving HTTP.
+pub fn healthz_response() -> http.Response {
+    http.Response.json(200u16, HealthReply { ok: true, status: "ok" })
+}
+
+/// Readiness response: 200 while accepting deliveries, 503 while draining on shutdown.
+pub fn readyz_response() -> http.Response needs { DeliveryExecutor } {
+    if DeliveryExecutor.draining() {
+        http.Response.json(503u16, HealthReply { ok: false, status: "draining" })
+    } else {
+        http.Response.json(200u16, HealthReply { ok: true, status: "ready" })
+    }
 }
 
 /// Resolves the webhook secret: CLI override, then `secret_env`, then the literal `secret`.
@@ -142,17 +167,23 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     }
 }
 
-/// The HTTP application: accepts GitHub webhook POSTs at `server.path` and returns immediately.
+/// The HTTP application: accepts webhook POSTs at `server.path` and exposes loopback-safe
+/// `/healthz` and `/readyz` GET endpoints outside the webhook route.
 pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_webhook_routes(mut b, cfg.server.path)?
+        add_health_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) {
             return answer
         }
-        handle_webhook(cfg, req)
+        match http.Request.route_id(req) {
+            HEALTHZ_ROUTE_ID => healthz_response(),
+            READYZ_ROUTE_ID => readyz_response(),
+            _ => handle_webhook(cfg, req),
+        }
     }
 }
 
@@ -163,6 +194,11 @@ priv fn add_webhook_routes(mut b: http.RouterBuilder, path: str) fails { http.Ro
         let with_slash: str = "${canonical}/"
         b.add(http.Method.Post, with_slash, 1u32)?
     }
+}
+
+priv fn add_health_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, HEALTHZ_PATH, HEALTHZ_ROUTE_ID)?
+    b.add(http.Method.Get, READYZ_PATH, READYZ_ROUTE_ID)?
 }
 
 priv fn add_webhook_worker_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
@@ -194,14 +230,23 @@ pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecu
     }
 }
 
-/// Reactor-side webhook routes; requests carry BodyPlan.Worker for offload to HookWorker.
-pub layer HookExchange(path: str): http.Exchange {
+/// Reactor-side routes: webhook requests carry BodyPlan.Worker for offload to HookWorker;
+/// `/healthz` and `/readyz` are answered inline without consuming worker slots.
+pub layer HookExchange(path: str): http.Exchange needs { DeliveryExecutor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_webhook_worker_routes(mut b, path)?
+        add_health_routes(mut b)?
     }
 
-    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        http.Outcome.Reply(http.Response.status(503u16))
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) {
+            return http.Outcome.Reply(answer)
+        }
+        match http.Request.route_id(req) {
+            HEALTHZ_ROUTE_ID => http.Outcome.Reply(healthz_response()),
+            READYZ_ROUTE_ID => http.Outcome.Reply(readyz_response()),
+            _ => http.Outcome.Reply(http.Response.status(503u16)),
+        }
     }
 }
 
@@ -279,7 +324,7 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
                                 if !has_secret {
                                     std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
                                 }
-                                std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host:$port$path; press Ctrl-C to stop")
+                                std.sys.Stdio.eprintln("hookd: send webhooks to http://$host:$port$path; health: http://$host:$port$HEALTHZ_PATH and $READYZ_PATH; press Ctrl-C to stop")
                                 server.run_on_signals(signals)?
                             }
                             }
