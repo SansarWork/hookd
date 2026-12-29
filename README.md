@@ -29,10 +29,14 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 ```sh
 blood check
 blood test
-blood build hookd.main -o hookd
+blood build hookd.main -o hookd --release --opt z --strip-blame
 ```
 
-The package depends on `http`, `yaml`, and `otel` (see `package.blood` and `package.lock`).
+`--opt z` optimizes for code size and `--strip-blame` drops the source-location
+and blame tables from the release executable; together they cut the binary and
+release build time substantially. `make build` runs the same command.
+The package depends on `http`, `yaml`, and `otel` (see `package.blood` and
+`package.lock`).
 
 ## Quick start
 
@@ -741,6 +745,9 @@ tracing without stopping the server.
   webhook response.
 - The telemetry only covers traces (no metrics or logs). The OTLP HTTP client allows plain
   `http://` and private/loopback collector addresses so local collectors work out of the box.
+- OTLP export uses the system `curl` program as its HTTP/TLS transport, so `curl` must be
+  available on `PATH` when tracing is enabled. All OTLP encoding, retries, compression and
+  response decoding still come from the `otel` package.
 
 ## Project layout
 
@@ -756,6 +763,8 @@ tracing without stopping the server.
 - `yaml_source.blood` — maps YAML nodes to source line/column and key-path traces.
 - `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
   layer, environment and temp payload file handling.
+- `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
+  system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
   writing/starting/restarting generated units.
 - `server.blood` — `http.App` layer, webhook handler, HTTP responses, serve lifecycle.
