@@ -1,0 +1,119 @@
+namespace hookd
+
+/// Delivery IDs older than this are pruned from the SQLite delivery log (30 days).
+const DELIVERY_LOG_RETENTION_MS: i64 = 2_592_000_000i64
+
+const DELIVERY_LOG_SCHEMA: str = r#"CREATE TABLE IF NOT EXISTS deliveries (
+    delivery TEXT PRIMARY KEY,
+    seen_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deliveries_seen_ms ON deliveries(seen_ms);"#
+
+/// Outcome of claiming an `X-GitHub-Delivery` id in the delivery log.
+pub enum ClaimResult {
+    Fresh,
+    Duplicate,
+    Failed { message: str },
+}
+
+/// Per-server delivery deduplication: `Fresh` runs the delivery and `Duplicate` skips it.
+pub shareable service DeliveryLog {
+    fn claim(delivery: str) -> ClaimResult;
+}
+
+/// Deduplication off: every delivery is treated as fresh.
+pub layer DeliveryLog.Disabled: DeliveryLog {
+    fn claim(_delivery: str) -> ClaimResult { ClaimResult.Fresh }
+}
+
+priv struct DeliveryLogState {
+    path: str,
+}
+
+/// The SQLite delivery log next to `config_file`: `hookd.yaml` -> `hookd.deliveries.sqlite3`.
+pub fn delivery_log_path(config_file: str) -> str {
+    std.path.with_extension(config_file, "deliveries.sqlite3") ?? "${config_file}.deliveries.sqlite3"
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    let ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    if ms < 0i64 { 0i64 } else { ms }
+}
+
+priv fn retention_cutoff_ms(now_ms: i64) -> i64 {
+    if now_ms > DELIVERY_LOG_RETENTION_MS {
+        now_ms - DELIVERY_LOG_RETENTION_MS
+    } else {
+        0i64
+    }
+}
+
+priv fn claim_in_db(path: str, delivery: str) -> ClaimResult needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: i64 = wall_ms()
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return ClaimResult.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    let cutoff: i64 = retention_cutoff_ms(now_ms)
+    try {
+        let _ = db.exec_params(
+            "DELETE FROM deliveries WHERE seen_ms < ?",
+            [bsqlite.OwnedVal.Int(cutoff)],
+        )?
+        let inserted: i64 = db.exec_params(
+            "INSERT INTO deliveries(delivery, seen_ms) VALUES(?, ?) ON CONFLICT(delivery) DO NOTHING",
+            [bsqlite.OwnedVal.text(delivery), bsqlite.OwnedVal.Int(now_ms)],
+        )?
+        if inserted > 0i64 {
+            ClaimResult.Fresh
+        } else {
+            ClaimResult.Duplicate
+        }
+    } catch {
+        err => ClaimResult.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+/// Creates the delivery log database/schema if needed and prunes expired delivery ids.
+/// Returns an error message when the log cannot be opened, created or written.
+pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: i64 = wall_ms()
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return Option.Some("cannot open delivery log '$path': ${std.text.show(err)}"),
+    }
+    defer bsqlite.Database.close(move db)
+    let cutoff: i64 = retention_cutoff_ms(now_ms)
+    try {
+        let _ = db.exec(DELIVERY_LOG_SCHEMA)?
+        let _ = db.exec_params(
+            "DELETE FROM deliveries WHERE seen_ms < ?",
+            [bsqlite.OwnedVal.Int(cutoff)],
+        )?
+        Option.None
+    } catch {
+        err => Option.Some("cannot initialize delivery log '$path': ${std.text.show(err)}"),
+    }
+}
+
+priv fn delivery_log_state_new(path: str) -> std.sync.Shared<std.sync.Mutex<DeliveryLogState>> {
+    std.sync.Shared.new_mutex<DeliveryLogState>(DeliveryLogState { path: path.clone() })
+}
+
+/// SQLite-backed delivery log. `DeliveryLog.Disabled` turns deduplication off.
+pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<DeliveryLogState>> = delivery_log_state_new(path)
+
+    fn claim(delivery: str) -> ClaimResult {
+        if delivery.len() == 0u64 {
+            return ClaimResult.Fresh
+        }
+        std.sync.Shared.with_mutex<DeliveryLogState, ClaimResult>(state, |mut st: DeliveryLogState| -> ClaimResult {
+            let db_path: str = st.path.clone()
+            claim_in_db(db_path, delivery)
+        })
+    }
+}

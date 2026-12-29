@@ -5,6 +5,7 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 
 - Receives GitHub webhooks over HTTP (`POST /` by default; a trailing slash is optional).
 - Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
+- Deduplicates deliveries by `X-GitHub-Delivery` using a SQLite log next to the config file.
 - Scopes commands per repository: each top-level config key is a fully qualified repository name
   (`owner/repo` or `group/sub/repo`) and only runs for matching `repository.full_name` values.
 - Matches events by name, action, or wildcard: `push`, `issues`, `issues.opened`,
@@ -35,7 +36,7 @@ blood build hookd.main -o hookd --release --opt z --strip-blame
 `--opt z` optimizes for code size and `--strip-blame` drops the source-location
 and blame tables from the release executable; together they cut the binary and
 release build time substantially. `make build` runs the same command.
-The package depends on `http`, `yaml`, and `otel` (see `package.blood` and
+The package depends on `http`, `yaml`, `otel`, and `bsqlite` (see `package.blood` and
 `package.lock`).
 
 ## Quick start
@@ -67,6 +68,10 @@ tunnel) when exposing it to GitHub.
 
 `hookd` reads `hookd.yaml` from the current directory, or `hookd.yml` when only that file
 exists, or the file named by `--config` / `-c`, or `$HOOKD_CONFIG`.
+
+`serve` also keeps a SQLite delivery log beside the config file: `hookd.yaml` uses
+`hookd.deliveries.sqlite3`, and `/etc/hookd/prod.yml` uses
+`/etc/hookd/prod.deliveries.sqlite3`. See [Delivery deduplication](#delivery-deduplication).
 
 ```yaml
 server:
@@ -560,7 +565,7 @@ hookd <command> [options]
 | --- | --- |
 | `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Stops cleanly on `SIGINT`/`SIGTERM`. |
 | `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
-| `list` | Validates the config and host environment, then prints the server settings, secret source (never the secret itself), and repository sections with their commands. |
+| `list` | Validates the config and host environment, then prints the server settings, delivery log path, secret source (never the secret itself), and repository sections with their commands. |
 | `check` (alias: `validate`) | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
 | `init [PATH]` | Writes the starter config (default `hookd.yaml`); `--force` overwrites. |
 | `help`, `version` | Print help or the version. |
@@ -668,11 +673,35 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | `HOOKD-CLI009` | Missing required option, such as `--event` for `hookd test`. |
 | `HOOKD-CLI010` | Unexpected empty command-line argument. |
 
+## Delivery deduplication
+
+`serve` records accepted deliveries in a SQLite database next to the config file
+(`hookd.yaml` -> `hookd.deliveries.sqlite3`, `prod.yml` -> `prod.deliveries.sqlite3`), so
+GitHub redeliveries and manual retries do not run the same delivery's commands twice.
+
+- The `X-GitHub-Delivery` id is claimed after the `X-GitHub-Event` and signature checks pass
+  and before any matching commands run. Deliveries without that header (or with an empty
+  value) are not deduplicated.
+- A repeated delivery logs `hookd: duplicate delivery ignored event=... delivery=...`, runs
+  no commands, and answers `200` with `ok: true`, `duplicate: true`, `matched: 0`,
+  `succeeded: 0`, `failed: 0`, and `results: []`.
+- Deliveries that match no commands are still recorded. Deduplication is at most once: a
+  manual redelivery after a failed command is skipped too. To replay an id, stop `hookd` and
+  remove its row with `sqlite3 hookd.deliveries.sqlite3 "DELETE FROM deliveries WHERE
+  delivery = 'THE-ID'"` or delete the file.
+- `serve` creates and validates the database before listening; an unreadable or corrupt log
+  stops startup with a `HOOKD-IO001` diagnostic naming the file. If a claim fails while
+  handling a delivery, the server answers `500` and runs no commands.
+- Recorded ids are pruned after 30 days when `serve` starts and on each claim.
+- `hookd test`, `check`, and `list` do not claim or modify deliveries; `list` prints the
+  delivery log path.
+
 ## HTTP behavior
 
 | Request | Response |
 | --- | --- |
-| Valid `POST` on `server.path` | `200` with JSON summary: `ok`, `event`, `delivery`, `matched`, `succeeded`, `failed`, and per-command `results` (`name`, `ok`, `status`, `timed_out`, `elapsed_ms`). |
+| Valid `POST` on `server.path` | `200` with JSON summary: `ok`, `event`, `delivery`, `matched`, `succeeded`, `failed`, `duplicate`, and per-command `results` (`name`, `ok`, `status`, `timed_out`, `elapsed_ms`). |
+| Repeated `X-GitHub-Delivery` id | `200` with `duplicate: true`, `ok: true`, `matched: 0`, and no commands run. |
 | Missing `X-GitHub-Event` | `400` with a JSON error. |
 | Invalid or missing `X-Hub-Signature-256` when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
@@ -755,6 +784,7 @@ tracing without stopping the server.
 ## Project layout
 
 - `main.blood` — minimal entry point wiring the host, task pool, and curl client.
+- `dedup.blood` — SQLite delivery log (`DeliveryLog` service) and delivery log path derivation.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
 - `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
@@ -776,14 +806,16 @@ tracing without stopping the server.
   recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
   layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
-  `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood` — tests covering CLI
-  parsing, config validation, diagnostics and source locations, matching, signatures, payload
-  parsing, shell execution, telemetry environment settings, Quadlet naming/execution, and the
-  HTTP handler through in-memory calls.
+  `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood` —
+  tests covering CLI parsing, config validation, diagnostics and source locations, matching,
+  signatures, payload parsing, shell execution, telemetry environment settings, Quadlet
+  naming/execution, delivery deduplication, and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 
 - Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
+- Delivery deduplication is at most once per `X-GitHub-Delivery` id, backed by a SQLite file
+  beside the config; ids expire after 30 days and deliveries without an id are not tracked.
 - Repository scoping relies on the payload `repository.full_name`; deliveries without it match no
   repository section.
 - The listener is HTTP-only. The HTTP reactor runs on one thread while command execution is

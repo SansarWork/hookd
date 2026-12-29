@@ -18,6 +18,7 @@ pub struct WebhookReply {
     pub succeeded: u64,
     pub failed: u64,
     pub results: Vec<ResultSummary>,
+    pub duplicate: bool,
 }
 
 @derive(std.Json)
@@ -78,7 +79,7 @@ priv fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } 
     }
 }
 
-priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_user_mode: bool) -> http.Response needs { Telemetry, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_user_mode: bool) -> http.Response needs { DeliveryLog, Telemetry, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let traceparent: str = match req.header("traceparent") {
         .Some(v) => v.trim(),
         .None => "",
@@ -136,6 +137,32 @@ priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_
         ref: fields.ref,
     }
     Telemetry.event(mut trace, vars)
+    if vars.delivery.len() > 0u64 {
+        match DeliveryLog.claim(vars.delivery) {
+            .Fresh => {},
+            .Duplicate => {
+                std.sys.Stdio.eprintln("hookd: duplicate delivery ignored event=${vars.event} delivery=${vars.delivery}")
+                Telemetry.counts(mut trace, 0u64, 0u64, 0u64)
+                Telemetry.finish(mut trace, 200u16, "")
+                let duplicate: WebhookReply = WebhookReply {
+                    ok: true,
+                    event: vars.event.clone(),
+                    delivery: vars.delivery.clone(),
+                    matched: 0u64,
+                    succeeded: 0u64,
+                    failed: 0u64,
+                    results: [],
+                    duplicate: true,
+                }
+                return http.Response.json(200u16, duplicate)
+            },
+            .Failed { message } => {
+                std.sys.Stdio.eprintln("hookd: delivery log error for delivery=${vars.delivery}: $message")
+                Telemetry.finish(mut trace, 500u16, message)
+                return error_reply(500u16, message)
+            },
+        }
+    }
     let results: Vec<CommandResult> = run_shell_commands(cfg, vars, payload, base_env, default_user_mode)
     let summaries: Vec<ResultSummary> = []
     let succeeded: u64 = 0u64
@@ -171,12 +198,13 @@ priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_
         succeeded,
         failed,
         results: summaries,
+        duplicate: false,
     }
     http.Response.json(200u16, reply)
 }
 
 /// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
-pub layer HookApp(move cfg: Config): http.App needs { Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+pub layer HookApp(move cfg: Config): http.App needs { DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_webhook_routes(mut b, cfg.server.path)?
     }
@@ -219,7 +247,7 @@ priv fn worker_state_new(move cfg: Config, move base_env: Vec<str>, move env_map
 }
 
 /// Worker-side webhook handler: runs matching commands off the reactor thread.
-pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg, move base_env, move env_map)
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -245,7 +273,7 @@ pub layer HookExchange(path: str): http.Exchange {
 }
 
 /// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
-pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, std.tasks.Tasks } {
+pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, std.tasks.Tasks } {
     defer Telemetry.shutdown()
     try {
         let user_mode_default: bool = cfg.default_user_mode

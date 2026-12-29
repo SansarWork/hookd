@@ -256,6 +256,7 @@ priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config n
 }
 /// Runs the `serve` subcommand.
 pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let config_file: str = config_path(opts.config)
     let cfg: Config = try {
         prepare_serve_config(opts, default_user_mode)?
     } catch {
@@ -264,8 +265,19 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
             return 1u8
         },
     }
+    let log_path: str = delivery_log_path(config_file)
+    if prepare_delivery_log(log_path) is .Some(message) {
+        let err: ConfigError = ConfigError {
+            message,
+            code: ErrorCode.IoFile,
+            hint: "check that the directory next to the config is writable, and that an existing delivery log is a valid SQLite file",
+            file: log_path.clone(),
+        }
+        say_diagnostic(err)
+        return 1u8
+    }
     let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
-    provide { Telemetry.FromSettings(move settings) } {
+    provide { Telemetry.FromSettings(move settings), DeliveryLog.Sqlite(log_path) } {
         serve_config(move cfg)
     }
 }
@@ -295,6 +307,7 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         let cfg: Config = load_config_file_for_host(path, default_user_mode)?
         let addr: str = "http://${cfg.server.host}:${cfg.server.port}${cfg.server.path}"
         say("config: $path\n")
+        say("delivery log: ${delivery_log_path(path)}\n")
         say("server: $addr\n")
         if cfg.server.secret_env.len() > 0u64 {
             say("secret: from environment variable ${cfg.server.secret_env}\n")

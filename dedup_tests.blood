@@ -1,0 +1,59 @@
+namespace hookd
+
+priv fn test_insert_delivery(path: str, delivery: str, seen_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO deliveries(delivery, seen_ms) VALUES(?, ?)",
+        [bsqlite.OwnedVal.text(delivery), bsqlite.OwnedVal.Int(seen_ms)],
+    )?
+}
+
+test "delivery log path sits next to the config file" {
+    assert delivery_log_path("hookd.yaml") == "hookd.deliveries.sqlite3"
+    assert delivery_log_path("a/b/hookd.yaml") == "a/b/hookd.deliveries.sqlite3"
+    assert delivery_log_path("/etc/hookd/prod.yml") == "/etc/hookd/prod.deliveries.sqlite3"
+    assert delivery_log_path("hookd") == "hookd.deliveries.sqlite3"
+    assert delivery_log_path("/x/y.z/hookd") == "/x/y.z/hookd.deliveries.sqlite3"
+}
+
+test "delivery log claims each delivery id once and persists across restarts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-dedup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
+        assert prepare_delivery_log(path.clone()) is .None
+        provide { DeliveryLog.Sqlite(path.clone()) } {
+            assert DeliveryLog.claim("d-1") is .Fresh
+            assert DeliveryLog.claim("d-1") is .Duplicate
+            assert DeliveryLog.claim("d-2") is .Fresh
+            assert DeliveryLog.claim("") is .Fresh
+            assert DeliveryLog.claim("") is .Fresh
+        }
+        // A fresh layer over the same file still remembers previously claimed ids.
+        provide { DeliveryLog.Sqlite(path.clone()) } {
+            assert DeliveryLog.claim("d-1") is .Duplicate
+            assert DeliveryLog.claim("d-2") is .Duplicate
+            assert DeliveryLog.claim("d-3") is .Fresh
+        }
+        assert std.sys.Fs.exists(path) ?? false
+    }
+}
+
+test "prepare_delivery_log prunes deliveries older than the retention window" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-dedup-prune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
+        assert prepare_delivery_log(path.clone()) is .None
+        let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+        test_insert_delivery(path.clone(), "stale", 1i64)?
+        test_insert_delivery(path.clone(), "recent", now_ms)?
+        // Re-running startup preparation prunes the stale id but keeps the recent one.
+        assert prepare_delivery_log(path.clone()) is .None
+        provide { DeliveryLog.Sqlite(path.clone()) } {
+            assert DeliveryLog.claim("stale") is .Fresh
+            assert DeliveryLog.claim("recent") is .Duplicate
+        }
+    }
+}
