@@ -207,8 +207,8 @@ test "shell runner exposes payload path, reports failures and enforces timeout" 
     }
 }
 
-test "webhook handler checks signatures and dispatches through the HTTP app" {
-    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
+test "webhook handler checks signatures and accepts deliveries asynchronously" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
         let cfg = Config {
             server: ServerConfig { secret: "test-secret", cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -232,14 +232,13 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
             let sig: str = std.enc.hex_str(tag)
             let headers: str = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-9\r\nX-Hub-Signature-256: sha256=$sig"
             let res = http.call(http.Method.Post, "/", headers, body)
-            assert res.status == 200u16
+            assert res.status == 202u16
             match res.body {
                 http.Body.Text(text) => {
                     assert text.contains("\"event\":\"issues.opened\"")
                     assert text.contains("\"delivery\":\"d-9\"")
-                    assert text.contains("\"matched\":1")
-                    assert text.contains("\"succeeded\":1")
-                    assert text.contains("\"failed\":0")
+                    assert text.contains("\"accepted\":true")
+                    assert text.contains("\"duplicate\":false")
                 },
                 _ => assert false,
             }
@@ -254,10 +253,10 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
             let other_tag: [u8; 32] = std.crypto.hmac_sha256(key, other_body)
             let other_sig: str = std.enc.hex_str(other_tag)
             let other = http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=$other_sig", other_body)
-            assert other.status == 200u16
+            assert other.status == 202u16
             match other.body {
                 http.Body.Text(text) => {
-                    assert text.contains("\"matched\":0")
+                    assert text.contains("\"accepted\":true")
                     assert text.contains("\"ok\":true")
                 },
                 _ => assert false,
@@ -267,10 +266,10 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
             let foreign_tag: [u8; 32] = std.crypto.hmac_sha256(key, foreign_body)
             let foreign_sig: str = std.enc.hex_str(foreign_tag)
             let foreign = http.call(http.Method.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$foreign_sig", foreign_body)
-            assert foreign.status == 200u16
+            assert foreign.status == 202u16
             match foreign.body {
                 http.Body.Text(text) => {
-                    assert text.contains("\"matched\":0")
+                    assert text.contains("\"accepted\":true")
                     assert text.contains("\"ok\":true")
                 },
                 _ => assert false,
@@ -282,8 +281,8 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
     }
 }
 
-test "webhook handler applies payload filters" {
-    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
+test "webhook handler accepts matching events before applying payload filters" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -304,31 +303,23 @@ test "webhook handler applies payload filters" {
         provide { HookApp(move cfg) } {
             let tag_body = r#"{"ref":"v1.0.0","ref_type":"tag","repository":{"full_name":"ada/demo"}}"#
             let tag = http.call(http.Method.Post, "/", "X-GitHub-Event: create", tag_body)
-            assert tag.status == 200u16
+            assert tag.status == 202u16
             match tag.body {
                 http.Body.Text(text) => {
-                    assert text.contains("\"matched\":1")
-                    assert text.contains("\"succeeded\":1")
+                    assert text.contains("\"accepted\":true")
                 },
                 _ => assert false,
             }
 
             let branch_body = r#"{"ref":"main","ref_type":"branch","repository":{"full_name":"ada/demo"}}"#
             let branch = http.call(http.Method.Post, "/", "X-GitHub-Event: create", branch_body)
-            assert branch.status == 200u16
-            match branch.body {
-                http.Body.Text(text) => {
-                    assert text.contains("\"matched\":0")
-                    assert text.contains("\"ok\":true")
-                },
-                _ => assert false,
-            }
+            assert branch.status == 202u16
         }
     }
 }
 
 test "webhook route accepts an optional trailing slash" {
-    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
         let cfg = Config {
             server: ServerConfig { path: "/hooks", cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -348,17 +339,17 @@ test "webhook route accepts an optional trailing slash" {
         provide { HookApp(move cfg) } {
             let body = r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#
             let without_slash = http.call(http.Method.Post, "/hooks", "X-GitHub-Event: push", body)
-            assert without_slash.status == 200u16
+            assert without_slash.status == 202u16
             let with_slash = http.call(http.Method.Post, "/hooks/", "X-GitHub-Event: push", body)
-            assert with_slash.status == 200u16
+            assert with_slash.status == 202u16
             let doubled = http.call(http.Method.Post, "/hooks//", "X-GitHub-Event: push", body)
             assert doubled.status == 404u16
         }
     }
 }
 
-test "webhook handler deduplicates deliveries by X-GitHub-Delivery" {
-    provide { std.sys.Host, ConcurrencyGate.Disabled, Telemetry.Disabled } {
+test "webhook handler deduplicates deliveries and spools accepted events" {
+    provide { std.sys.Host, Telemetry.Disabled } {
         let tmp = std.r#test.TempDir.with_prefix("hookd-http-dedup")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
@@ -379,7 +370,7 @@ test "webhook handler deduplicates deliveries by X-GitHub-Delivery" {
                 },
             ],
         }
-        provide { DeliveryLog.Sqlite(log_path.clone()) } {
+        provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue } {
             provide { HookApp(move cfg) } {
                 let body = r#"{"action":"opened","repository":{"full_name":"ada/demo"}}"#
                 let key: [u8] = "test-secret"
@@ -392,11 +383,10 @@ test "webhook handler deduplicates deliveries by X-GitHub-Delivery" {
 
                 let headers = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-dup\r\nX-Hub-Signature-256: sha256=$sig"
                 let first = http.call(http.Method.Post, "/", headers, body)
-                assert first.status == 200u16
+                assert first.status == 202u16
                 match first.body {
                     http.Body.Text(text) => {
-                        assert text.contains("\"matched\":1")
-                        assert text.contains("\"succeeded\":1")
+                        assert text.contains("\"accepted\":true")
                         assert text.contains("\"duplicate\":false")
                     },
                     _ => assert false,
@@ -406,9 +396,7 @@ test "webhook handler deduplicates deliveries by X-GitHub-Delivery" {
                 assert second.status == 200u16
                 match second.body {
                     http.Body.Text(text) => {
-                        assert text.contains("\"matched\":0")
-                        assert text.contains("\"succeeded\":0")
-                        assert text.contains("\"failed\":0")
+                        assert text.contains("\"accepted\":false")
                         assert text.contains("\"duplicate\":true")
                         assert text.contains("\"ok\":true")
                     },
@@ -418,31 +406,18 @@ test "webhook handler deduplicates deliveries by X-GitHub-Delivery" {
                 // Deliveries without X-GitHub-Delivery are never deduplicated.
                 let no_id_headers = "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$sig"
                 let no_id_first = http.call(http.Method.Post, "/", no_id_headers, body)
-                match no_id_first.body {
-                    http.Body.Text(text) => {
-                        assert text.contains("\"matched\":1")
-                        assert text.contains("\"duplicate\":false")
-                    },
-                    _ => assert false,
-                }
+                assert no_id_first.status == 202u16
                 let no_id_second = http.call(http.Method.Post, "/", no_id_headers, body)
-                match no_id_second.body {
-                    http.Body.Text(text) => {
-                        assert text.contains("\"matched\":1")
-                        assert text.contains("\"duplicate\":false")
-                    },
-                    _ => assert false,
-                }
+                assert no_id_second.status == 202u16
 
-                // A different delivery id still runs.
+                // A different delivery id is also accepted.
                 let other_headers = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-other\r\nX-Hub-Signature-256: sha256=$sig"
                 let other = http.call(http.Method.Post, "/", other_headers, body)
-                match other.body {
-                    http.Body.Text(text) => {
-                        assert text.contains("\"matched\":1")
-                        assert text.contains("\"duplicate\":false")
-                    },
-                    _ => assert false,
+                assert other.status == 202u16
+
+                match DeliveryLog.list_pending() {
+                    .Loaded { items } => assert items.len() == 4u64,
+                    .Failed { .. } => assert false,
                 }
             }
         }

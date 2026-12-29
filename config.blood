@@ -26,6 +26,7 @@ pub struct ServerConfig {
     pub queue_depth: u64 = 64
     pub retry_after_secs: u64 = 1
     pub drain_secs: u64 = 30
+    pub pending_strategy: str = "skip"
 }
 
 /// Resolves `server.workers`: `0` picks up to [[AUTO_WORKER_CAP]] workers, capped by the
@@ -43,6 +44,15 @@ pub fn resolve_workers(configured: u64, max_workers: u64) -> u64 {
 /// Total deliveries admitted at once: active workers plus waiting queue slots.
 pub fn resolve_admission_limit(workers: u64, queue_depth: u64) -> u64 {
     workers.saturating_add(queue_depth)
+}
+
+/// Effective pending-event strategy for a command: command-local override, else server default.
+pub fn effective_pending_strategy(cmd: CommandConfig, server: ServerConfig) -> str {
+    if cmd.pending_strategy.len() == 0u64 || cmd.pending_strategy == "inherit" {
+        server.pending_strategy.clone()
+    } else {
+        cmd.pending_strategy.clone()
+    }
 }
 
 /// A condition tree evaluated against the webhook JSON payload.
@@ -89,6 +99,7 @@ pub struct CommandConfig {
     pub timeout_secs: u64 = 0
     pub when: Option<Condition> = Option.None
     pub concurrency: str = ""
+    pub pending_strategy: str = ""
 }
 
 /// One repository scope: the commands that run only for deliveries from this repository.
@@ -415,7 +426,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -515,6 +526,17 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
     }
     if optional_uint(doc, id, "drain_secs", "server")? is .Some(n) {
         out.drain_secs = n
+    }
+    if optional_str(doc, id, "pending_strategy", "server")? is .Some(strategy) {
+        let trimmed: str = strategy.trim()
+        ensure_at(
+            field_node(doc, id, "pending_strategy"),
+            trimmed == "skip" || trimmed == "run",
+            ErrorCode.CfgInvalidValue,
+            "'pending_strategy' in server must be 'skip' or 'run'",
+            "use 'skip' to log and ignore pending accepted deliveries on start, or 'run' to execute them",
+        )?
+        out.pending_strategy = trimmed
     }
     out
 }
@@ -1389,7 +1411,7 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
             _ => {},
         }
     }
-    check_keys(doc, node, ["name", "event", "events", "sh", "cmd", "ps", "quadlet", "cwd", "timeout_secs", "when", "concurrency"], what)?
+    check_keys(doc, node, ["name", "event", "events", "sh", "cmd", "ps", "quadlet", "cwd", "timeout_secs", "when", "concurrency", "pending_strategy"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
         .Some(n) => {
@@ -1464,7 +1486,21 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
         },
         .None => "",
     }
-    CommandConfig { name, events, shell, script, quadlet, cwd, timeout_secs, when, concurrency }
+    let pending_strategy: str = match optional_str(doc, node, "pending_strategy", label)? {
+        .Some(value) => {
+            let trimmed: str = value.trim()
+            ensure_at(
+                field_node(doc, node, "pending_strategy"),
+                trimmed == "inherit" || trimmed == "skip" || trimmed == "run",
+                ErrorCode.CfgInvalidValue,
+                "'pending_strategy' in $label must be 'inherit', 'skip' or 'run'",
+                "use 'inherit' to follow server.pending_strategy, or 'skip'/'run' for this command only",
+            )?
+            trimmed
+        },
+        .None => "",
+    }
+    CommandConfig { name, events, shell, script, quadlet, cwd, timeout_secs, when, concurrency, pending_strategy }
 }
 
 priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> RepositoryConfig fails { ConfigError } {

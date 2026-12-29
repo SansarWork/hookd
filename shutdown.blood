@@ -65,9 +65,9 @@ pub layer ShutdownTracker.Live: ShutdownTracker needs { std.sys.Stdio } {
                 return ""
             }
             let finished: u64 = st.finished_total.saturating_sub(st.finished_before)
-            let cancelled: u64 = st.in_flight.saturating_sub(finished)
+            let pending: u64 = st.in_flight.saturating_sub(finished)
             st.triggered = false
-            "hookd: drain complete: $finished delivery(ies) drained, $cancelled cancelled"
+            "hookd: drain complete: $finished delivery(ies) drained, $pending left pending"
         })
         if message.len() > 0u64 {
             std.sys.Stdio.eprintln(message)
@@ -75,15 +75,15 @@ pub layer ShutdownTracker.Live: ShutdownTracker needs { std.sys.Stdio } {
     }
 }
 
-/// Intercepts SIGINT/SIGTERM read by `run_on_signals`, logs the in-flight delivery count
-/// from `pool`, and forwards every signal to the HTTP server unchanged.
-pub layer Signals.DrainWatch(pool: http.WorkerPool, drain_secs: u64): std.sys.Signals needs { std.sys.Signals, ShutdownTracker } {
+/// Intercepts SIGINT/SIGTERM read by `run_on_signals`, logs the in-flight execution count
+/// from `DeliveryExecutor`, and forwards every signal to the HTTP server unchanged.
+pub layer Signals.DrainWatch(drain_secs: u64): std.sys.Signals needs { std.sys.Signals, ShutdownTracker, DeliveryExecutor } {
     fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
         let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(w)?
         match sig {
             .Some(.Hup) | .None => {},
             .Some(s) => {
-                ShutdownTracker.signal_received(signal_name(s), pool.in_flight(), drain_secs)
+                ShutdownTracker.signal_received(signal_name(s), DeliveryExecutor.in_flight(), drain_secs)
             },
         }
         sig

@@ -18,6 +18,7 @@ server:
   # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
   # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
+  # pending_strategy: skip # accepted-but-unexecuted events on start: skip (default) or run
 
 # Each top-level key other than `server` is a repository scope, named by the
 # repository's fully qualified name (owner/repo, or group/sub/repo). Commands
@@ -56,6 +57,7 @@ octocat/hello-world:
   # - name: deploy
   #   events: [release.published, workflow_run.completed]
   #   concurrency: deploy-app  # one command per group at a time across deliveries
+  #   pending_strategy: inherit # pending-event start policy: inherit (default), skip or run
   #   sh: ./scripts/deploy.sh
   #   cwd: ./scripts
   #   timeout_secs: 300

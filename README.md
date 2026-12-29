@@ -5,7 +5,11 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 
 - Receives GitHub webhooks over HTTP (`POST /` by default; a trailing slash is optional).
 - Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
-- Deduplicates deliveries by `X-GitHub-Delivery` using a SQLite log next to the config file.
+- Accepts verified, non-duplicate deliveries immediately with `202 Accepted` and executes
+  commands/Quadlets asynchronously from a durable SQLite pending spool next to the config file.
+- Deduplicates deliveries by `X-GitHub-Delivery` in the same SQLite database.
+- Recovers accepted-but-unexecuted deliveries on start: logs them and applies a local command
+  or global server `pending_strategy` (`skip` default, or `run`).
 - Serializes commands that share a `concurrency` group across concurrent deliveries.
 - Scopes commands per repository: each top-level config key is a fully qualified repository name
   (`owner/repo` or `group/sub/repo`) and only runs for matching `repository.full_name` values.
@@ -87,6 +91,7 @@ server:
   # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
   # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
+  # pending_strategy: skip # accepted-but-unexecuted events on start: skip (default) or run
 
 # Each top-level key other than `server:` is a repository scope, named by the
 # repository's fully qualified name. Its commands only match deliveries whose
@@ -201,16 +206,19 @@ repository key maps to a list of commands and matches the delivery's
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
 | `timeout_secs` | `0` | Default per-command wall timeout; `0` means no limit. |
 | `max_body_bytes` | `10485760` | Largest accepted request body before the HTTP layer answers `413`. |
-| `workers` | automatic | Positive number of concurrent delivery workers. When omitted, uses up to 8 workers, capped by the host worker limit. Must be greater than 0 when set. |
-| `queue_depth` | `64` | Extra deliveries allowed to wait while all `workers` are busy. Total admitted at once is `workers + queue_depth`; `0` allows no waiting queue. |
+| `workers` | automatic | Positive number of concurrent background delivery executions (and HTTP acceptance workers). When omitted, uses up to 8 workers, capped by the host worker limit. Must be greater than 0 when set. |
+| `queue_depth` | `64` | Extra concurrent HTTP acceptance requests allowed while all `workers` are busy; requests beyond `workers + queue_depth` receive `503` + `Retry-After`. Accepted deliveries wait durably in the SQLite pending spool. |
 | `retry_after_secs` | `1` | Seconds placed in the `Retry-After` header on a `503 Service Unavailable` rejection. `0` emits `Retry-After: 0`. |
-| `drain_secs` | `30` | Graceful shutdown window after `SIGINT`/`SIGTERM` while in-flight deliveries finish and responses are still delivered. `0` closes connections immediately; running commands still finish before exit. |
+| `drain_secs` | `30` | Graceful shutdown window for open HTTP connections after `SIGINT`/`SIGTERM`. Running commands/Quadlets always finish before exit; accepted deliveries not started remain pending for the next start. `0` closes HTTP connections immediately. |
+| `pending_strategy` | `skip` | Default start-up policy for accepted deliveries whose commands/Quadlets have not executed yet: `skip` logs and ignores them, `run` executes them. Command-level `pending_strategy` overrides. |
 
-Concurrency: deliveries run in parallel up to `workers`; commands within one delivery still run
-sequentially. Up to `workers + queue_depth` deliveries are admitted at once (running or
-waiting). Deliveries beyond that receive `503 Service Unavailable` with
-`Retry-After: <retry_after_secs>`. Setting `workers` above the host's worker limit makes
-`serve` exit with an error naming the limit.
+Concurrency and execution: `serve` verifies, deduplicates, and spools a delivery before replying
+`202 Accepted`; matching commands then run asynchronously on up to `workers` background workers.
+Commands within one delivery still run sequentially. The HTTP acceptance pool uses
+`workers + queue_depth` as its admission limit for concurrent requests and sheds excess with
+`503 Service Unavailable` and `Retry-After: <retry_after_secs>`. Accepted deliveries wait in the
+durable SQLite pending spool regardless of `queue_depth`. Setting `workers` above the host's
+worker limit makes `serve` exit with an error naming the limit.
 
 CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
 `--secret`, `--secret-env`.
@@ -228,6 +236,7 @@ Each item in a repository section is a command:
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
 | `when` | no | Payload condition tree (`and`, `or`, `xor`, `not`, field comparisons). At command level it applies to every event; under an `events` mapping entry it applies only to that event. See below. |
 | `concurrency` | no | Named concurrency group; commands sharing the same group run one at a time across deliveries. See below. |
+| `pending_strategy` | no | Start-up recovery policy for this command when its delivery was accepted but not executed: `inherit` (default, use `server.pending_strategy`), `skip`, or `run`. |
 
 Unknown keys, wrong types, duplicate YAML keys, invalid repository keys, empty values,
 duplicate command names within a repository section, and invalid patterns or filter paths are
@@ -258,6 +267,29 @@ octocat/hello-world:
 - Commands within one delivery still run sequentially in configuration order. If consecutive
   commands in one delivery share a group, the lock is acquired and released around each command.
 - `hookd list` and `hookd test --dry-run` show each command's group.
+
+### Pending accepted deliveries on start
+
+Every accepted delivery is persisted in the SQLite pending spool before the `202` response is
+sent; its commands/Quadlets run asynchronously afterward. If `hookd` stops before a delivery's
+commands start (or crashes mid-delivery), that pending row stays in the database for the next
+`serve` process.
+
+On start, `hookd` logs each pending accepted event (delivery id where present, event,
+repository, and internal id) and re-matches it against the current configuration. For every
+matching command/Quadlet it resolves the effective strategy:
+
+- `pending_strategy` on the command when set to `skip` or `run` (local override);
+- otherwise `server.pending_strategy` (global default, `skip`).
+
+`skip` logs the pending command/Quadlet as ignored and removes the pending row once no command
+is selected to run. `run` logs it as selected and queues it; when a delivery has mixed strategies,
+only the commands whose effective strategy is `run` execute, and the pending row is removed
+after they finish. Default behavior (`server.pending_strategy: skip` with commands inheriting)
+is therefore to log pending accepted deliveries and skip them. New deliveries accepted after
+start always execute all matching commands; `pending_strategy` only affects startup recovery.
+If the process crashed mid-delivery, a `run` strategy may execute commands that already ran
+before the crash; the default `skip` avoids repeating side effects.
 
 ### Event patterns
 
@@ -618,8 +650,10 @@ Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
 
 `--host HOST`, `--port PORT`, `--path PATH`, `--secret SECRET`, `--secret-env VAR`.
 
-Startup logs list every loaded command with its repository scope and event patterns. Each delivery logs matched
-commands, status, duration, and any trimmed stdout/stderr to standard error.
+Startup logs list every loaded command with its repository scope and event patterns, and log
+any pending accepted deliveries found from a previous run with their strategy decisions. Each
+accepted delivery replies `202` immediately; executed commands log status, duration, and any
+trimmed stdout/stderr to standard error.
 
 ### `test` options
 
@@ -663,7 +697,7 @@ multi-line form with:
 ```text
 hookd: error [HOOKD-CFG002] hookd.yaml:2:3 (server.prot)
   unknown key 'prot' in server
-  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs
+  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs, pending_strategy
 
 hookd: error [HOOKD-CLI003] at argument 3 ('abc')
   invalid --port value 'abc': expected an integer 1..65535
@@ -721,20 +755,25 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 (`hookd.yaml` -> `hookd.deliveries.sqlite3`, `prod.yml` -> `prod.deliveries.sqlite3`), so
 GitHub redeliveries and manual retries do not run the same delivery's commands twice.
 
-- The `X-GitHub-Delivery` id is claimed after the `X-GitHub-Event` and signature checks pass
-  and before any matching commands run. Deliveries without that header (or with an empty
-  value) are not deduplicated.
-- A repeated delivery logs `hookd: duplicate delivery ignored event=... delivery=...`, runs
-  no commands, and answers `200` with `ok: true`, `duplicate: true`, `matched: 0`,
-  `succeeded: 0`, `failed: 0`, and `results: []`.
-- Deliveries that match no commands are still recorded. Deduplication is at most once: a
-  manual redelivery after a failed command is skipped too. To replay an id, stop `hookd` and
-  remove its row with `sqlite3 hookd.deliveries.sqlite3 "DELETE FROM deliveries WHERE
-  delivery = 'THE-ID'"` or delete the file.
+- After the `X-GitHub-Event` and signature checks pass, `hookd` atomically claims the
+  `X-GitHub-Delivery` id and inserts the delivery into `pending_deliveries` in one SQLite
+  transaction. Deliveries without that header (or with an empty value) are not deduplicated but
+  are still spooled (each gets a unique internal pending id).
+- A fresh delivery answers `202` with `ok: true`, `accepted: true`, `event`, `delivery`, and
+  `duplicate: false` before any command starts. Commands run in the background and log their
+  own results.
+- A repeated delivery logs `hookd: duplicate delivery ignored event=... delivery=...`, runs no
+  commands, and answers `200` with `ok: true`, `accepted: false`, and `duplicate: true`.
+- Deliveries that match no commands are still recorded and spooled; they run nothing and are
+  removed from the pending spool when executed. Deduplication is at most once: a manual
+  redelivery after a failed command is skipped too. To replay an id, stop `hookd`, remove its
+  row with `sqlite3 hookd.deliveries.sqlite3 "DELETE FROM deliveries WHERE delivery = 'THE-ID'"`
+  (and remove any matching pending row), or delete the file.
 - `serve` creates and validates the database before listening; an unreadable or corrupt log
-  stops startup with a `HOOKD-IO001` diagnostic naming the file. If a claim fails while
-  handling a delivery, the server answers `500` and runs no commands.
-- Recorded ids are pruned after 30 days when `serve` starts and on each claim.
+  stops startup with a `HOOKD-IO001` diagnostic naming the file. If claiming/spooling fails
+  while handling a delivery, the server answers `500` and runs no commands.
+- Claimed ids are pruned after 30 days when `serve` starts and on each claim. Pending rows are
+  not expired by id retention: they stay until executed or skipped on start.
 - `hookd test`, `check`, and `list` do not claim or modify deliveries; `list` prints the
   delivery log path.
 
@@ -742,47 +781,46 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 
 `serve` handles `SIGINT` and `SIGTERM` gracefully:
 
-- It immediately stops accepting new connections and logs the signal with the number of admitted
-  in-flight deliveries, for example `hookd: SIGTERM received; draining 2 in-flight delivery(ies)
+- It stops accepting new connections immediately and logs the signal with the current background
+  execution count, for example `hookd: SIGTERM received; draining 2 in-flight delivery(ies)
   (timeout 30s)`.
-- Deliveries that were already admitted (running or queued) continue during the drain window
-  `server.drain_secs` (default `30`). Responses still owed to those connections are sent with
-  `Connection: close`, and queued deliveries start as workers become free.
-- When `drain_secs` expires, connections still open are closed. Queued deliveries that have not
-  started are cancelled; commands already running are allowed to finish before the process exits,
-  although their HTTP client may no longer be connected. `drain_secs: 0` closes connections
-  immediately, cancels queued deliveries, and still waits for running commands.
-- After the worker pool has finished, `hookd` logs the drained counts, for example
-  `hookd: drain complete: 2 delivery(ies) drained, 0 cancelled`, then `hookd: stopped` and exits
-  with status `0`. Additional signals received during the drain are logged as ignored.
+- Open HTTP connections are drained for up to `server.drain_secs` (default `30`) and responses
+  are sent with `Connection: close`. Because accepted deliveries already received their `202`,
+  this normally completes immediately; `drain_secs: 0` closes connections immediately.
+- Commands and Quadlets that are already running are never cancelled or killed by shutdown;
+  `hookd` waits for them to finish before exiting.
+- Accepted deliveries whose commands/Quadlets have not started when shutdown begins are not
+  executed now. Their SQLite pending rows stay in place for the next start, where they are
+  logged and handled by the pending strategy (default: log and skip). A queued delivery counts as
+  `left pending` in the shutdown summary.
+- After running work finishes, `hookd` logs the counts, for example
+  `hookd: drain complete: 1 delivery(ies) drained, 1 left pending`, then `hookd: stopped` and
+  exits with status `0`. Additional signals received while draining are logged as ignored.
 - A running command is still bounded by its own `timeout_secs`.
 
 ## HTTP behavior
 
 | Request | Response |
 | --- | --- |
-| Valid `POST` on `server.path` | `200` with JSON summary: `ok`, `event`, `delivery`, `matched`, `succeeded`, `failed`, `duplicate`, and per-command `results` (`name`, `ok`, `status`, `timed_out`, `elapsed_ms`). |
-| Repeated `X-GitHub-Delivery` id | `200` with `duplicate: true`, `ok: true`, `matched: 0`, and no commands run. |
+| Valid `POST` on `server.path` | `202` with JSON summary: `ok`, `accepted: true`, `event`, `delivery`, `duplicate: false`. Commands execute asynchronously afterward. |
+| Repeated `X-GitHub-Delivery` id | `200` with `ok: true`, `accepted: false`, `duplicate: true`, and no commands queued. |
 | Missing `X-GitHub-Event` | `400` with a JSON error. |
 | Invalid or missing `X-Hub-Signature-256` when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
-| More than `workers + queue_depth` deliveries in flight | `503 Service Unavailable` with `Retry-After: <retry_after_secs>`. |
+| More than `workers + queue_depth` concurrent HTTP acceptance requests | `503 Service Unavailable` with `Retry-After: <retry_after_secs>`. |
 
 Only commands in repository sections matching the payload's `repository.full_name` are
 considered. Matching commands run in configuration order (repository sections in order, commands
-in each section). A failing command does not stop later commands; its failure is recorded in the
-response (`ok: false`, `failed: 1`) and logs. The HTTP status is
-still `200` so GitHub does not redeliver and duplicate successful side effects. `ping`
-deliveries follow the same matching rules as any other event.
+in each section). A failing command does not stop later commands; its failure is logged and
+recorded in command telemetry, not in the HTTP response. `ping` deliveries follow the same
+matching rules as any other event.
 
-Commands within one delivery run sequentially in configuration order. Delivery handlers run on
-a bounded `http.WorkerPool` over `std.tasks.PoolTasks`, so long-running commands do not block the
-HTTP reactor or other deliveries; concurrent deliveries run in parallel up to `server.workers`,
-and excess concurrent deliveries past `workers + server.queue_depth` receive `503 Service
-Unavailable` with `Retry-After: <server.retry_after_secs>`. A `timeout_secs` on the command or
-`server` bounds each run.
+Commands within one delivery run sequentially in configuration order on background workers
+while the HTTP reactor stays free. Concurrent deliveries run in parallel up to
+`server.workers`; extra accepted deliveries wait in the durable pending spool. A `timeout_secs`
+on the command or `server` bounds each command run.
 
 ## OpenTelemetry
 
@@ -822,22 +860,23 @@ tracing without stopping the server.
 
 ### What is traced
 
-- One **server span** per webhook delivery, named `POST <server.path>`, kind `Server`.
+- One **server span** per HTTP webhook delivery, named `POST <server.path>`, kind `Server`.
   - Continues an incoming W3C trace when the request carries `traceparent` / `tracestate`
     headers.
   - Attributes: `http.request.method`, `http.route`, `url.path`, `http.response.status_code`,
     `hookd.event`, `hookd.event.name`, `hookd.action`, `hookd.delivery`,
-    `hookd.repository`, `hookd.sender`, `hookd.ref`, `hookd.commands.matched`,
-    `hookd.commands.succeeded`, `hookd.commands.failed`.
-  - Status is `Ok` on success and `Error` on rejected deliveries or failed commands.
-- One **child span per matching command**, named `hookd.command <name>`, kind `Internal`.
+    `hookd.repository`, `hookd.sender`, `hookd.ref`.
+  - The span finishes when acceptance completes (`202`/`200`), or with status `Error` on
+    rejected deliveries.
+- One **command span per matching command** when the background executor runs it, named
+  `hookd.command <name>`, kind `Internal`.
   - Attributes: `hookd.command.name`, `hookd.command.ok`, `hookd.command.status`,
     `hookd.command.timed_out`, `hookd.command.elapsed_ms`.
   - Failed commands set status `Error` and record a `CommandFailed` exception event.
-- Finished spans are exported as one OTLP/HTTP batch after each delivery; `hookd test` flushes
-  its command spans when the run ends. Each delivery owns its trace session, so concurrent
-  worker executions keep separate server and command spans. Export errors are logged to stderr
-  and never fail the webhook response.
+- Spans are exported as one OTLP/HTTP batch after each accepted delivery's command execution
+  (`hookd test` flushes its command spans when the run ends). Background command spans are
+  independent of the short acceptance server span. Export errors are logged to stderr and never
+  fail webhook acceptance.
 - The telemetry only covers traces (no metrics or logs). The OTLP HTTP client allows plain
   `http://` and private/loopback collector addresses so local collectors work out of the box.
 - OTLP export uses the system `curl` program as its HTTP/TLS transport, so `curl` must be
@@ -847,7 +886,8 @@ tracing without stopping the server.
 ## Project layout
 
 - `main.blood` — minimal entry point wiring the host, task pool, and curl client.
-- `dedup.blood` — SQLite delivery log (`DeliveryLog` service) and delivery log path derivation.
+- `dedup.blood` — SQLite delivery log/pending spool (`DeliveryLog` service) and delivery log path derivation.
+- `executor.blood` — background delivery queue (`DeliveryExecutor`), worker loop, and startup pending recovery.
 - `shutdown.blood` — graceful drain counters/logging (`ShutdownTracker`) and signal watch layer.
 - `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
@@ -865,31 +905,37 @@ tracing without stopping the server.
   system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
   writing/starting/restarting generated units.
-- `server.blood` — webhook handler, in-memory `http.App` layer, offloaded `http.Exchange` /
-  `http.WorkerHandler` layers, HTTP responses, and the worker-pool serve lifecycle.
+- `server.blood` — webhook acceptance handler (`202`), in-memory `http.App` layer, offloaded
+  `http.Exchange` / `http.WorkerHandler` layers, HTTP responses, and the serve lifecycle.
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, per-delivery trace sessions, span
   recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
   layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
-  `concurrency_tests.blood`, `shutdown_tests.blood` — tests covering CLI parsing, config
-  validation, diagnostics and source locations, matching, signatures, payload parsing, shell
-  execution, telemetry environment settings, Quadlet naming/execution, delivery deduplication,
-  concurrency groups, graceful shutdown tracking/signals, and the HTTP handler through in-memory
-  calls.
+  `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood` — tests covering
+  CLI parsing, config validation, diagnostics and source locations, matching, signatures,
+  payload parsing, shell execution, telemetry environment settings, Quadlet naming/execution,
+  delivery deduplication, background execution, pending recovery strategies, concurrency
+  groups, graceful shutdown tracking/signals, and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 
 - Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
+- Execution is asynchronous: `serve` answers `202` after verification, dedup claim, and durable
+  pending-spool insert; commands/Quadlets run in the background. `hookd test` remains
+  synchronous.
 - Delivery deduplication is at most once per `X-GitHub-Delivery` id, backed by a SQLite file
   beside the config; ids expire after 30 days and deliveries without an id are not tracked.
+  Pending accepted deliveries live in the same file until executed or skipped on start.
 - Commands sharing a `concurrency` group serialize on an in-process lock; a command waiting for
-  its group occupies its delivery worker until the group is free, and the wait is not bounded by
-  `timeout_secs`.
+  its group occupies its background worker until the group is free, and the wait is not bounded
+  by `timeout_secs`.
 - Repository scoping relies on the payload `repository.full_name`; deliveries without it match no
   repository section.
-- The listener is HTTP-only. The HTTP reactor runs on one thread while command execution is
-  offloaded to a bounded worker pool, so long-running commands do not block other deliveries.
-  Commands within one delivery still run sequentially in configuration order.
+- The listener is HTTP-only. The HTTP reactor runs on one thread; acceptance is offloaded to
+  the HTTP worker pool and command/Quadlet execution runs asynchronously on background workers,
+  so long-running work does not block the reactor or the `202` reply. Commands within one
+  delivery still run sequentially in configuration order. Accepted deliveries not started when
+  `hookd` stops stay pending in SQLite for the next start.
 - `server.cwd` and command `cwd` are passed to the child process as given; relative paths
   depend on where `hookd` was started.

@@ -131,6 +131,7 @@ octocat/demo:
     assert cfg.server.queue_depth == 64
     assert cfg.server.retry_after_secs == 1
     assert cfg.server.drain_secs == 30
+    assert cfg.server.pending_strategy == "skip"
     assert cfg.repositories[0].commands.len() == 1
     assert cfg.repositories[0].commands[0].name == "command-1"
     assert cfg.repositories[0].commands[0].events[0].pattern == "*"
@@ -223,6 +224,12 @@ test "config reports useful YAML errors" {
 
     let negative_drain = config_error_of("server:\n  drain_secs: -1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert negative_drain.contains("'drain_secs' in server must not be negative")
+
+    let bad_pending = config_error_of("server:\n  pending_strategy: maybe\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
+    assert bad_pending.contains("'pending_strategy' in server must be 'skip' or 'run'")
+
+    let bad_command_pending = config_error_of("octocat/demo:\n  - name: deploy\n    sh: x\n    events: ['*']\n    pending_strategy: maybe\n")
+    assert bad_command_pending.contains("'pending_strategy' in command 'deploy' must be 'inherit', 'skip' or 'run'")
 
     let both_events = config_error_of("octocat/demo:\n  - event: push\n    events: [push]\n    sh: x\n")
     assert both_events.contains("only one of 'event' and 'events'")
@@ -770,4 +777,46 @@ test "concurrency settings resolve workers and admission limits" {
     assert resolve_admission_limit(8, 64) == 72
     assert resolve_admission_limit(1, 0) == 1
     assert resolve_admission_limit(std.u64.MAX, 10) == std.u64.MAX
+}
+
+
+test "config reads pending strategies and resolves local/global precedence" {
+    let cfg = parse_config(r#"
+server:
+  pending_strategy: run
+
+octocat/demo:
+  - name: inherit
+    event: push
+    sh: x
+  - name: local-skip
+    event: push
+    pending_strategy: skip
+    sh: x
+  - name: local-run
+    event: push
+    pending_strategy: run
+    sh: x
+"#)?
+    assert cfg.server.pending_strategy == "run"
+    assert cfg.repositories[0].commands[0].pending_strategy == ""
+    assert cfg.repositories[0].commands[1].pending_strategy == "skip"
+    assert cfg.repositories[0].commands[2].pending_strategy == "run"
+    assert effective_pending_strategy(cfg.repositories[0].commands[0], cfg.server) == "run"
+    assert effective_pending_strategy(cfg.repositories[0].commands[1], cfg.server) == "skip"
+    assert effective_pending_strategy(cfg.repositories[0].commands[2], cfg.server) == "run"
+
+    let default_cfg = parse_config(r#"
+octocat/demo:
+  - name: run-this
+    event: push
+    pending_strategy: run
+    sh: x
+  - name: default
+    event: push
+    sh: x
+"#)?
+    assert default_cfg.server.pending_strategy == "skip"
+    assert effective_pending_strategy(default_cfg.repositories[0].commands[0], default_cfg.server) == "run"
+    assert effective_pending_strategy(default_cfg.repositories[0].commands[1], default_cfg.server) == "skip"
 }

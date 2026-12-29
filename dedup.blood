@@ -7,7 +7,14 @@ const DELIVERY_LOG_SCHEMA: str = r#"CREATE TABLE IF NOT EXISTS deliveries (
     delivery TEXT PRIMARY KEY,
     seen_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS deliveries_seen_ms ON deliveries(seen_ms);"#
+CREATE INDEX IF NOT EXISTS deliveries_seen_ms ON deliveries(seen_ms);
+CREATE TABLE IF NOT EXISTS pending_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery TEXT NOT NULL,
+    event TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    accepted_ms INTEGER NOT NULL
+);"#
 
 /// Outcome of claiming an `X-GitHub-Delivery` id in the delivery log.
 pub enum ClaimResult {
@@ -16,14 +23,54 @@ pub enum ClaimResult {
     Failed { message: str },
 }
 
-/// Per-server delivery deduplication: `Fresh` runs the delivery and `Duplicate` skips it.
-pub shareable service DeliveryLog {
-    fn claim(delivery: str) -> ClaimResult;
+/// Outcome of accepting a verified, fresh delivery into the durable pending spool.
+pub enum AcceptResult {
+    Accepted { id: u64 },
+    Duplicate,
+    Failed { message: str },
 }
 
-/// Deduplication off: every delivery is treated as fresh.
+/// One accepted delivery whose commands/quadlets have not finished executing yet.
+pub struct PendingDelivery {
+    pub id: u64,
+    pub delivery: str,
+    pub event: str,
+    pub payload: str,
+}
+
+pub enum PendingLoad {
+    Found { item: PendingDelivery },
+    Missing,
+    Failed { message: str },
+}
+
+pub enum PendingList {
+    Loaded { items: Vec<PendingDelivery> },
+    Failed { message: str },
+}
+
+pub enum PendingDelete {
+    Done,
+    Failed { message: str },
+}
+
+/// Per-server delivery deduplication and durable pending-delivery spool.
+pub shareable service DeliveryLog {
+    fn claim(delivery: str) -> ClaimResult;
+    /// Atomically records the delivery id and queued pending delivery. Duplicate ids are not queued.
+    fn accept(delivery: str, event: str, payload: str) -> AcceptResult;
+    fn load_pending(id: u64) -> PendingLoad;
+    fn list_pending() -> PendingList;
+    fn delete_pending(id: u64) -> PendingDelete;
+}
+
+/// Deduplication/spool off: every delivery is fresh and nothing is persisted.
 pub layer DeliveryLog.Disabled: DeliveryLog {
     fn claim(_delivery: str) -> ClaimResult { ClaimResult.Fresh }
+    fn accept(_delivery: str, _event: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64 } }
+    fn load_pending(_id: u64) -> PendingLoad { PendingLoad.Missing }
+    fn list_pending() -> PendingList { PendingList.Loaded { items: [] } }
+    fn delete_pending(_id: u64) -> PendingDelete { PendingDelete.Done }
 }
 
 priv struct DeliveryLogState {
@@ -76,6 +123,139 @@ priv fn claim_in_db(path: str, delivery: str) -> ClaimResult needs { std.sys.Fs,
     }
 }
 
+priv fn accept_in_db(path: str, delivery: str, event: str, payload: str) -> AcceptResult needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: i64 = wall_ms()
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return AcceptResult.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    let cutoff: i64 = retention_cutoff_ms(now_ms)
+    try {
+        let result: AcceptResult = db.transaction_immediate<AcceptResult>(|mut tx: bsqlite.Database| -> AcceptResult {
+            let _ = tx.exec_params(
+                "DELETE FROM deliveries WHERE seen_ms < ?",
+                [bsqlite.OwnedVal.Int(cutoff)],
+            )?
+            if delivery.len() > 0u64 {
+                let inserted: i64 = tx.exec_params(
+                    "INSERT INTO deliveries(delivery, seen_ms) VALUES(?, ?) ON CONFLICT(delivery) DO NOTHING",
+                    [bsqlite.OwnedVal.text(delivery), bsqlite.OwnedVal.Int(now_ms)],
+                )?
+                if inserted == 0i64 {
+                    return AcceptResult.Duplicate
+                }
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO pending_deliveries(delivery, event, payload, accepted_ms) VALUES(?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text(delivery),
+                    bsqlite.OwnedVal.text(event),
+                    bsqlite.OwnedVal.text(payload),
+                    bsqlite.OwnedVal.Int(now_ms),
+                ],
+            )?
+            let rowid: i64 = tx.last_insert_rowid()
+            if rowid <= 0i64 {
+                fail bsqlite.Error.Usage
+            }
+            AcceptResult.Accepted { id: rowid.to_u64() }
+        })?
+        result
+    } catch {
+        err => AcceptResult.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn pending_from_row(rows: bsqlite.RowSet, row: u64) -> Option<PendingDelivery> {
+    match (rows.cell(row, 0u64), rows.cell(row, 1u64), rows.cell(row, 2u64), rows.cell(row, 3u64)) {
+        (.Some(v_id), .Some(v_delivery), .Some(v_event), .Some(v_payload)) => {
+            match (v_id.as_i64(), v_delivery.as_str(), v_event.as_str(), v_payload.as_str()) {
+                (.Some(id), .Some(delivery), .Some(event), .Some(payload)) => {
+                    if id < 0i64 {
+                        Option.None
+                    } else {
+                        Option.Some(PendingDelivery {
+                            id: id.to_u64(),
+                            delivery,
+                            event,
+                            payload,
+                        })
+                    }
+                },
+                _ => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn load_pending_in_db(path: str, id: u64) -> PendingLoad needs { std.sys.Fs } {
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return PendingLoad.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    try {
+        let rows: bsqlite.RowSet = db.query_params(
+            "SELECT id, delivery, event, payload FROM pending_deliveries WHERE id = ?",
+            [bsqlite.OwnedVal.Int(id.to_i64())],
+        )?
+        if rows.len() == 0u64 {
+            PendingLoad.Missing
+        } else {
+            match pending_from_row(rows, 0u64) {
+                .Some(item) => PendingLoad.Found { item },
+                .None => PendingLoad.Failed { message: "pending delivery row $id is malformed" },
+            }
+        }
+    } catch {
+        err => PendingLoad.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn list_pending_in_db(path: str) -> PendingList needs { std.sys.Fs } {
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return PendingList.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    try {
+        let rows: bsqlite.RowSet = db.query("SELECT id, delivery, event, payload FROM pending_deliveries ORDER BY id")?
+        let items: Vec<PendingDelivery> = Vec.with_capacity(rows.len())
+        for row in 0..rows.len() {
+            match pending_from_row(rows, row) {
+                .Some(item) => items.push(item),
+                .None => return PendingList.Failed { message: "pending delivery row $row is malformed" },
+            }
+        }
+        PendingList.Loaded { items }
+    } catch {
+        err => PendingList.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn delete_pending_in_db(path: str, id: u64) -> PendingDelete needs { std.sys.Fs } {
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw_trusted(path)?
+    } catch {
+        err => return PendingDelete.Failed { message: "cannot open delivery log '$path': ${std.text.show(err)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    try {
+        let _ = db.exec_params(
+            "DELETE FROM pending_deliveries WHERE id = ?",
+            [bsqlite.OwnedVal.Int(id.to_i64())],
+        )?
+        PendingDelete.Done
+    } catch {
+        err => PendingDelete.Failed { message: "delivery log '$path' error: ${std.text.show(err)}" },
+    }
+}
+
 /// Creates the delivery log database/schema if needed and prunes expired delivery ids.
 /// Returns an error message when the log cannot be opened, created or written.
 pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
@@ -103,7 +283,7 @@ priv fn delivery_log_state_new(path: str) -> std.sync.Shared<std.sync.Mutex<Deli
     std.sync.Shared.new_mutex<DeliveryLogState>(DeliveryLogState { path: path.clone() })
 }
 
-/// SQLite-backed delivery log. `DeliveryLog.Disabled` turns deduplication off.
+/// SQLite-backed delivery log and pending spool. `DeliveryLog.Disabled` turns both off.
 pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<DeliveryLogState>> = delivery_log_state_new(path)
 
@@ -114,6 +294,34 @@ pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys
         std.sync.Shared.with_mutex<DeliveryLogState, ClaimResult>(state, |mut st: DeliveryLogState| -> ClaimResult {
             let db_path: str = st.path.clone()
             claim_in_db(db_path, delivery)
+        })
+    }
+
+    fn accept(delivery: str, event: str, payload: str) -> AcceptResult {
+        std.sync.Shared.with_mutex<DeliveryLogState, AcceptResult>(state, |mut st: DeliveryLogState| -> AcceptResult {
+            let db_path: str = st.path.clone()
+            accept_in_db(db_path, delivery, event, payload)
+        })
+    }
+
+    fn load_pending(id: u64) -> PendingLoad {
+        std.sync.Shared.with_mutex<DeliveryLogState, PendingLoad>(state, |mut st: DeliveryLogState| -> PendingLoad {
+            let db_path: str = st.path.clone()
+            load_pending_in_db(db_path, id)
+        })
+    }
+
+    fn list_pending() -> PendingList {
+        std.sync.Shared.with_mutex<DeliveryLogState, PendingList>(state, |mut st: DeliveryLogState| -> PendingList {
+            let db_path: str = st.path.clone()
+            list_pending_in_db(db_path)
+        })
+    }
+
+    fn delete_pending(id: u64) -> PendingDelete {
+        std.sync.Shared.with_mutex<DeliveryLogState, PendingDelete>(state, |mut st: DeliveryLogState| -> PendingDelete {
+            let db_path: str = st.path.clone()
+            delete_pending_in_db(db_path, id)
         })
     }
 }

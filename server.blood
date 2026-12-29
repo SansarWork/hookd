@@ -1,24 +1,12 @@
 namespace hookd
 
 @derive(std.Json)
-pub struct ResultSummary {
-    pub name: str
-    pub ok: bool
-    pub status: str
-    pub timed_out: bool,
-    pub elapsed_ms: u64,
-}
-
-@derive(std.Json)
 pub struct WebhookReply {
-    pub ok: bool,
-    pub event: str,
-    pub delivery: str,
-    pub matched: u64,
-    pub succeeded: u64,
-    pub failed: u64,
-    pub results: Vec<ResultSummary>,
-    pub duplicate: bool,
+    pub ok: bool
+    pub accepted: bool
+    pub event: str
+    pub delivery: str
+    pub duplicate: bool
 }
 
 @derive(std.Json)
@@ -60,26 +48,7 @@ pub fn resolve_secret(server: ServerConfig, override: Option<str>) -> str needs 
     server.secret.clone()
 }
 
-priv fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } {
-    if res.ok {
-        std.sys.Stdio.eprintln("hookd: [ok] ${res.name} (${res.status}, ${res.elapsed_ms} ms) event=${vars.event} delivery=${vars.delivery}")
-    } else {
-        std.sys.Stdio.eprintln("hookd: [failed] ${res.name} (${res.status}, ${res.elapsed_ms} ms) event=${vars.event} delivery=${vars.delivery}")
-    }
-    if res.message.len() > 0u64 {
-        std.sys.Stdio.eprintln("hookd:   error: ${res.message}")
-    }
-    let out_text: str = res.stdout.trim()
-    if out_text.len() > 0u64 {
-        std.sys.Stdio.eprintln("hookd:   stdout: $out_text")
-    }
-    let err_text: str = res.stderr.trim()
-    if err_text.len() > 0u64 {
-        std.sys.Stdio.eprintln("hookd:   stderr: $err_text")
-    }
-}
-
-priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_user_mode: bool) -> http.Response needs { ConcurrencyGate, DeliveryLog, Telemetry, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
     let traceparent: str = match req.header("traceparent") {
         .Some(v) => v.trim(),
         .None => "",
@@ -137,74 +106,41 @@ priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_
         ref: fields.ref,
     }
     Telemetry.event(mut trace, vars)
-    if vars.delivery.len() > 0u64 {
-        match DeliveryLog.claim(vars.delivery) {
-            .Fresh => {},
-            .Duplicate => {
-                std.sys.Stdio.eprintln("hookd: duplicate delivery ignored event=${vars.event} delivery=${vars.delivery}")
-                Telemetry.counts(mut trace, 0u64, 0u64, 0u64)
-                Telemetry.finish(mut trace, 200u16, "")
-                let duplicate: WebhookReply = WebhookReply {
-                    ok: true,
-                    event: vars.event.clone(),
-                    delivery: vars.delivery.clone(),
-                    matched: 0u64,
-                    succeeded: 0u64,
-                    failed: 0u64,
-                    results: [],
-                    duplicate: true,
-                }
-                return http.Response.json(200u16, duplicate)
-            },
-            .Failed { message } => {
-                std.sys.Stdio.eprintln("hookd: delivery log error for delivery=${vars.delivery}: $message")
-                Telemetry.finish(mut trace, 500u16, message)
-                return error_reply(500u16, message)
-            },
-        }
+    match DeliveryLog.accept(vars.delivery, vars.event_name, payload) {
+        .Accepted { id } => {
+            let _queued: bool = DeliveryExecutor.submit(id, false)
+            Telemetry.finish(mut trace, 202u16, "")
+            let reply: WebhookReply = WebhookReply {
+                ok: true,
+                accepted: true,
+                event: vars.event.clone(),
+                delivery: vars.delivery.clone(),
+                duplicate: false,
+            }
+            http.Response.json(202u16, reply)
+        },
+        .Duplicate => {
+            std.sys.Stdio.eprintln("hookd: duplicate delivery ignored event=${vars.event} delivery=${vars.delivery}")
+            Telemetry.finish(mut trace, 200u16, "")
+            let reply: WebhookReply = WebhookReply {
+                ok: true,
+                accepted: false,
+                event: vars.event.clone(),
+                delivery: vars.delivery.clone(),
+                duplicate: true,
+            }
+            http.Response.json(200u16, reply)
+        },
+        .Failed { message } => {
+            std.sys.Stdio.eprintln("hookd: delivery log error for delivery=${vars.delivery}: $message")
+            Telemetry.finish(mut trace, 500u16, message)
+            error_reply(500u16, message)
+        },
     }
-    let results: Vec<CommandResult> = run_shell_commands(cfg, vars, payload, base_env, default_user_mode)
-    let summaries: Vec<ResultSummary> = []
-    let succeeded: u64 = 0u64
-    let failed: u64 = 0u64
-    for res in results {
-        Telemetry.command(mut trace, res)
-        log_result(vars, res)
-        if res.ok {
-            succeeded += 1u64
-        } else {
-            failed += 1u64
-        }
-        summaries.push(ResultSummary {
-            name: res.name.clone(),
-            ok: res.ok,
-            status: res.status.clone(),
-            timed_out: res.timed_out,
-            elapsed_ms: res.elapsed_ms,
-        })
-    }
-    let matched: u64 = summaries.len()
-    Telemetry.counts(mut trace, matched, succeeded, failed)
-    if failed > 0u64 {
-        Telemetry.finish(mut trace, 200u16, "$failed command(s) failed")
-    } else {
-        Telemetry.finish(mut trace, 200u16, "")
-    }
-    let reply: WebhookReply = WebhookReply {
-        ok: failed == 0u64,
-        event: vars.event.clone(),
-        delivery: vars.delivery.clone(),
-        matched,
-        succeeded,
-        failed,
-        results: summaries,
-        duplicate: false,
-    }
-    http.Response.json(200u16, reply)
 }
 
-/// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
-pub layer HookApp(move cfg: Config): http.App needs { ConcurrencyGate, DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+/// The HTTP application: accepts GitHub webhook POSTs at `server.path` and returns immediately.
+pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_webhook_routes(mut b, cfg.server.path)?
     }
@@ -213,8 +149,7 @@ pub layer HookApp(move cfg: Config): http.App needs { ConcurrencyGate, DeliveryL
         if http.unmatched_response(req) is .Some(answer) {
             return answer
         }
-        let base_env: Vec<str> = snapshot_base_env()
-        handle_webhook(cfg, req, base_env.view_of(), cfg.default_user_mode)
+        handle_webhook(cfg, req)
     }
 }
 
@@ -238,26 +173,20 @@ priv fn add_webhook_worker_routes(mut b: http.RouterBuilder, path: str) fails { 
 
 priv struct WorkerState {
     cfg: Config,
-    base_env: Vec<str>,
-    env_map: std.sys.EnvMap,
 }
 
-priv fn worker_state_new(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap) -> std.sync.Shared<WorkerState> {
-    std.sync.Shared.new<WorkerState>(WorkerState { cfg, base_env, env_map })
+priv fn worker_state_new(move cfg: Config) -> std.sync.Shared<WorkerState> {
+    std.sync.Shared.new<WorkerState>(WorkerState { cfg })
 }
 
-/// Worker-side webhook handler: runs matching commands off the reactor thread.
-pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { ConcurrencyGate, DeliveryLog, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg, move base_env, move env_map)
+/// Worker-side webhook acceptance: verifies, persists, queues for background execution, replies.
+pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
+    let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg)
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let response: http.Response = std.sync.Shared.with<WorkerState, http.Response>(state, |st: WorkerState| -> http.Response {
-            let local_env: std.sys.EnvMap = st.env_map.clone()
-            provide { std.sys.Env.Fixed(move local_env) } {
-                handle_webhook(st.cfg, req, st.base_env.view_of(), default_user_mode)
-            }
+            handle_webhook(st.cfg, req)
         })
-        ShutdownTracker.delivery_finished()
         http.Outcome.Reply(move response)
     }
 }
@@ -293,6 +222,7 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         let drain_ms: u64 = drain_secs.saturating_mul(1000u64)
         let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
         let base_env: Vec<str> = base_env_from_map(env_map)
+        let executor_cfg: Config = cfg.clone()
         for repo in cfg.repositories {
             for cmd in repo.commands {
                 let events_text: str = std.text.join(event_patterns(cmd), ", ")
@@ -310,37 +240,51 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         })?
         defer pool.release()
         provide { ShutdownTracker.Live } {
-            provide { Signals.DrainWatch(pool, drain_secs) } {
-                provide { HookWorker(move cfg, move base_env, move env_map, user_mode_default), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
-                    scope {
-                        let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
-                        defer {
-                            pool.close()
-                            std.tasks.Task.join_ok<()>(move pool_task)
-                        }
-                        provide { http.WorkerLane.FromPool(pool), HookExchange(path.clone()) } {
-                            let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-                                addr,
-                                port,
-                                drain_ms,
-                                config: http.Config { max_body },
-                            })?
-                            defer handle.release()
-                            std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
-                            std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
-                            if Telemetry.enabled() {
-                                std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+            provide { DeliveryExecutor.Queue } {
+                recover_pending_deliveries(executor_cfg)
+                provide { DeliveryWorker.Runner(executor_cfg, base_env, env_map, user_mode_default) } {
+                    provide { Signals.DrainWatch(drain_secs) } {
+                        provide { HookWorker(move cfg), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+                            scope {
+                                let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+                                let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                                for _ in 0u64..workers {
+                                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { DeliveryWorker.run() }
+                                    worker_tasks.push_linear(move task)
+                                }
+                            defer {
+                                DeliveryExecutor.shutdown()
+                                for task in move worker_tasks {
+                                    std.tasks.Task.join_ok<()>(move task)
+                                }
+                                pool.close()
+                                std.tasks.Task.join_ok<()>(move pool_task)
                             }
-                            if !has_secret {
-                                std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                            provide { http.WorkerLane.FromPool(pool), HookExchange(path.clone()) } {
+                                let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                                    addr,
+                                    port,
+                                    drain_ms,
+                                    config: http.Config { max_body },
+                                })?
+                                defer handle.release()
+                                std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
+                                std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
+                                if Telemetry.enabled() {
+                                    std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+                                }
+                                if !has_secret {
+                                    std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                                }
+                                std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host:$port$path; press Ctrl-C to stop")
+                                server.run_on_signals(signals)?
                             }
-                            std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host$port$path; press Ctrl-C to stop")
-                            server.run_on_signals(signals)?
+                            }
                         }
                     }
                 }
+                ShutdownTracker.finish()
             }
-            ShutdownTracker.finish()
         }
         std.sys.Stdio.eprintln("hookd: stopped")
         0u8

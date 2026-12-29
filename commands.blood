@@ -20,6 +20,7 @@ server:
   # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
   # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
+  # pending_strategy: skip # accepted-but-unexecuted events on start: skip (default) or run
 
 # Each top-level key other than `server` is a repository scope, named by the
 # repository's fully qualified name (owner/repo, or group/sub/repo). Commands
@@ -58,6 +59,7 @@ octocat/hello-world:
   # - name: deploy
   #   events: [release.published, workflow_run.completed]
   #   concurrency: deploy-app  # one command per group at a time across deliveries
+  #   pending_strategy: inherit # pending-event start policy: inherit (default), skip or run
   #   sh: ./scripts/deploy.sh
   #   cwd: ./scripts
   #   timeout_secs: 300
@@ -340,6 +342,9 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         if cfg.server.drain_secs != DEFAULT_DRAIN_SECS {
             say("drain timeout: ${cfg.server.drain_secs}s\n")
         }
+        if cfg.server.pending_strategy != "skip" {
+            say("pending strategy: ${cfg.server.pending_strategy}\n")
+        }
         say("commands: ${command_count(cfg)} in ${cfg.repositories.len()} repository scope(s)\n")
         for repo in cfg.repositories {
             say("  ${repo.name}\n")
@@ -372,6 +377,9 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
                 }
                 if cmd.concurrency.len() > 0u64 {
                     say("      concurrency: ${cmd.concurrency}\n")
+                }
+                if cmd.pending_strategy.len() > 0u64 {
+                    say("      pending strategy: ${cmd.pending_strategy}\n")
                 }
             }
         }
@@ -634,6 +642,9 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
                 }
                 if cmd.concurrency.len() > 0u64 {
                     say("    concurrency: ${cmd.concurrency}\n")
+                }
+                if cmd.pending_strategy.len() > 0u64 {
+                    say("    pending strategy: ${cmd.pending_strategy}\n")
                 }
             }
             return 0u8

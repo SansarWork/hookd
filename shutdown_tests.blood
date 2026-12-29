@@ -21,7 +21,7 @@ test "shutdown tracker logs signal and drained/cancelled counts" {
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("hookd: SIGTERM received; draining 3 in-flight delivery(ies) (timeout 30s)")
             assert err.contains("hookd: SIGINT received while already draining")
-            assert err.contains("hookd: drain complete: 2 delivery(ies) drained, 1 cancelled")
+            assert err.contains("hookd: drain complete: 2 delivery(ies) drained, 1 left pending")
         }
     }
 }
@@ -38,15 +38,10 @@ test "shutdown tracker logs nothing when no signal was received" {
 }
 
 test "drain watch layer logs and forwards SIGTERM" {
-    provide { std.sys.Stdio.Capture, std.sys.Signals.Test, std.tasks.PoolTasks } {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
         let sig = std.sys.Signals.open([std.sys.Signal.Term])?
         defer { std.sys.Signals.close(move sig) ?? () }
-        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
-            workers: 1u64,
-            offload: http.OffloadOptions { max_in_flight: 1u64 },
-        })?
-        defer http.WorkerPool.release(move pool)
-        provide { ShutdownTracker.Live, Signals.DrainWatch(pool, 7u64) } {
+        provide { ShutdownTracker.Live, DeliveryExecutor.Queue, Signals.DrainWatch(7u64) } {
             std.sys.Signals.Test.inject(std.sys.Signal.Term)
             let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(sig)?
             assert got is .Some { .. }

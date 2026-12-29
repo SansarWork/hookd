@@ -1,0 +1,237 @@
+namespace hookd
+
+/// One queued execution job. `pending` marks startup-recovered deliveries, which only run
+/// commands whose effective `pending_strategy` is `run`.
+@derive(Copy, std.Eq)
+pub struct ExecJob {
+    pub id: u64
+    pub pending: bool
+}
+
+/// In-process wake/queue for accepted deliveries waiting to be executed.
+pub shareable service DeliveryExecutor {
+    /// Enqueues a job; returns false while shutting down (the row stays pending in SQLite).
+    fn submit(id: u64, pending: bool) -> bool;
+    /// Blocks until the next job is available, or returns None while shutting down.
+    fn next() -> Option<ExecJob>;
+    /// Marks one dequeued job complete (decrements the active count).
+    fn done();
+    /// Accepted deliveries still waiting or running.
+    fn in_flight() -> u64;
+    /// Stops taking new work, drops queued ids (their pending rows stay), and wakes workers.
+    fn shutdown();
+}
+
+priv struct ExecState {
+    queue: std.VecDeque<ExecJob>,
+    active: u64,
+    stopping: bool,
+}
+
+priv fn exec_state_new() -> std.sync.Shared<std.sync.Mutex<ExecState>> {
+    std.sync.Shared.new_mutex<ExecState>(ExecState {
+        queue: std.VecDeque.new<ExecJob>(),
+        active: 0u64,
+        stopping: false,
+    })
+}
+
+/// Queue layer backed by an in-memory FIFO plus a wake flag. Pending deliveries themselves
+/// live in SQLite; dropping queued ids on shutdown leaves them for the next start.
+pub layer DeliveryExecutor.Queue: DeliveryExecutor {
+    let state: std.sync.Shared<std.sync.Mutex<ExecState>> = exec_state_new()
+    let wake: std.sync.WaitFlag = std.sync.WaitFlag.new()
+
+    fn submit(id: u64, pending: bool) -> bool {
+        let accepted: bool = std.sync.Shared.with_mutex<ExecState, bool>(state, |mut st: ExecState| -> bool {
+            if st.stopping {
+                return false
+            }
+            st.queue.push_back(ExecJob { id, pending })
+            true
+        })
+        if accepted {
+            wake.notify_all()
+        }
+        accepted
+    }
+
+    fn next() -> Option<ExecJob> {
+        loop {
+            let (stop, found): (bool, Option<ExecJob>) = std.sync.Shared.with_mutex<ExecState, (bool, Option<ExecJob>)>(state, |mut st: ExecState| -> (bool, Option<ExecJob>) {
+                if st.stopping {
+                    return (true, Option.None)
+                }
+                match st.queue.pop_front() {
+                    .Some(job) => {
+                        st.active = st.active.saturating_add(1u64)
+                        (false, Option.Some(job))
+                    },
+                    .None => (false, Option.None),
+                }
+            })
+            if stop {
+                return Option.None
+            }
+            match found {
+                .Some(job) => return Option.Some(job),
+                .None => {},
+            }
+            let _ = wake.wait_timeout(10_000_000u64)
+        }
+    }
+
+    fn done() {
+        std.sync.Shared.with_mutex<ExecState, ()>(state, |mut st: ExecState| {
+            st.active = st.active.saturating_sub(1u64)
+        })
+    }
+
+    fn in_flight() -> u64 {
+        std.sync.Shared.with_mutex<ExecState, u64>(state, |mut st: ExecState| -> u64 {
+            st.active.saturating_add(st.queue.len())
+        })
+    }
+
+    fn shutdown() {
+        std.sync.Shared.with_mutex<ExecState, ()>(state, |mut st: ExecState| {
+            st.stopping = true
+            st.queue.clear()
+        })
+        wake.notify_all()
+    }
+}
+
+priv fn vars_for_pending(item: PendingDelivery) -> EventVars {
+    let fields: PayloadFields = parse_payload(item.payload)
+    EventVars {
+        event: qualified_event(item.event, fields.action),
+        event_name: item.event.clone(),
+        action: fields.action,
+        delivery: item.delivery.clone(),
+        repository: fields.repository,
+        sender: fields.sender,
+        ref: fields.ref,
+    }
+}
+
+priv fn command_kind(cmd: CommandConfig) -> str {
+    if cmd.quadlet is .Some(_) {
+        "quadlet"
+    } else {
+        match cmd.shell {
+            .Some(kind) => kind.yaml_key(),
+            .None => "command",
+        }
+    }
+}
+
+/// Logs accepted deliveries left pending from a previous run and applies the effective
+/// pending strategy: command-local `pending_strategy` overrides `server.pending_strategy`
+/// (`skip` default, or `run`). Selected pending jobs are queued and their rows stay until done;
+/// skipped rows are removed immediately.
+pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExecutor, std.sys.Stdio } {
+    let items: Vec<PendingDelivery> = match DeliveryLog.list_pending() {
+        .Loaded { items } => items,
+        .Failed { message } => {
+            std.sys.Stdio.eprintln("hookd: cannot read pending deliveries: $message")
+            return
+        },
+    }
+    for item in items {
+        let vars: EventVars = vars_for_pending(item)
+        let label: str = if item.delivery.len() > 0u64 {
+            "delivery '${item.delivery}'"
+        } else {
+            "pending #${item.id}"
+        }
+        std.sys.Stdio.eprintln("hookd: pending accepted $label event=${vars.event} repository=${vars.repository} (id=${item.id})")
+        let matched: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
+            repository: vars.repository.clone(),
+            event_name: vars.event_name.clone(),
+            action: vars.action.clone(),
+            payload: item.payload.clone(),
+        })
+        if matched.len() == 0u64 {
+            std.sys.Stdio.eprintln("hookd:   no matching commands; ignored")
+            match DeliveryLog.delete_pending(item.id) {
+                .Done => {},
+                .Failed { message } => std.sys.Stdio.eprintln("hookd:   could not remove pending event #${item.id}: $message"),
+            }
+        } else {
+            let run_any: bool = false
+            for cmd in matched {
+                let strategy: str = effective_pending_strategy(cmd, cfg.server)
+                let verb: str = if strategy == "run" { "run" } else { "ignored" }
+                std.sys.Stdio.eprintln("hookd:   pending ${command_kind(cmd)} '${cmd.name}' -> $verb (pending_strategy=$strategy)")
+                if strategy == "run" {
+                    run_any = true
+                }
+            }
+            if run_any {
+                if !DeliveryExecutor.submit(item.id, true) {
+                    std.sys.Stdio.eprintln("hookd:   could not queue pending event #${item.id}")
+                }
+            } else {
+                match DeliveryLog.delete_pending(item.id) {
+                    .Done => {},
+                    .Failed { message } => std.sys.Stdio.eprintln("hookd:   could not remove pending event #${item.id}: $message"),
+                }
+            }
+        }
+    }
+}
+
+/// Executes one dequeued delivery and removes its pending row once all selected commands finish.
+pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, default_user_mode: bool, job: ExecJob) needs { DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match DeliveryLog.load_pending(job.id) {
+        .Found { item } => {
+            let vars: EventVars = vars_for_pending(item)
+            let trace: TraceSession = Telemetry.begin_commands()
+            let local_env: std.sys.EnvMap = env_map.clone()
+            let results: Vec<CommandResult> = provide { std.sys.Env.Fixed(move local_env) } {
+                run_shell_commands_filtered(cfg, vars, item.payload, base_env, default_user_mode, job.pending)
+            }
+            for res in results {
+                Telemetry.command(mut trace, res)
+                log_result(vars, res)
+            }
+            Telemetry.flush()
+            match DeliveryLog.delete_pending(job.id) {
+                .Done => {},
+                .Failed { message } => std.sys.Stdio.eprintln("hookd: could not remove completed delivery #${job.id}: $message"),
+            }
+            ShutdownTracker.delivery_finished()
+        },
+        .Missing => {
+            ShutdownTracker.delivery_finished()
+        },
+        .Failed { message } => {
+            std.sys.Stdio.eprintln("hookd: could not load pending delivery #${job.id}: $message")
+        },
+    }
+}
+
+/// One background command/quadlet worker: blocks on the queue, runs a delivery, repeats until shutdown.
+pub fn executor_loop(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, default_user_mode: bool) needs { DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        match DeliveryExecutor.next() {
+            .Some(job) => {
+                execute_exec_job(cfg, base_env, env_map, default_user_mode, job)
+                DeliveryExecutor.done()
+            },
+            .None => break,
+        }
+    }
+}
+
+/// Shareable worker facade hiding host services from `fork` closures in `serve_config`.
+pub shareable service DeliveryWorker {
+    fn run();
+}
+
+pub layer DeliveryWorker.Runner(cfg: Config, base_env: Vec<str>, env_map: std.sys.EnvMap, default_user_mode: bool): DeliveryWorker needs { DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn run() {
+        executor_loop(cfg, base_env.view_of(), env_map, default_user_mode)
+    }
+}
