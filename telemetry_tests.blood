@@ -146,8 +146,8 @@ test "telemetry reads sampler environment variables" {
 test "disabled telemetry hooks are no-ops" {
     provide { Telemetry.Disabled } {
         assert !Telemetry.enabled()
-        Telemetry.request_start(RequestTrace { name: "POST /", method: "POST", route: "/" })
-        Telemetry.request_event(EventVars {
+        let trace: TraceSession = Telemetry.begin(RequestTrace { name: "POST /", method: "POST", route: "/" })
+        Telemetry.event(mut trace, EventVars {
             event: "issues.opened",
             event_name: "issues",
             action: "opened",
@@ -156,9 +156,8 @@ test "disabled telemetry hooks are no-ops" {
             sender: "grace",
             ref: "",
         })
-        Telemetry.request_counts(1u64, 1u64, 0u64)
-        Telemetry.command_start("inspect")
-        Telemetry.command_finish(CommandResult {
+        Telemetry.counts(mut trace, 1u64, 1u64, 0u64)
+        Telemetry.command(mut trace, CommandResult {
             name: "inspect",
             ok: true,
             status: "exit 0",
@@ -168,7 +167,7 @@ test "disabled telemetry hooks are no-ops" {
             stderr: "",
             message: "",
         })
-        Telemetry.request_finish(200u16, "")
+        Telemetry.finish(mut trace, 200u16, "")
         Telemetry.flush()
         Telemetry.shutdown()
     }

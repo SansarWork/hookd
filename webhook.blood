@@ -130,10 +130,9 @@ const HOOKD_ENV_NAMES: [str; 8] = [
     "HOOKD_PAYLOAD_PATH",
 ]
 
-/// Copies the current environment and adds the `HOOKD_*` event variables.
-priv fn build_env(vars: EventVars, payload_path: str) -> Vec<str> needs { std.sys.Env } {
-    let entries: Vec<str> = []
-    let base: std.sys.EnvMap = std.sys.Env.snapshot()
+/// Builds child environment entries from a snapshot, excluding variables hookd overrides.
+pub fn base_env_from_map(base: std.sys.EnvMap) -> Vec<str> {
+    let entries: Vec<str> = Vec.with_capacity(base.len())
     for e in base.entries_bytes() {
         match env_entry_parts(e) {
             .Some(pair) => {
@@ -150,6 +149,20 @@ priv fn build_env(vars: EventVars, payload_path: str) -> Vec<str> needs { std.sy
             },
             .None => {},
         }
+    }
+    entries
+}
+
+/// Snapshots the current process environment once, excluding variables hookd overrides.
+pub fn snapshot_base_env() -> Vec<str> needs { std.sys.Env } {
+    base_env_from_map(std.sys.Env.snapshot())
+}
+
+/// Copies the pre-snapshotted environment and adds the `HOOKD_*` event variables.
+priv fn build_env(base_env: [str], vars: EventVars, payload_path: str) -> Vec<str> {
+    let entries: Vec<str> = Vec.with_capacity(base_env.len + 8u64)
+    for entry in base_env {
+        entries.push(entry.clone())
     }
     entries.push("HOOKD_EVENT=${vars.event}")
     entries.push("HOOKD_EVENT_NAME=${vars.event_name}")
@@ -184,6 +197,7 @@ priv fn execute_command(
     cmd: CommandConfig,
     vars: EventVars,
     payload_path: str,
+    base_env: [str],
 ) -> CommandResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let started_ms: u64 = std.sys.Clock.now() / 1000000u64
     let cwd: str = if cmd.cwd.len() > 0u64 {
@@ -196,7 +210,7 @@ priv fn execute_command(
     } else {
         server.timeout_secs
     }
-    let entries: Vec<str> = build_env(vars, payload_path)
+    let entries: Vec<str> = build_env(base_env, vars, payload_path)
     let .Some(kind) = cmd.shell else {
         return shell_unavailable_result(cmd.name, started_ms, "unavailable", "command has no shell script")
     }
@@ -267,40 +281,49 @@ priv fn execute_command(
     }
 }
 
+/// Executes each matching command with the host shell using a pre-snapshotted environment.
+pub fn run_shell_commands(cfg: Config, vars: EventVars, payload: str, base_env: [str], default_user_mode: bool) -> Vec<CommandResult> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let results: Vec<CommandResult> = []
+    let cmds: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
+        repository: vars.repository.clone(),
+        event_name: vars.event_name.clone(),
+        action: vars.action.clone(),
+        payload: payload.clone(),
+    })
+    if cmds.len() == 0u64 {
+        return results
+    }
+    let tmpdir: str = std.sys.temp_dir()
+    let pid: u32 = std.sys.Process.pid()
+    let stamp: u64 = std.sys.Clock.now()
+    let payload_path: str = std.path.join(tmpdir, "hookd-$pid-$stamp.json")
+    let wrote: bool = try {
+        std.sys.write_text(payload_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    defer { std.sys.Fs.remove(payload_path) ?? () }
+    let env_path: str = if wrote { payload_path.clone() } else { "" }
+    for cmd in cmds {
+        let result: CommandResult = if cmd.quadlet is .Some(_) {
+            execute_quadlet(cfg.server, cmd, default_user_mode)
+        } else {
+            execute_command(cfg.server, cmd, vars, env_path, base_env)
+        }
+        results.push(result)
+    }
+    results
+}
+
 /// The real runner: executes each matching command with the host shell.
 pub layer Runner.Shell(default_user_mode: bool): Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Telemetry } {
     fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult> {
-        let results: Vec<CommandResult> = []
-        let cmds: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
-            repository: vars.repository.clone(),
-            event_name: vars.event_name.clone(),
-            action: vars.action.clone(),
-            payload: payload.clone(),
-        })
-        if cmds.len() == 0u64 {
-            return results
-        }
-        let tmpdir: str = std.sys.temp_dir()
-        let pid: u32 = std.sys.Process.pid()
-        let stamp: u64 = std.sys.Clock.now()
-        let payload_path: str = std.path.join(tmpdir, "hookd-$pid-$stamp.json")
-        let wrote: bool = try {
-            std.sys.write_text(payload_path, payload)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        defer { std.sys.Fs.remove(payload_path) ?? () }
-        let env_path: str = if wrote { payload_path.clone() } else { "" }
-        for cmd in cmds {
-            Telemetry.command_start(cmd.name)
-            let result: CommandResult = if cmd.quadlet is .Some(_) {
-                execute_quadlet(cfg.server, cmd, default_user_mode)
-            } else {
-                execute_command(cfg.server, cmd, vars, env_path)
-            }
-            Telemetry.command_finish(result)
-            results.push(result)
+        let base_env: Vec<str> = snapshot_base_env()
+        let results: Vec<CommandResult> = run_shell_commands(cfg, vars, payload, base_env.view_of(), default_user_mode)
+        let trace: TraceSession = Telemetry.begin_commands()
+        for res in results {
+            Telemetry.command(mut trace, res)
         }
         results
     }

@@ -7,11 +7,7 @@ pub fn main() -> u8 {
     }
     provide { std.sys.Host } {
         let scratch: str = std.sys.temp_dir()
-        provide {
-            CurlClient(scratch),
-            Runner.Shell(default_user_mode),
-            Telemetry.Auto,
-        } {
+        provide { std.tasks.PoolTasks, CurlClient(scratch) } {
             run_cli(std.os.args(), default_user_mode)
         }
     }

@@ -78,7 +78,7 @@ priv fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } 
     }
 }
 
-priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { Runner, Telemetry, std.sys.Stdio } {
+priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_user_mode: bool) -> http.Response needs { Telemetry, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let traceparent: str = match req.header("traceparent") {
         .Some(v) => v.trim(),
         .None => "",
@@ -87,7 +87,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         .Some(v) => v.trim(),
         .None => "",
     }
-    Telemetry.request_start(RequestTrace {
+    let trace: TraceSession = Telemetry.begin(RequestTrace {
         name: "POST ${cfg.server.path}",
         method: "POST",
         route: cfg.server.path.clone(),
@@ -99,7 +99,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         .None => "",
     }
     if event_name.len() == 0u64 {
-        Telemetry.request_finish(400u16, "missing X-GitHub-Event header")
+        Telemetry.finish(mut trace, 400u16, "missing X-GitHub-Event header")
         return error_reply(400u16, "missing X-GitHub-Event header")
     }
     let delivery: str = match req.header("X-GitHub-Delivery") {
@@ -113,14 +113,14 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     let raw: [u8] = req.body_bytes()
     if cfg.server.secret.len() > 0u64 && !verify_signature(cfg.server.secret, raw, signature) {
         std.sys.Stdio.eprintln("hookd: rejected delivery (invalid signature) event=$event_name delivery=$delivery")
-        Telemetry.request_finish(401u16, "invalid or missing X-Hub-Signature-256")
+        Telemetry.finish(mut trace, 401u16, "invalid or missing X-Hub-Signature-256")
         return error_reply(401u16, "invalid or missing X-Hub-Signature-256")
     }
     let payload: str = try {
         std.bytes.to_str(raw)?
     } catch {
         std.Malformed { .. } => {
-            Telemetry.request_finish(400u16, "request body is not valid UTF-8")
+            Telemetry.finish(mut trace, 400u16, "request body is not valid UTF-8")
             return error_reply(400u16, "request body is not valid UTF-8")
         },
     }
@@ -135,12 +135,13 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         sender: fields.sender,
         ref: fields.ref,
     }
-    Telemetry.request_event(vars)
-    let results: Vec<CommandResult> = Runner.run(cfg, vars, payload)
+    Telemetry.event(mut trace, vars)
+    let results: Vec<CommandResult> = run_shell_commands(cfg, vars, payload, base_env, default_user_mode)
     let summaries: Vec<ResultSummary> = []
     let succeeded: u64 = 0u64
     let failed: u64 = 0u64
     for res in results {
+        Telemetry.command(mut trace, res)
         log_result(vars, res)
         if res.ok {
             succeeded += 1u64
@@ -156,11 +157,11 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         })
     }
     let matched: u64 = summaries.len()
-    Telemetry.request_counts(matched, succeeded, failed)
+    Telemetry.counts(mut trace, matched, succeeded, failed)
     if failed > 0u64 {
-        Telemetry.request_finish(200u16, "$failed command(s) failed")
+        Telemetry.finish(mut trace, 200u16, "$failed command(s) failed")
     } else {
-        Telemetry.request_finish(200u16, "")
+        Telemetry.finish(mut trace, 200u16, "")
     }
     let reply: WebhookReply = WebhookReply {
         ok: failed == 0u64,
@@ -175,28 +176,79 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
 }
 
 /// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
-pub layer HookApp(move cfg: Config): http.App needs { Runner, Telemetry, std.sys.Stdio } {
+pub layer HookApp(move cfg: Config): http.App needs { Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let canonical: str = normalize_route_path(cfg.server.path)
-        b.add(http.Method.Post, canonical, 0u32)?
-        if canonical != "/" {
-            let with_slash: str = "${canonical}/"
-            b.add(http.Method.Post, with_slash, 1u32)?
-        }
+        add_webhook_routes(mut b, cfg.server.path)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) {
             return answer
         }
-        handle_webhook(cfg, req)
+        let base_env: Vec<str> = snapshot_base_env()
+        handle_webhook(cfg, req, base_env.view_of(), cfg.default_user_mode)
+    }
+}
+
+priv fn add_webhook_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
+    let canonical: str = normalize_route_path(path)
+    b.add(http.Method.Post, canonical, 0u32)?
+    if canonical != "/" {
+        let with_slash: str = "${canonical}/"
+        b.add(http.Method.Post, with_slash, 1u32)?
+    }
+}
+
+priv fn add_webhook_worker_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
+    let canonical: str = normalize_route_path(path)
+    b.add_with_plan(http.Method.Post, canonical, 0u32, http.BodyPlan.Worker {})?
+    if canonical != "/" {
+        let with_slash: str = "${canonical}/"
+        b.add_with_plan(http.Method.Post, with_slash, 1u32, http.BodyPlan.Worker {})?
+    }
+}
+
+priv struct WorkerState {
+    cfg: Config,
+    base_env: Vec<str>,
+    env_map: std.sys.EnvMap,
+}
+
+priv fn worker_state_new(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap) -> std.sync.Shared<WorkerState> {
+    std.sync.Shared.new<WorkerState>(WorkerState { cfg, base_env, env_map })
+}
+
+/// Worker-side webhook handler: runs matching commands off the reactor thread.
+pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg, move base_env, move env_map)
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let response: http.Response = std.sync.Shared.with<WorkerState, http.Response>(state, |st: WorkerState| -> http.Response {
+            let local_env: std.sys.EnvMap = st.env_map.clone()
+            provide { std.sys.Env.Fixed(move local_env) } {
+                handle_webhook(st.cfg, req, st.base_env.view_of(), default_user_mode)
+            }
+        })
+        http.Outcome.Reply(move response)
+    }
+}
+
+/// Reactor-side webhook routes; requests carry BodyPlan.Worker for offload to HookWorker.
+pub layer HookExchange(path: str): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_webhook_worker_routes(mut b, path)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(503u16))
     }
 }
 
 /// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
-pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, std.tasks.Tasks } {
     defer Telemetry.shutdown()
     try {
+        let user_mode_default: bool = cfg.default_user_mode
         let addr: u32 = parse_host(cfg.server.host)?
         let port: u16 = cfg.server.port
         let host: str = cfg.server.host.clone()
@@ -204,30 +256,46 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner, Teleme
         let total_commands: u64 = command_count(cfg)
         let total_repositories: u64 = cfg.repositories.len()
         let has_secret: bool = cfg.server.secret.len() > 0u64
-        let options: http.ServeOptions = http.ServeOptions {
-            addr,
-            config: http.Config { max_body: cfg.server.max_body_bytes },
-        }
+        let max_body: u64 = cfg.server.max_body_bytes
+        let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
+        let base_env: Vec<str> = base_env_from_map(env_map)
         for repo in cfg.repositories {
             for cmd in repo.commands {
                 let events_text: str = std.text.join(event_patterns(cmd), ", ")
                 std.sys.Stdio.eprintln("hookd: loaded '${repo.name}: ${cmd.name}' on $events_text")
             }
         }
-        provide { HookApp(move cfg) } {
-            let listener = http.listen_on(addr, port)?
-            defer { std.sys.Net.close(move listener) ?? () }
-            std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
-            if Telemetry.enabled() {
-                std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let max_workers: u64 = http.WorkerPool.max_workers()
+        let workers: u64 = if max_workers < 8u64 { max_workers } else { 8u64 }
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig { workers })?
+        defer pool.release()
+        provide { HookWorker(move cfg, move base_env, move env_map, user_mode_default), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+            scope {
+                let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+                defer {
+                    pool.close()
+                    std.tasks.Task.join_ok<()>(move pool_task)
+                }
+                provide { http.WorkerLane.FromPool(pool), HookExchange(path.clone()) } {
+                    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                        addr,
+                        port,
+                        config: http.Config { max_body },
+                    })?
+                    defer handle.release()
+                    std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
+                    if Telemetry.enabled() {
+                        std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+                    }
+                    if !has_secret {
+                        std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                    }
+                    std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host:$port$path; press Ctrl-C to stop")
+                    server.run_on_signals(signals)?
+                }
             }
-            if !has_secret {
-                std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
-            }
-            std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host:$port$path; press Ctrl-C to stop")
-            let signals = std.sys.Signals.open([.Int, .Term])?
-            defer signals.close() ?? ()
-            http.serve_on_signals(listener, signals, options, { _ms: u64 => http.TickAction.Continue })?
         }
         std.sys.Stdio.eprintln("hookd: stopped")
         0u8
@@ -242,6 +310,10 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Runner, Teleme
         },
         http.RouteConflict.InvalidPattern { path, reason, .. } => {
             std.sys.Stdio.eprintln("hookd: invalid webhook path '$path': $reason")
+            1u8
+        },
+        http.WorkerLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("hookd: could not start worker pool")
             1u8
         },
         _ => {

@@ -72,6 +72,7 @@ pub struct RepositoryConfig {
 pub struct Config {
     pub server: ServerConfig
     pub repositories: Vec<RepositoryConfig>
+    pub default_user_mode: bool = true
 }
 
 priv fn ensure_at(id: yaml.NodeId, ok: bool, code: ErrorCode, message: str, hint: str) fails { ConfigError } {
@@ -1651,6 +1652,7 @@ priv fn parse_config_inner(
         let parsed: Config = parse_config_doc(doc, root)?
         if check is .Some(env_check) {
             validate_environment_in_doc(doc, root, parsed, env_check.support, env_check.default_user_mode)?
+            parsed.default_user_mode = env_check.default_user_mode
         }
         parsed
     } catch {

@@ -686,9 +686,11 @@ response (`ok: false`, `failed: 1`) and logs. The HTTP status is
 still `200` so GitHub does not redeliver and duplicate successful side effects. `ping`
 deliveries follow the same matching rules as any other event.
 
-Commands run synchronously and sequentially while the server handles the request, so keep them
-short or background long work yourself (`sh: 'long-task >/tmp/task.log 2>&1 &'`). A
-`timeout_secs` on the command or `server` bounds each run.
+Commands within one delivery run sequentially in configuration order. Delivery handlers run on
+a bounded `http.WorkerPool` over `std.tasks.PoolTasks`, so long-running commands do not block the
+HTTP reactor or other deliveries; concurrent deliveries run in parallel up to the worker limit,
+and excess concurrent deliveries past the bounded admission queue receive `503 Service
+Unavailable` with `Retry-After: 1`. A `timeout_secs` on the command or `server` bounds each run.
 
 ## OpenTelemetry
 
@@ -741,8 +743,9 @@ tracing without stopping the server.
     `hookd.command.timed_out`, `hookd.command.elapsed_ms`.
   - Failed commands set status `Error` and record a `CommandFailed` exception event.
 - Finished spans are exported as one OTLP/HTTP batch after each delivery; `hookd test` flushes
-  its command spans when the run ends. Export errors are logged to stderr and never fail the
-  webhook response.
+  its command spans when the run ends. Each delivery owns its trace session, so concurrent
+  worker executions keep separate server and command spans. Export errors are logged to stderr
+  and never fail the webhook response.
 - The telemetry only covers traces (no metrics or logs). The OTLP HTTP client allows plain
   `http://` and private/loopback collector addresses so local collectors work out of the box.
 - OTLP export uses the system `curl` program as its HTTP/TLS transport, so `curl` must be
@@ -751,7 +754,7 @@ tracing without stopping the server.
 
 ## Project layout
 
-- `main.blood` — minimal entry point wiring the host and shell runner.
+- `main.blood` — minimal entry point wiring the host, task pool, and curl client.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
 - `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
@@ -761,15 +764,17 @@ tracing without stopping the server.
 - `shells.blood` — `ShellKind` (`sh`, `cmd`, `ps`), Windows Git Bash/PowerShell discovery, and shell command construction.
 - `diagnostics.blood` — diagnostic struct, rendering, error code suggestions and typo matching.
 - `yaml_source.blood` — maps YAML nodes to source line/column and key-path traces.
-- `webhook.blood` — signature verification, payload extraction, `Runner` service and shell
-  layer, environment and temp payload file handling.
+- `webhook.blood` — signature verification, payload extraction, environment snapshot helpers,
+  `Runner` service and shell layer, and temp payload file handling.
 - `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
   system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
   writing/starting/restarting generated units.
-- `server.blood` — `http.App` layer, webhook handler, HTTP responses, serve lifecycle.
-- `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, span recording, OTLP flushing, and
-  the `Telemetry` service (`Auto` / `Disabled` layers).
+- `server.blood` — webhook handler, in-memory `http.App` layer, offloaded `http.Exchange` /
+  `http.WorkerHandler` layers, HTTP responses, and the worker-pool serve lifecycle.
+- `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, per-delivery trace sessions, span
+  recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
+  layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood` — tests covering CLI
   parsing, config validation, diagnostics and source locations, matching, signatures, payload
@@ -781,7 +786,8 @@ tracing without stopping the server.
 - Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
 - Repository scoping relies on the payload `repository.full_name`; deliveries without it match no
   repository section.
-- The listener is HTTP-only and the HTTP server handles connections on one reactor thread;
-  long-running commands delay other deliveries until they finish.
+- The listener is HTTP-only. The HTTP reactor runs on one thread while command execution is
+  offloaded to a bounded worker pool, so long-running commands do not block other deliveries.
+  Commands within one delivery still run sequentially in configuration order.
 - `server.cwd` and command `cwd` are passed to the child process as given; relative paths
   depend on where `hookd` was started.

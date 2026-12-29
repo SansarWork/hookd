@@ -255,7 +255,7 @@ priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config n
     cfg
 }
 /// Runs the `serve` subcommand.
-pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
     let cfg: Config = try {
         prepare_serve_config(opts, default_user_mode)?
     } catch {
@@ -264,7 +264,10 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
             return 1u8
         },
     }
-    serve_config(move cfg)
+    let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
+    provide { Telemetry.FromSettings(move settings) } {
+        serve_config(move cfg)
+    }
 }
 
 /// Runs the `check` subcommand.
@@ -502,7 +505,14 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
 }
 
 /// Runs the `test` subcommand.
-pub fn cmd_test(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
+pub fn cmd_test(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client } {
+    let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
+    provide { Telemetry.FromSettings(move settings), Runner.Shell(default_user_mode) } {
+        cmd_test_run(opts, default_user_mode)
+    }
+}
+
+priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     defer Telemetry.flush()
     try {
         reject_disallowed("test", opts, ["--config", "--event", "--action", "--repository", "--payload", "--delivery", "--dry-run"])?
