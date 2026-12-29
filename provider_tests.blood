@@ -24,7 +24,8 @@ test "provider names parse and config validates provider" {
     assert provider_from_name(" GITEA ") is .Some(Provider.Gitea)
     assert provider_from_name("gitlab") is .Some(Provider.GitLab)
     assert provider_from_name("generic") is .Some(Provider.Generic)
-    assert provider_from_name("bitbucket") is .None
+    assert provider_from_name("bitbucket") is .Some(Provider.Bitbucket)
+    assert provider_from_name("svn") is .None
     assert provider_name(Provider.GitLab) == "gitlab"
 
     let cfg = parse_config(r#"
@@ -43,8 +44,8 @@ ada/demo:
     event: push
     sh: "true"
 "#)?
-    assert default_cfg.server.provider == "github"
-    assert config_error_of("server:\n  provider: bitbucket\nada/demo:\n  - sh: x\n    events: [push]\n").contains("'provider' in server must be")
+    assert default_cfg.server.provider == "auto"
+    assert config_error_of("server:\n  provider: svn\nada/demo:\n  - sh: x\n    events: [push]\n").contains("'provider' in server must be")
     assert config_error_of("server:\n  provider: ''\nada/demo:\n  - sh: x\n    events: [push]\n").contains("'provider' in server must not be empty")
 }
 
@@ -204,6 +205,162 @@ test "gitlab standard-webhooks signing token verifies HMAC over id, timestamp an
 
             let bad = http.call(http.Method.Post, "/", "X-Gitlab-Event: Push Hook\r\nwebhook-id: $id\r\nwebhook-timestamp: $timestamp\r\nwebhook-signature: v1,AAAA", body)
             assert bad.status == 401u16
+        }
+    }
+}
+
+test "repository scopes can name providers and disambiguate otherwise identical repos" {
+    let cfg = parse_config(r#"
+"[github]:acme/app":
+  - name: gh
+    event: push
+    sh: "true"
+"[gitlab]:acme/app":
+  - name: gl
+    event: push
+    sh: "true"
+"[gitea]:acme/app":
+  - name: gt
+    event: push
+    sh: "true"
+"[bitbucket]:acme/app":
+  - name: bb
+    event: repo.push
+    sh: "true"
+"[bitbucket]:acme/*":
+  - name: bb-any
+    event: repo.push
+    sh: "true"
+"#)?
+    assert cfg.repositories.len() == 5u64
+    assert cfg.repositories[0].provider == "github"
+    assert cfg.repositories[0].name == "acme/app"
+    assert cfg.repositories[1].provider == "gitlab"
+    assert cfg.repositories[3].provider == "bitbucket"
+    assert cfg.repositories[4].name == "acme/*"
+
+    assert valid_repository_scope("[gitlab]:acme/app")
+    assert valid_repository_scope("[BitBucket]:acme/app")
+    assert !valid_repository_scope("[svn]:acme/app")
+    assert !valid_repository_scope("[gitlab]:single")
+    assert repository_matches("[gitlab]:acme/app", "acme/app")
+    assert !repository_matches("[gitlab]:acme/app", "acme/other")
+
+    let gh = matching_commands(cfg, MatchQuery {
+        repository: "acme/app", event_name: "push", action: "", payload: "", provider: "github",
+    })
+    assert gh.len() == 1u64
+    assert gh[0].name == "gh"
+
+    let gl = matching_commands(cfg, MatchQuery {
+        repository: "acme/app", event_name: "push", action: "", payload: "", provider: "gitlab",
+    })
+    assert gl.len() == 1u64
+    assert gl[0].name == "gl"
+
+    let bb = matching_commands(cfg, MatchQuery {
+        repository: "acme/app", event_name: "repo", action: "push", payload: "", provider: "bitbucket",
+    })
+    assert bb.len() == 2u64
+    assert bb[0].name == "bb"
+    assert bb[1].name == "bb-any"
+
+    let wrong_provider = matching_commands(cfg, MatchQuery {
+        repository: "acme/app", event_name: "repo", action: "push", payload: "", provider: "github",
+    })
+    assert wrong_provider.len() == 0u64
+
+    assert config_error_of("\"[github]:acme/app\":\n  - event: push\n    sh: x\n\"[GitHub]:ACME/APP\":\n  - event: push\n    sh: y\n").contains("duplicate repository")
+}
+
+test "bitbucket provider auto-detects event key, request uuid, signature and payload fields" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = provider_test_config("auto", "bb-secret")
+        provide { HookApp(move cfg) } {
+            let body = r#"{"actor":{"nickname":"emma"},"repository":{"full_name":"team/repo"},"push":{"changes":[{"new":{"type":"branch","name":"main"}}]}}"#
+            let key: [u8] = "bb-secret"
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
+            let sig: str = std.enc.hex_str(tag)
+            let headers = "X-Event-Key: repo:push\r\nX-Request-UUID: bb-1\r\nX-Hub-Signature: sha256=$sig"
+            let res = http.call(http.Method.Post, "/", headers, body)
+            assert res.status == 202u16
+            match res.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"repo.push\"")
+                    assert text.contains("\"delivery\":\"bb-1\"")
+                },
+                _ => assert false,
+            }
+
+            let bad = http.call(http.Method.Post, "/", "X-Event-Key: repo:push\r\nX-Hub-Signature: sha256=bad", body)
+            assert bad.status == 401u16
+        }
+    }
+    let body = r#"{"actor":{"nickname":"emma"},"repository":{"full_name":"team/repo"},"push":{"changes":[{"new":{"type":"branch","name":"main"}}]}}"#
+    let fields = parse_payload_for(Provider.Bitbucket, body)
+    assert fields.repository == "team/repo"
+    assert fields.sender == "emma"
+    assert fields.ref == "main"
+    assert event_name_for(Provider.Bitbucket, "repo:push", body) == "repo"
+    assert action_for(Provider.Bitbucket, "repo:push", body) == "push"
+    assert event_name_for(Provider.Bitbucket, "pullrequest:created", "{}") == "pullrequest"
+    assert action_for(Provider.Bitbucket, "pullrequest:created", "{}") == "created"
+}
+
+test "auto-detected bitbucket delivery runs only its provider-scoped command" {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Telemetry.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-provider-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
+        let ok_marker = std.r#test.TempDir.join(tmp, "bb.txt")?
+        let wrong_marker = std.r#test.TempDir.join(tmp, "gh.txt")?
+        assert prepare_delivery_log(log_path.clone()) is .None
+        let cfg = Config {
+            server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    provider: "github"
+                    commands: [
+                        CommandConfig {
+                            name: "github-only"
+                            events: [EventRule.new("repo.push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "printf gh > '$wrong_marker'"
+                        },
+                    ]
+                },
+                RepositoryConfig {
+                    name: "ada/demo"
+                    provider: "bitbucket"
+                    commands: [
+                        CommandConfig {
+                            name: "bitbucket-only"
+                            events: [EventRule.new("repo.push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "printf bb > '$ok_marker'"
+                        },
+                    ]
+                },
+            ],
+        }
+        let exec_cfg: Config = cfg.clone()
+        let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
+        let base_env: Vec<str> = []
+        provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue, ShutdownTracker.Live } {
+            let res = provide { HookApp(move cfg) } {
+                http.call(http.Method.Post, "/", "X-Event-Key: repo:push\r\nX-Request-UUID: bb-scope-1", r#"{"actor":{"nickname":"emma"},"repository":{"full_name":"ada/demo"}}"#)
+            }
+            assert res.status == 202u16
+            match DeliveryExecutor.next() {
+                .Some(job) => {
+                    execute_exec_job(exec_cfg, base_env.view_of(), env_map, true, job)
+                    DeliveryExecutor.done()
+                },
+                .None => assert false,
+            }
+            assert std.sys.Fs.exists(ok_marker) ?? false
+            assert !(std.sys.Fs.exists(wrong_marker) ?? false)
         }
     }
 }

@@ -64,7 +64,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         traceparent,
         tracestate,
     })
-    let provider: Provider = provider_from_config(cfg.server)
+    let provider: Provider = provider_for_request(cfg.server, req)
     let header_event: str = Provider.event_header_value(provider, req)
     if header_event.len() == 0u64 && !Provider.accepts_payload_event(provider) {
         let header_name: str = Provider.event_header(provider)
@@ -97,7 +97,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         return error_reply(400u16, message)
     }
     let fields: PayloadFields = parse_payload_for(provider, payload)
-    let action: str = fields.action
+    let action: str = action_for(provider, header_event, payload)
     let vars: EventVars = EventVars {
         event: qualified_event(event_name, action),
         event_name,
@@ -106,9 +106,10 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         repository: fields.repository,
         sender: fields.sender,
         ref: fields.ref,
+        provider: provider_name(provider),
     }
     Telemetry.event(mut trace, vars)
-    match DeliveryLog.accept(vars.delivery, vars.event_name, payload) {
+    match DeliveryLog.accept_full(vars.delivery, vars.event_name, vars.action, vars.provider, payload) {
         .Accepted { id } => {
             let _queued: bool = DeliveryExecutor.submit(id, false)
             Telemetry.finish(mut trace, 202u16, "")

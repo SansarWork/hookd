@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS pending_deliveries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     delivery TEXT NOT NULL,
     event TEXT NOT NULL,
+    action TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL,
     accepted_ms INTEGER NOT NULL
 );"#
@@ -35,6 +37,8 @@ pub struct PendingDelivery {
     pub id: u64,
     pub delivery: str,
     pub event: str,
+    pub action: str = "",
+    pub provider: str = "",
     pub payload: str,
 }
 
@@ -59,6 +63,8 @@ pub shareable service DeliveryLog {
     fn claim(delivery: str) -> ClaimResult;
     /// Atomically records the delivery id and queued pending delivery. Duplicate ids are not queued.
     fn accept(delivery: str, event: str, payload: str) -> AcceptResult;
+    /// Like `accept`, also persisting the parsed action and provider profile.
+    fn accept_full(delivery: str, event: str, action: str, provider: str, payload: str) -> AcceptResult;
     fn load_pending(id: u64) -> PendingLoad;
     fn list_pending() -> PendingList;
     fn delete_pending(id: u64) -> PendingDelete;
@@ -68,6 +74,7 @@ pub shareable service DeliveryLog {
 pub layer DeliveryLog.Disabled: DeliveryLog {
     fn claim(_delivery: str) -> ClaimResult { ClaimResult.Fresh }
     fn accept(_delivery: str, _event: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64 } }
+    fn accept_full(_delivery: str, _event: str, _action: str, _provider: str, _payload: str) -> AcceptResult { AcceptResult.Accepted { id: 0u64 } }
     fn load_pending(_id: u64) -> PendingLoad { PendingLoad.Missing }
     fn list_pending() -> PendingList { PendingList.Loaded { items: [] } }
     fn delete_pending(_id: u64) -> PendingDelete { PendingDelete.Done }
@@ -123,7 +130,9 @@ priv fn claim_in_db(path: str, delivery: str) -> ClaimResult needs { std.sys.Fs,
     }
 }
 
-priv fn accept_in_db(path: str, delivery: str, event: str, payload: str) -> AcceptResult needs { std.sys.Fs, std.sys.Clock } {
+priv fn accept_in_db(
+    path: str, delivery: str, event: str, action: str, provider: str, payload: str,
+) -> AcceptResult needs { std.sys.Fs, std.sys.Clock } {
     let now_ms: i64 = wall_ms()
     let db: bsqlite.Database = try {
         bsqlite.Database.open_rw_trusted(path)?
@@ -148,10 +157,12 @@ priv fn accept_in_db(path: str, delivery: str, event: str, payload: str) -> Acce
                 }
             }
             let _ = tx.exec_params(
-                "INSERT INTO pending_deliveries(delivery, event, payload, accepted_ms) VALUES(?, ?, ?, ?)",
+                "INSERT INTO pending_deliveries(delivery, event, action, provider, payload, accepted_ms) VALUES(?, ?, ?, ?, ?, ?)",
                 [
                     bsqlite.OwnedVal.text(delivery),
                     bsqlite.OwnedVal.text(event),
+                    bsqlite.OwnedVal.text(action),
+                    bsqlite.OwnedVal.text(provider),
                     bsqlite.OwnedVal.text(payload),
                     bsqlite.OwnedVal.Int(now_ms),
                 ],
@@ -169,10 +180,10 @@ priv fn accept_in_db(path: str, delivery: str, event: str, payload: str) -> Acce
 }
 
 priv fn pending_from_row(rows: bsqlite.RowSet, row: u64) -> Option<PendingDelivery> {
-    match (rows.cell(row, 0u64), rows.cell(row, 1u64), rows.cell(row, 2u64), rows.cell(row, 3u64)) {
-        (.Some(v_id), .Some(v_delivery), .Some(v_event), .Some(v_payload)) => {
-            match (v_id.as_i64(), v_delivery.as_str(), v_event.as_str(), v_payload.as_str()) {
-                (.Some(id), .Some(delivery), .Some(event), .Some(payload)) => {
+    match (rows.cell(row, 0u64), rows.cell(row, 1u64), rows.cell(row, 2u64), rows.cell(row, 3u64), rows.cell(row, 4u64), rows.cell(row, 5u64)) {
+        (.Some(v_id), .Some(v_delivery), .Some(v_event), .Some(v_action), .Some(v_provider), .Some(v_payload)) => {
+            match (v_id.as_i64(), v_delivery.as_str(), v_event.as_str(), v_action.as_str(), v_provider.as_str(), v_payload.as_str()) {
+                (.Some(id), .Some(delivery), .Some(event), .Some(action), .Some(provider), .Some(payload)) => {
                     if id < 0i64 {
                         Option.None
                     } else {
@@ -180,6 +191,8 @@ priv fn pending_from_row(rows: bsqlite.RowSet, row: u64) -> Option<PendingDelive
                             id: id.to_u64(),
                             delivery,
                             event,
+                            action,
+                            provider,
                             payload,
                         })
                     }
@@ -200,7 +213,7 @@ priv fn load_pending_in_db(path: str, id: u64) -> PendingLoad needs { std.sys.Fs
     defer bsqlite.Database.close(move db)
     try {
         let rows: bsqlite.RowSet = db.query_params(
-            "SELECT id, delivery, event, payload FROM pending_deliveries WHERE id = ?",
+            "SELECT id, delivery, event, action, provider, payload FROM pending_deliveries WHERE id = ?",
             [bsqlite.OwnedVal.Int(id.to_i64())],
         )?
         if rows.len() == 0u64 {
@@ -224,7 +237,7 @@ priv fn list_pending_in_db(path: str) -> PendingList needs { std.sys.Fs } {
     }
     defer bsqlite.Database.close(move db)
     try {
-        let rows: bsqlite.RowSet = db.query("SELECT id, delivery, event, payload FROM pending_deliveries ORDER BY id")?
+        let rows: bsqlite.RowSet = db.query("SELECT id, delivery, event, action, provider, payload FROM pending_deliveries ORDER BY id")?
         let items: Vec<PendingDelivery> = Vec.with_capacity(rows.len())
         for row in 0..rows.len() {
             match pending_from_row(rows, row) {
@@ -269,6 +282,17 @@ pub fn prepare_delivery_log(path: str) -> Option<str> needs { std.sys.Fs, std.sy
     let cutoff: i64 = retention_cutoff_ms(now_ms)
     try {
         let _ = db.exec(DELIVERY_LOG_SCHEMA)?
+        // Best-effort migration for delivery logs created before action/provider columns existed.
+        try {
+            let _ = db.exec("ALTER TABLE pending_deliveries ADD COLUMN action TEXT NOT NULL DEFAULT ''")?
+        } catch {
+            _err => {},
+        }
+        try {
+            let _ = db.exec("ALTER TABLE pending_deliveries ADD COLUMN provider TEXT NOT NULL DEFAULT ''")?
+        } catch {
+            _err => {},
+        }
         let _ = db.exec_params(
             "DELETE FROM deliveries WHERE seen_ms < ?",
             [bsqlite.OwnedVal.Int(cutoff)],
@@ -300,7 +324,14 @@ pub layer DeliveryLog.Sqlite(path: str): DeliveryLog needs { std.sys.Fs, std.sys
     fn accept(delivery: str, event: str, payload: str) -> AcceptResult {
         std.sync.Shared.with_mutex<DeliveryLogState, AcceptResult>(state, |mut st: DeliveryLogState| -> AcceptResult {
             let db_path: str = st.path.clone()
-            accept_in_db(db_path, delivery, event, payload)
+            accept_in_db(db_path, delivery, event, "", "", payload)
+        })
+    }
+
+    fn accept_full(delivery: str, event: str, action: str, provider: str, payload: str) -> AcceptResult {
+        std.sync.Shared.with_mutex<DeliveryLogState, AcceptResult>(state, |mut st: DeliveryLogState| -> AcceptResult {
+            let db_path: str = st.path.clone()
+            accept_in_db(db_path, delivery, event, action, provider, payload)
         })
     }
 

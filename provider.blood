@@ -6,6 +6,7 @@ pub enum Provider {
     GitHub,
     Gitea,
     GitLab,
+    Bitbucket,
     Generic,
 }
 
@@ -30,6 +31,7 @@ pub fn provider_from_name(name: str) -> Option<Provider> {
         "github" => Option.Some(Provider.GitHub),
         "gitea" => Option.Some(Provider.Gitea),
         "gitlab" => Option.Some(Provider.GitLab),
+        "bitbucket" => Option.Some(Provider.Bitbucket),
         "generic" => Option.Some(Provider.Generic),
         _ => Option.None,
     }
@@ -40,12 +42,95 @@ pub fn provider_name(provider: Provider) -> str {
         .GitHub => "github",
         .Gitea => "gitea",
         .GitLab => "gitlab",
+        .Bitbucket => "bitbucket",
         .Generic => "generic",
     }
 }
 
+/// Canonicalizes a `server.provider` / `--provider` setting, including `auto`.
+pub fn canonical_provider_setting(name: str) -> Option<str> {
+    let raw: str = name.trim()
+    let raw_bytes: [u8] = raw
+    let lower: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in raw_bytes {
+        if b >= 'A' && b <= 'Z' {
+            lower.push_byte(b + 32u8)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let text: str = try {
+        lower.to_str()?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    if text == "auto" {
+        return Option.Some("auto")
+    }
+    match provider_from_name(text) {
+        .Some(provider) => Option.Some(provider_name(provider)),
+        .None => Option.None,
+    }
+}
+
+/// The configured fallback provider; `auto` resolves to GitHub when no request is available.
 pub fn provider_from_config(server: ServerConfig) -> Provider {
     provider_from_name(server.provider) ?? Provider.GitHub
+}
+
+/// Picks the provider for one request: explicit `server.provider` wins, otherwise auto-detect
+/// from provider-specific headers (falling back to GitHub).
+pub fn provider_for_request(server: ServerConfig, req: http.Request) -> Provider {
+    if provider_from_name(server.provider) is .Some(configured) {
+        return configured
+    }
+    detect_provider(req) ?? Provider.GitHub
+}
+
+/// Detects the webhook provider from distinctive request headers.
+pub fn detect_provider(req: http.Request) -> Option<Provider> {
+    if header_any(req, [
+        "X-Gitea-Event",
+        "X-Gitea-Delivery",
+        "X-Gitea-Signature",
+        "X-Forgejo-Event",
+        "X-Gogs-Event",
+        "X-Gogs-Delivery",
+    ]).len() > 0u64 {
+        return Option.Some(Provider.Gitea)
+    }
+    if header_any(req, [
+        "X-Gitlab-Event",
+        "X-Gitlab-Token",
+        "X-Gitlab-Webhook-UUID",
+        "X-Gitlab-Event-UUID",
+    ]).len() > 0u64 {
+        return Option.Some(Provider.GitLab)
+    }
+    if header_any(req, [
+        "X-Event-Key",
+        "X-Request-UUID",
+    ]).len() > 0u64 {
+        return Option.Some(Provider.Bitbucket)
+    }
+    if header_any(req, [
+        "X-GitHub-Event",
+        "X-GitHub-Delivery",
+    ]).len() > 0u64 {
+        return Option.Some(Provider.GitHub)
+    }
+    if header_any(req, [
+        "X-Webhook-Event",
+        "X-Hook-Event",
+        "X-Hub-Event",
+        "X-Webhook-Signature",
+        "X-Hook-Signature",
+        "X-Webhook-Delivery",
+        "X-Hook-Delivery",
+    ]).len() > 0u64 {
+        return Option.Some(Provider.Generic)
+    }
+    Option.None
 }
 
 /// Canonical event header for diagnostics and docs.
@@ -54,6 +139,7 @@ pub fn Provider.event_header(provider: Provider) -> str {
         .GitHub => "X-GitHub-Event",
         .Gitea => "X-Gitea-Event",
         .GitLab => "X-Gitlab-Event",
+        .Bitbucket => "X-Event-Key",
         .Generic => "X-Webhook-Event",
     }
 }
@@ -64,6 +150,7 @@ pub fn Provider.delivery_header(provider: Provider) -> str {
         .GitHub => "X-GitHub-Delivery",
         .Gitea => "X-Gitea-Delivery",
         .GitLab => "X-Gitlab-Webhook-UUID",
+        .Bitbucket => "X-Request-UUID",
         .Generic => "X-Webhook-Delivery",
     }
 }
@@ -74,6 +161,7 @@ pub fn Provider.signature_header(provider: Provider) -> str {
         .GitHub => "X-Hub-Signature-256",
         .Gitea => "X-Gitea-Signature",
         .GitLab => "X-Gitlab-Token",
+        .Bitbucket => "X-Hub-Signature",
         .Generic => "X-Webhook-Signature",
     }
 }
@@ -104,6 +192,7 @@ pub fn Provider.event_header_value(provider: Provider, req: http.Request) -> str
             "X-Gitea-Event-Type",
         ]),
         .GitLab => header_any(req, ["X-Gitlab-Event"]),
+        .Bitbucket => header_any(req, ["X-Event-Key"]),
         .Generic => header_any(req, [
             "X-Webhook-Event",
             "X-Hook-Event",
@@ -129,6 +218,11 @@ pub fn Provider.delivery_header_value(provider: Provider, req: http.Request) -> 
             "X-Gitlab-Webhook-UUID",
             "X-Gitlab-Event-UUID",
             "Idempotency-Key",
+        ]),
+        .Bitbucket => header_any(req, [
+            "X-Request-UUID",
+            "X-Request-Id",
+            "X-Hook-UUID",
         ]),
         .Generic => header_any(req, [
             "X-Webhook-Delivery",
@@ -162,6 +256,10 @@ pub fn Provider.signature_header_value(provider: Provider, req: http.Request) ->
             "X-Hub-Signature-256",
             "webhook-signature",
         ]),
+        .Bitbucket => header_any(req, [
+            "X-Hub-Signature",
+            "X-Hub-Signature-256",
+        ]),
         .Generic => header_any(req, [
             "X-Webhook-Signature",
             "X-Hook-Signature",
@@ -180,6 +278,7 @@ pub fn Provider.accepts_payload_event(provider: Provider) -> bool {
         .GitHub => false,
         .Gitea => false,
         .GitLab => true,
+        .Bitbucket => false,
         .Generic => true,
     }
 }
@@ -279,6 +378,96 @@ priv fn parse_gitlab_payload(body: [u8]) -> PayloadFields {
     }
 }
 
+priv fn bitbucket_change_new_name(body: [u8]) -> Option<str> {
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let changes: std.json.Cursor = root.field("push")?.field("changes")?
+        let first: std.json.Cursor = changes.index(0u64)?
+        let new_state: std.json.Cursor = first.field("new")?
+        Option.Some(new_state.field("name")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn bitbucket_server_change_ref(body: [u8]) -> Option<str> {
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let changes: std.json.Cursor = root.field("changes")?
+        let first: std.json.Cursor = changes.index(0u64)?
+        match first.get_field("ref")? {
+            .Some(ref_cursor) => {
+                match ref_cursor.kind()? {
+                    std.json.Kind.Str => {
+                        let value: str = ref_cursor.as_str()?
+                        if value.len() > 0u64 {
+                            return Option.Some(value)
+                        }
+                    },
+                    _ => {
+                        let display: str = ref_cursor.field("displayId")?.as_str()?
+                        if display.len() > 0u64 {
+                            return Option.Some(display)
+                        }
+                    },
+                }
+            },
+            .None => {},
+        }
+        let ref_id: str = first.field("refId")?.as_str()?
+        if ref_id.len() > 0u64 {
+            Option.Some(ref_id)
+        } else {
+            Option.None
+        }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn parse_bitbucket_payload(body: [u8]) -> PayloadFields {
+    let full_name: str = first_str(body, [
+        "repository.full_name",
+        "repository.fullName",
+    ])
+    let repository: str = if full_name.len() > 0u64 {
+        full_name
+    } else {
+        owner_and_name(body, [
+            "repository.project.key",
+            "repository.workspace.slug",
+            "repository.owner.username",
+        ], "repository.slug")
+    }
+    PayloadFields {
+        action: first_str(body, ["action"]),
+        repository,
+        sender: first_str(body, [
+            "actor.username",
+            "actor.nickname",
+            "actor.display_name",
+            "actor.displayName",
+            "actor.name",
+            "actor.slug",
+            "user.username",
+            "user.name",
+            "sender.login",
+        ]),
+        ref: {
+            let direct: str = first_str(body, ["ref"])
+            if direct.len() > 0u64 {
+                direct
+            } else if bitbucket_change_new_name(body) is .Some(name) {
+                name
+            } else if bitbucket_server_change_ref(body) is .Some(server_ref) {
+                server_ref
+            } else {
+                ""
+            }
+        },
+    }
+}
+
 priv fn parse_generic_payload(body: [u8]) -> PayloadFields {
     let direct_repo: str = first_str(body, [
         "repository.full_name",
@@ -324,6 +513,7 @@ pub fn parse_payload_for(provider: Provider, body: [u8]) -> PayloadFields {
         .GitHub => parse_github_payload(body),
         .Gitea => parse_gitea_payload(body),
         .GitLab => parse_gitlab_payload(body),
+        .Bitbucket => parse_bitbucket_payload(body),
         .Generic => parse_generic_payload(body),
     }
 }
@@ -363,6 +553,33 @@ pub fn normalize_event_name(raw: str) -> str {
     }
 }
 
+priv fn bitbucket_event_parts(header_value: str) -> (str, str) {
+    let text: str = header_value.trim()
+    let bytes: [u8] = text
+    let colon: Option<u64> = Option.None
+    for i in 0..bytes.len {
+        if bytes[i] == ':' && colon is .None {
+            colon = Option.Some(i)
+        }
+    }
+    match colon {
+        .Some(at) => {
+            let resource: str = normalize_event_name(text[..at])
+            let action: str = normalize_event_name(text[at + 1u64..])
+            (resource, action)
+        },
+        .None => (normalize_event_name(text), ""),
+    }
+}
+
+/// Resolves the action using the provider's header and payload conventions.
+pub fn action_for(provider: Provider, header_value: str, payload: str) -> str {
+    match provider {
+        .Bitbucket => bitbucket_event_parts(header_value).1,
+        .GitHub | .Gitea | .GitLab | .Generic => parse_payload_for(provider, payload).action,
+    }
+}
+
 /// Resolves the event name using the provider's header and payload conventions.
 pub fn event_name_for(provider: Provider, header_value: str, payload: str) -> str {
     match provider {
@@ -379,6 +596,7 @@ pub fn event_name_for(provider: Provider, header_value: str, payload: str) -> st
                 normalize_event_name(header_value)
             }
         },
+        .Bitbucket => bitbucket_event_parts(header_value).0,
         .Generic => {
             let header: str = header_value.trim()
             if header.len() > 0u64 {
@@ -486,6 +704,7 @@ pub fn verify_provider_signature(
         .GitLab => {
             constant_time_eq(secret, header.trim()) || verify_generic_signature(secret, body, header)
         },
+        .Bitbucket => verify_generic_signature(secret, body, header),
         .Generic => verify_generic_signature(secret, body, header),
     }
 }

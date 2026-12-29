@@ -1,18 +1,21 @@
 # hookd
 
 `hookd` is a small CLI daemon written in Blood that listens for
-GitHub, Gitea, GitLab, and generic HMAC webhook deliveries and runs shell commands you configure
-for one or many events.
+GitHub, Gitea, GitLab, Bitbucket, and generic HMAC webhook deliveries and runs shell commands
+you configure for one or many events.
 
 - Receives webhooks over HTTP (`POST /` by default; a trailing slash is optional).
-- Supports `server.provider` values `github` (default), `gitea`, `gitlab`, and `generic` (HMAC).
+- Auto-detects `github`, `gitea`, `gitlab`, `bitbucket`, and `generic` from provider headers by
+  default (`server.provider: auto`); set `server.provider` to a provider name to force one.
 - Verifies provider signatures/tokens in constant time when a secret is configured:
   GitHub `X-Hub-Signature-256` (`sha256=<hex>`), Gitea `X-Gitea-Signature` (bare hex),
-  GitLab `X-Gitlab-Token` or standard-webhooks `webhook-signature`, and generic HMAC headers.
+  GitLab `X-Gitlab-Token` or standard-webhooks `webhook-signature`, Bitbucket
+  `X-Hub-Signature` (`sha256=<hex>`), and generic HMAC headers.
 - Accepts verified, non-duplicate deliveries immediately with `202 Accepted` and executes
   commands/Quadlets asynchronously from a durable SQLite pending spool next to the config file.
 - Deduplicates deliveries by the provider delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`,
-  `X-Gitlab-Webhook-UUID`/`X-Gitlab-Event-UUID`, or generic delivery headers) in the same SQLite database.
+  `X-Gitlab-Webhook-UUID`/`X-Gitlab-Event-UUID`, `X-Request-UUID` for Bitbucket, or generic
+  delivery headers) in the same SQLite database.
 - Recovers accepted-but-unexecuted deliveries on start: logs them and applies a local command
   or global server `pending_strategy` (`skip` default, or `run`).
 - Serializes commands that share a `concurrency` group across concurrent deliveries.
@@ -88,7 +91,7 @@ server:
   host: 127.0.0.1          # IPv4 address or localhost; use 0.0.0.0 to listen everywhere
   port: 8787
   path: /                  # root by default; trailing slash is optional
-  provider: github         # github (default), gitea, gitlab or generic
+  provider: auto           # auto (default), github, gitea, gitlab, bitbucket or generic
   secret_env: GITHUB_WEBHOOK_SECRET  # or: secret: "literal-secret"
   cwd: .                   # default working directory for commands (default: current directory)
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
@@ -101,7 +104,9 @@ server:
 
 # Each top-level key other than `server:` is a repository scope, named by the
 # repository's fully qualified name. Its commands only match deliveries whose
-# payload repository.full_name matches that key.
+# payload repository.full_name matches that key. Prefix the key with a provider
+# in brackets, e.g. "[gitlab]:group/project:", to distinguish identical repo
+# names on different providers (quote keys that start with '[').
 octocat/hello-world:
   # One command matching one event:
   - name: notify-push
@@ -187,11 +192,17 @@ from the payload's top-level `action`. See [Payload filters](#payload-filters-wh
 ### Repository scopes
 
 The top-level keys of `hookd.yaml` are `server` and one or more repository scope keys. Each
-repository key maps to a list of commands and matches the delivery's
-`repository.full_name` (for example `octocat/hello-world` from the webhook payload):
+repository key maps to a list of commands and matches the delivery's extracted repository
+name (for example `octocat/hello-world` from GitHub/Gitea `repository.full_name`, or
+`group/project` from GitLab `project.path_with_namespace` / Bitbucket `repository.full_name`):
 
 - Use the fully qualified repository name: `owner/repo` or a nested group path such as
   `user/proj/repo`. Keys must contain at least two `/`-separated segments.
+- Optionally prefix a key with `[provider]:`, for example `"[gitlab]:group/project":` or
+  `"[bitbucket]:team/project":`. Supported providers are `github`, `gitea`, `gitlab`,
+  `bitbucket`, and `generic`. An unprefixed key matches any provider; a prefixed key matches
+  only deliveries from that provider, so identical repository names on different providers
+  can have separate commands. Quote YAML keys that start with `[`.
 - Matching is ASCII case-insensitive (`Octocat/Demo` and `octocat/demo` are the same scope).
 - `*` wildcards are allowed in a key, e.g. `octocat/*` or `acme/team-*`. All matching sections
   run, with sections processed in configuration order.
@@ -207,7 +218,7 @@ repository key maps to a list of commands and matches the delivery's
 | `host` | `127.0.0.1` | IPv4 address or `localhost` to bind. |
 | `port` | `8787` | TCP port (`1..65535`). |
 | `path` | `/` | HTTP route that accepts `POST` deliveries. `/hooks` and `/hooks/` are treated as the same route; the root `/` accepts both `http://host:port` and `http://host:port/`. |
-| `provider` | `github` | Webhook provider profile: `github`, `gitea`, `gitlab`, or `generic` (HMAC). Selects header names, signature/token verification, and payload field extraction (`repository`, `sender`, `action`, `ref`). |
+| `provider` | `auto` | Provider profile: `auto` detects GitHub, Gitea, GitLab, Bitbucket, or generic from request headers. Setting `github`, `gitea`, `gitlab`, `bitbucket`, or `generic` forces that profile. Selects header names, signature/token verification, and payload field extraction (`repository`, `sender`, `action`, `ref`). |
 | `secret` | empty | Literal webhook secret; empty disables signature checks. |
 | `secret_env` | empty | Environment variable holding the secret. Mutually exclusive with `secret`. A missing or empty variable makes `serve` fail at startup. |
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
@@ -301,9 +312,11 @@ before the crash; the default `skip` avoids repeating side effects.
 ### Event patterns
 
 An incoming delivery has an event name (`X-GitHub-Event` for GitHub, `X-Gitea-Event` for Gitea,
-normalized `X-Gitlab-Event`/`object_kind` for GitLab, or a generic event header/payload field)
-and usually an `action` field in the JSON payload (e.g. `opened`). Its qualified name is
-`issues.opened` when an action is present, otherwise just `issues`.
+normalized `X-Gitlab-Event`/`object_kind` for GitLab, `X-Event-Key` `resource:action` for
+Bitbucket, or a generic event header/payload field) and usually an `action` field in the JSON
+payload (e.g. `opened`). Its qualified name is `issues.opened` when an action is present,
+otherwise just `issues`. Bitbucket event keys such as `repo:push` map to `repo` + `push`
+(`repo.push`), and `pullrequest:created` maps to `pullrequest.created`.
 
 | Pattern | Matches |
 | --- | --- |
@@ -618,10 +631,10 @@ Commands inherit the server's environment plus these overrides:
 | --- | --- | --- |
 | `HOOKD_EVENT` | `issues.opened` | Qualified event name (`push` when there is no action). |
 | `HOOKD_EVENT_NAME` | `issues` | Provider event name (for example `X-GitHub-Event` / `X-Gitea-Event`, or normalized GitLab event). |
-| `HOOKD_ACTION` | `opened` | Payload `action` (or GitLab `object_attributes.action`), or empty. |
+| `HOOKD_ACTION` | `opened` | Payload `action` (GitLab `object_attributes.action`, or Bitbucket `X-Event-Key` action), or empty. |
 | `HOOKD_DELIVERY` | `72d3162e-...` | Provider delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`, GitLab UUID, ...), or empty. |
-| `HOOKD_REPOSITORY` | `octocat/hello-world` | Extracted repository (`repository.full_name` on GitHub/Gitea, `project.path_with_namespace` on GitLab), or empty. |
-| `HOOKD_SENDER` | `octocat` | Extracted sender (`sender.login` on GitHub/Gitea, `user.username` or `user_username` on GitLab), or empty. |
+| `HOOKD_REPOSITORY` | `octocat/hello-world` | Extracted repository (`repository.full_name` on GitHub/Gitea/Bitbucket, `project.path_with_namespace` on GitLab), or empty. |
+| `HOOKD_SENDER` | `octocat` | Extracted sender (`sender.login` on GitHub/Gitea, `user.username` or `user_username` on GitLab, `actor.nickname` on Bitbucket), or empty. |
 | `HOOKD_REF` | `refs/heads/main` | Top-level `ref` from the payload (push events), or empty. |
 | `HOOKD_PAYLOAD_PATH` | `/tmp/hookd-1234-1735392000000.json` | Temporary file with the raw JSON body; removed after all matching commands finish. |
 
@@ -657,6 +670,7 @@ Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
 ### `serve` options
 
 `--host HOST`, `--port PORT`, `--path PATH`, `--provider NAME`, `--secret SECRET`, `--secret-env VAR`.
+`--provider` accepts `auto` (default), `github`, `gitea`, `gitlab`, `bitbucket`, or `generic`.
 
 Startup logs list every loaded command with its repository scope and event patterns, and log
 any pending accepted deliveries found from a previous run with their strategy decisions. Each
@@ -812,7 +826,7 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 | --- | --- |
 | Valid `POST` on `server.path` | `202` with JSON summary: `ok`, `accepted: true`, `event`, `delivery`, `duplicate: false`. Commands execute asynchronously afterward. |
 | Repeated `X-GitHub-Delivery` id | `200` with `ok: true`, `accepted: false`, `duplicate: true`, and no commands queued. |
-| Missing provider event header (e.g. `X-GitHub-Event`, `X-Gitea-Event`, `X-Gitlab-Event`) | `400` with a JSON error. |
+| Missing provider event header (e.g. `X-GitHub-Event`, `X-Gitea-Event`, `X-Gitlab-Event`, `X-Event-Key`) | `400` with a JSON error. |
 | Invalid or missing provider signature/token when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
@@ -907,8 +921,9 @@ tracing without stopping the server.
 - `shells.blood` — `ShellKind` (`sh`, `cmd`, `ps`), Windows Git Bash/PowerShell discovery, and shell command construction.
 - `diagnostics.blood` — diagnostic struct, rendering, error code suggestions and typo matching.
 - `yaml_source.blood` — maps YAML nodes to source line/column and key-path traces.
-- `provider.blood` — provider abstraction for GitHub, Gitea, GitLab, and generic HMAC webhooks:
-  header names, signature/token verification, event normalization, and payload extraction.
+- `provider.blood` — provider abstraction for GitHub, Gitea, GitLab, Bitbucket, and generic HMAC
+  webhooks: header names, auto-detection, signature/token verification, event normalization,
+  and payload extraction.
 - `webhook.blood` — provider-compatible signature verification/payload wrappers, environment snapshot helpers,
   `Runner` service and shell layer, and temp payload file handling.
 - `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
@@ -932,12 +947,13 @@ tracing without stopping the server.
 
 - Signature verification is provider-specific: GitHub uses `X-Hub-Signature-256` only (legacy
   SHA-1 signatures are refused), Gitea uses `X-Gitea-Signature` (bare hex) or its GitHub-compatible
-  header, GitLab uses `X-Gitlab-Token` or `webhook-signature`, and the generic provider accepts
-  common HMAC-SHA256 signature headers.
+  header, GitLab uses `X-Gitlab-Token` or `webhook-signature`, Bitbucket uses `X-Hub-Signature`,
+  and the generic provider accepts common HMAC-SHA256 signature headers.
 - Execution is asynchronous: `serve` answers `202` after verification, dedup claim, and durable
   pending-spool insert; commands/Quadlets run in the background. `hookd test` remains
   synchronous.
-- Delivery deduplication is at most once per `X-GitHub-Delivery` id, backed by a SQLite file
+- Delivery deduplication is at most once per provider delivery id (`X-GitHub-Delivery`,
+  `X-Gitea-Delivery`, GitLab UUID, `X-Request-UUID` for Bitbucket, ...), backed by a SQLite file
   beside the config; ids expire after 30 days and deliveries without an id are not tracked.
   Pending accepted deliveries live in the same file until executed or skipped on start.
 - Commands sharing a `concurrency` group serialize on an in-process lock; a command waiting for

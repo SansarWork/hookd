@@ -35,7 +35,7 @@ SERVE OPTIONS:
   --host HOST           Bind address: IPv4 or localhost (default 127.0.0.1)
   --port PORT           Bind port (default 8787)
   --path PATH           Webhook route path (default /; trailing slash optional)
-  --provider NAME       Webhook provider: github (default), gitea, gitlab or generic
+  --provider NAME       Webhook provider: auto (default), github, gitea, gitlab, bitbucket or generic
   --secret SECRET       Webhook secret (overrides config)
   --secret-env VAR      Read the webhook secret from environment variable VAR
 
@@ -368,7 +368,7 @@ priv fn validate_repository_option(value: str, position: u64, label: str) -> str
         fail cli_error_at(
             position, 
             label, 
-            issue(ErrorCode.CliInvalidValue, "invalid --repository '$value': use a fully qualified name like octocat/hello-world", "pass a repository name with at least two '/'-separated parts, for example octocat/hello-world (wildcards are not allowed here)"))
+            issue(ErrorCode.CliInvalidValue, "invalid --repository '$value': use a fully qualified name like octocat/hello-world", "pass a repository name with at least two '/'-separated parts, optionally prefixed with [provider]:, for example octocat/hello-world (wildcards are not allowed here)"))
     }
     value.clone()
 }
@@ -455,14 +455,13 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "provider name", value_pos, label)?
-                let parsed: Provider = match provider_from_name(clean) {
-                    .Some(p) => p,
+                let canonical: str = match canonical_provider_setting(clean) {
+                    .Some(name) => name,
                     .None => fail cli_error_at(
                         value_pos,
                         label,
-                        issue(ErrorCode.CliInvalidValue, "invalid --provider '${clean}': expected github, gitea, gitlab or generic", "use one of: github, gitea, gitlab, generic")),
+                        issue(ErrorCode.CliInvalidValue, "invalid --provider '${clean}': expected auto, github, gitea, gitlab, bitbucket or generic", "use one of: auto, github, gitea, gitlab, bitbucket, generic")),
                 }
-                let canonical: str = provider_name(parsed)
                 opts.provider = canonical.clone()
                 opts.arg_uses.push(ArgUse { name: "--provider", value: canonical, position })
                 used

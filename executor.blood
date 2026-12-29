@@ -103,16 +103,26 @@ pub layer DeliveryExecutor.Queue: DeliveryExecutor {
 }
 
 priv fn vars_for_pending(cfg: Config, item: PendingDelivery) -> EventVars {
-    let provider: Provider = provider_from_config(cfg.server)
+    let provider: Provider = if item.provider.len() > 0u64 {
+        provider_from_name(item.provider) ?? provider_from_config(cfg.server)
+    } else {
+        provider_from_config(cfg.server)
+    }
     let fields: PayloadFields = parse_payload_for(provider, item.payload)
+    let action: str = if item.action.len() > 0u64 {
+        item.action.clone()
+    } else {
+        fields.action.clone()
+    }
     EventVars {
-        event: qualified_event(item.event, fields.action),
+        event: qualified_event(item.event, action),
         event_name: item.event.clone(),
-        action: fields.action,
+        action,
         delivery: item.delivery.clone(),
         repository: fields.repository,
         sender: fields.sender,
         ref: fields.ref,
+        provider: provider_name(provider),
     }
 }
 
@@ -152,6 +162,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
             event_name: vars.event_name.clone(),
             action: vars.action.clone(),
             payload: item.payload.clone(),
+            provider: vars.provider.clone(),
         })
         if matched.len() == 0u64 {
             std.sys.Stdio.eprintln("hookd:   no matching commands; ignored")

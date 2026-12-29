@@ -10,6 +10,7 @@ pub struct EventVars {
     pub repository: str
     pub sender: str
     pub ref: str
+    pub provider: str = ""
 }
 
 pub struct PayloadFields {
@@ -286,6 +287,7 @@ pub fn run_shell_commands_filtered(cfg: Config, vars: EventVars, payload: str, b
         event_name: vars.event_name.clone(),
         action: vars.action.clone(),
         payload: payload.clone(),
+        provider: vars.provider.clone(),
     })
     let cmds: Vec<CommandConfig> = if only_pending_runs {
         let filtered: Vec<CommandConfig> = []

@@ -7,7 +7,7 @@ pub const DEFAULT_MAX_BODY: u64 = 10485760
 pub const DEFAULT_QUEUE_DEPTH: u64 = 64
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1
 pub const DEFAULT_DRAIN_SECS: u64 = 30
-pub const DEFAULT_PROVIDER: str = "github"
+pub const DEFAULT_PROVIDER: str = "auto"
 /// Automatic `server.workers` mode (the default when the key is omitted).
 pub const AUTO_WORKERS: u64 = 0
 /// Upper bound for automatic worker selection.
@@ -18,7 +18,7 @@ pub struct ServerConfig {
     pub host: str = "127.0.0.1"
     pub port: u16 = 8787
     pub path: str = "/"
-    pub provider: str = "github"
+    pub provider: str = "auto"
     pub secret: str = ""
     pub secret_env: str = ""
     pub cwd: str = ""
@@ -107,6 +107,7 @@ pub struct CommandConfig {
 /// One repository scope: the commands that run only for deliveries from this repository.
 pub struct RepositoryConfig {
     pub name: str
+    pub provider: str = ""
     pub commands: Vec<CommandConfig>
 }
 
@@ -158,9 +159,7 @@ pub fn valid_event_pattern(pattern: str) -> bool {
     false
 }
 
-/// Whether `name` is a repository scope key: `owner/repo` or a nested name like
-/// `owner/group/repo`. Each segment may contain letters, digits, `_`, `-`, `.` or `*`.
-pub fn valid_repository_key(name: str) -> bool {
+priv fn valid_plain_repository_key(name: str) -> bool {
     if name.len() == 0u64 || name.starts_with("/") || name.ends_with("/") || name.contains("//") {
         return false
     }
@@ -184,14 +183,93 @@ pub fn valid_repository_key(name: str) -> bool {
     true
 }
 
+/// Whether `name` is a repository scope key: `owner/repo`, a nested name like
+/// `owner/group/repo`, or an optionally provider-prefixed `[provider]:owner/repo`.
+/// Each segment may contain letters, digits, `_`, `-`, `.` or `*`.
+pub fn valid_repository_key(name: str) -> bool {
+    if name.starts_with("[") {
+        return parse_repository_scope(name) is .Some(_)
+    }
+    valid_plain_repository_key(name)
+}
+
 /// Whether `name` is a concrete repository full name (no wildcards), e.g. `octocat/hello`.
 pub fn valid_repository_name(name: str) -> bool {
-    valid_repository_key(name) && !name.contains("*")
+    if name.starts_with("[") {
+        match parse_repository_scope(name) {
+            .Some((_, repo)) => !repo.contains("*"),
+            .None => false,
+        }
+    } else {
+        valid_plain_repository_key(name) && !name.contains("*")
+    }
+}
+
+/// Parses a repository scope key with an optional `[provider]:` prefix, returning
+/// `(provider, repository)` where provider is empty when omitted.
+pub fn parse_repository_scope(raw: str) -> Option<(str, str)> {
+    let key: str = raw.trim()
+    if key.len() == 0u64 {
+        return Option.None
+    }
+    let bytes: [u8] = key
+    if bytes[0] != '[' {
+        if valid_plain_repository_key(key) {
+            return Option.Some(("", key.clone()))
+        }
+        return Option.None
+    }
+    let close: Option<u64> = Option.None
+    for i in 0..bytes.len {
+        if bytes[i] == ']' && close is .None {
+            close = Option.Some(i)
+        }
+    }
+    let .Some(end) = close else { return Option.None }
+    if end < 2u64 || end + 2u64 >= bytes.len || bytes[end + 1u64] != ':' {
+        return Option.None
+    }
+    let provider_text: str = key[1u64..end].trim()
+    let .Some(provider) = provider_from_name(provider_text) else { return Option.None }
+    let repo: str = key[end + 2u64..].clone()
+    if !valid_plain_repository_key(repo) {
+        return Option.None
+    }
+    Option.Some((provider_name(provider), repo))
+}
+
+/// Whether `key` is a repository scope key, optionally prefixed with `[provider]:`.
+pub fn valid_repository_scope(key: str) -> bool {
+    parse_repository_scope(key) is .Some(_)
 }
 
 /// Whether a repository scope key matches `repository` (ASCII case-insensitive, `*` wildcards).
+/// An optional `[provider]:` prefix is ignored by this helper.
 pub fn repository_matches(key: str, repository: str) -> bool {
-    repository.len() > 0u64 && wildcard_match(key, repository)
+    if repository.len() == 0u64 {
+        return false
+    }
+    match parse_repository_scope(key) {
+        .Some((_, name)) => wildcard_match(name, repository),
+        .None => false,
+    }
+}
+
+/// Whether a repository scope key matches both `provider` and `repository`.
+/// An unprefixed key matches any provider; an empty query provider matches any scope.
+pub fn repository_matches_for(key: str, provider: str, repository: str) -> bool {
+    if repository.len() == 0u64 {
+        return false
+    }
+    match parse_repository_scope(key) {
+        .Some((scope_provider, name)) => {
+            let provider_ok: bool = scope_provider.len() == 0u64
+                || provider.len() == 0u64
+                || ascii_eq_ci(scope_provider, provider)
+            provider_ok && wildcard_match(name, repository)
+        },
+        .None => false,
+    }
 }
 
 /// Whether an event's webhook route path is valid for the HTTP router.
@@ -481,17 +559,16 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             trimmed.len() > 0u64,
             ErrorCode.CfgEmptyValue,
             "'provider' in server must not be empty",
-            "set provider to 'github', 'gitea', 'gitlab' or 'generic'",
+            "set provider to 'auto', 'github', 'gitea', 'gitlab', 'bitbucket' or 'generic'",
         )?
         ensure_at(
             provider_id,
-            provider_from_name(trimmed) is .Some(_),
+            canonical_provider_setting(trimmed) is .Some(_),
             ErrorCode.CfgInvalidValue,
-            "'provider' in server must be 'github', 'gitea', 'gitlab' or 'generic'",
-            "use 'github' (default), 'gitea', 'gitlab' or 'generic' for HMAC webhooks",
+            "'provider' in server must be 'auto', 'github', 'gitea', 'gitlab', 'bitbucket' or 'generic'",
+            "use 'auto' (default) to detect providers per request, or name a provider to force it",
         )?
-        let parsed: Provider = provider_from_name(trimmed) ?? Provider.GitHub
-        out.provider = provider_name(parsed)
+        out.provider = canonical_provider_setting(trimmed) ?? DEFAULT_PROVIDER
     }
     if optional_str(doc, id, "secret", "server")? is .Some(secret) {
         out.secret = secret
@@ -1525,14 +1602,21 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
     CommandConfig { name, events, shell, script, quadlet, cwd, timeout_secs, when, concurrency, pending_strategy }
 }
 
-priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> RepositoryConfig fails { ConfigError } {
+priv fn parse_repository(
+    doc: yaml.Doc, name: str, provider: str, id: yaml.NodeId,
+) -> RepositoryConfig fails { ConfigError } {
+    let label: str = if provider.len() > 0u64 {
+        "[$provider]:$name"
+    } else {
+        name.clone()
+    }
     let node: yaml.NodeId = resolved(doc, id)
     if doc.kind(node) != yaml.NodeKind.Seq {
         fail cfg_error_at(
             node,
             ErrorCode.CfgType,
-            "repository '$name' must map to a list of command mappings",
-            "list commands as '- name: ...' items under '$name:'",
+            "repository '$label' must map to a list of command mappings",
+            "list commands as '- name: ...' items under '$label:'",
         )
     }
     let count: u64 = doc.child_count(node)
@@ -1540,13 +1624,13 @@ priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> Repositor
         node,
         count > 0u64,
         ErrorCode.CfgEmptyValue,
-        "repository '$name' must define at least one command",
-        "add at least one command item under '$name:'",
+        "repository '$label' must define at least one command",
+        "add at least one command item under '$label:'",
     )?
     let commands: Vec<CommandConfig> = []
     for i in 0..count {
         match doc.at(node, i) {
-            .Some(item_id) => commands.push(parse_command(doc, item_id, i, name)?),
+            .Some(item_id) => commands.push(parse_command(doc, item_id, i, label)?),
             .None => {},
         }
     }
@@ -1557,13 +1641,13 @@ priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> Repositor
                 fail cfg_error_at(
                     item_id,
                     ErrorCode.CfgDuplicate,
-                    "duplicate command name '${commands[i].name}' in repository '$name'",
+                    "duplicate command name '${commands[i].name}' in repository '$label'",
                     "rename or remove the duplicate command; command names must be unique within a repository section",
                 )
             }
         }
     }
-    RepositoryConfig { name: name.clone(), commands }
+    RepositoryConfig { name: name.clone(), provider: provider.clone(), commands }
 }
 
 priv fn append_yaml_path(segments: Vec<str>) -> str {
@@ -1679,24 +1763,31 @@ priv fn parse_config_doc(doc: yaml.Doc, root: yaml.NodeId) -> Config fails { Con
                         "move the command list under a repository key like 'octocat/hello-world:' (or a nested name like 'group/sub/repo:')",
                     ),
                     _ => {
-                        ensure_at(
-                            key_node,
-                            valid_repository_key(key),
-                            ErrorCode.CfgUnknownKey,
-                            "unknown key '$key' in config: top-level keys are 'server' and repository names like 'octocat/hello-world' or 'group/sub/repo'",
-                            "use a fully qualified repository name with at least two '/'-separated parts, e.g. octocat/hello-world (letters, digits, '_', '-', '.' and '*' allowed)",
-                        )?
+                        let .Some(parsed_scope) = parse_repository_scope(key) else {
+                            fail cfg_error_at(
+                                key_node,
+                                ErrorCode.CfgUnknownKey,
+                                "unknown key '$key' in config: top-level keys are 'server' and repository scopes like 'octocat/hello-world' or '[gitlab]:group/repo'",
+                                "use a fully qualified repository name (optionally prefixed with [github]:, [gitea]:, [gitlab]:, [bitbucket]: or [generic]:) with at least two '/'-separated parts, e.g. octocat/hello-world",
+                            )
+                        }
+                        let (provider, repo_name) = parsed_scope
+                        let scoped_key: str = if provider.len() > 0u64 {
+                            "[$provider]:$repo_name"
+                        } else {
+                            repo_name.clone()
+                        }
                         for seen in seen_repositories {
                             ensure_at(
                                 key_node,
-                                !ascii_eq_ci(seen, key),
+                                !ascii_eq_ci(seen, scoped_key),
                                 ErrorCode.CfgDuplicate,
-                                "duplicate repository '$key' (repository keys are case-insensitive)",
+                                "duplicate repository '$scoped_key' (repository keys are case-insensitive)",
                                 "remove or rename the duplicate repository section; '$seen' is already defined",
                             )?
                         }
-                        seen_repositories.push(key.clone())
-                        repositories.push(parse_repository(doc, key, value_id)?)
+                        seen_repositories.push(scoped_key.clone())
+                        repositories.push(parse_repository(doc, repo_name, provider, value_id)?)
                     },
                 }
             },
@@ -2218,6 +2309,7 @@ pub struct MatchQuery {
     pub event_name: str
     pub action: str
     pub payload: str
+    pub provider: str = ""
 }
 
 /// The configured commands matching a repository, event and payload, cloned in
@@ -2226,7 +2318,10 @@ pub struct MatchQuery {
 pub fn matching_commands(cfg: Config, query: MatchQuery) -> Vec<CommandConfig> {
     let out: Vec<CommandConfig> = []
     for repo in cfg.repositories {
-        if repository_matches(repo.name, query.repository) {
+        let provider_ok: bool = repo.provider.len() == 0u64
+            || query.provider.len() == 0u64
+            || ascii_eq_ci(repo.provider, query.provider)
+        if provider_ok && repository_matches(repo.name, query.repository) {
             for cmd in repo.commands {
                 if command_matches(cmd, query.event_name, query.action, query.payload) {
                     out.push(cmd.clone())

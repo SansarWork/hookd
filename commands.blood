@@ -12,7 +12,7 @@ server:
   host: 127.0.0.1          # "0.0.0.0" to listen on every interface
   port: 8787
   path: /                  # root path; a trailing slash is optional
-  # provider: github       # github (default), gitea, gitlab or generic
+  # provider: auto         # auto (default), github, gitea, gitlab, bitbucket or generic
   secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
   cwd: .                   # default working directory for commands
   timeout_secs: 60         # default per-command timeout (0 = no limit)
@@ -235,8 +235,7 @@ priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config n
         cfg.server.path = normalize_route_path(path)
     }
     if opts.provider.len() > 0u64 {
-        let parsed: Provider = provider_from_name(opts.provider) ?? Provider.GitHub
-        cfg.server.provider = provider_name(parsed)
+        cfg.server.provider = canonical_provider_setting(opts.provider) ?? DEFAULT_PROVIDER
     }
     if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
         let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
@@ -356,7 +355,12 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         }
         say("commands: ${command_count(cfg)} in ${cfg.repositories.len()} repository scope(s)\n")
         for repo in cfg.repositories {
-            say("  ${repo.name}\n")
+            let repo_label: str = if repo.provider.len() > 0u64 {
+                "[${repo.provider}]:${repo.name}"
+            } else {
+                repo.name.clone()
+            }
+            say("  $repo_label\n")
             for cmd in repo.commands {
                 let events_text: str = std.text.join(event_patterns(cmd), ", ")
                 say("    ${cmd.name}\n")
@@ -571,13 +575,12 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             let err: ConfigError = cli_error_for_command(
                 opts, 
                 "test", 
-                issue(ErrorCode.CliMissingRequired, "'test' requires --event EVENT (e.g. --event issues.opened)", "pass --event with a GitHub event name, for example --event issues.opened"))
+                issue(ErrorCode.CliMissingRequired, "'test' requires --event EVENT (e.g. --event issues.opened)", "pass --event with a supported provider event name, for example --event issues.opened"))
             fail err
         }
         let cfg: Config = load_config_for(opts, default_user_mode)?
         if opts.provider.len() > 0u64 {
-            let parsed: Provider = provider_from_name(opts.provider) ?? Provider.GitHub
-            cfg.server.provider = provider_name(parsed)
+            cfg.server.provider = canonical_provider_setting(opts.provider) ?? DEFAULT_PROVIDER
         }
         let (event_name, explicit_action) = parse_test_event(opts.event, opts.action, opts)?
         if opts.repository.len() > 0u64 && !valid_repository_name(opts.repository.trim()) {
@@ -588,14 +591,41 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             fail err
         }
         let payload: str = read_test_payload(opts.payload)?
-        let provider: Provider = provider_from_config(cfg.server)
+        let repo_provider: str = if opts.repository.len() > 0u64 {
+            match parse_repository_scope(opts.repository.trim()) {
+                .Some((p, _)) => p,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let repo_name: str = if opts.repository.len() > 0u64 {
+            match parse_repository_scope(opts.repository.trim()) {
+                .Some((_, n)) => n,
+                .None => opts.repository.trim().clone(),
+            }
+        } else {
+            ""
+        }
+        let effective_provider: str = if opts.provider.len() > 0u64 {
+            cfg.server.provider.clone()
+        } else if repo_provider.len() > 0u64 {
+            repo_provider.clone()
+        } else {
+            cfg.server.provider.clone()
+        }
+        let provider: Provider = if effective_provider.len() > 0u64 && effective_provider != "auto" {
+            provider_from_name(effective_provider) ?? provider_from_config(cfg.server)
+        } else {
+            provider_from_config(cfg.server)
+        }
         let fields: PayloadFields = parse_payload_for(provider, payload)
         let action: str = match explicit_action {
             .Some(a) => a,
             .None => fields.action.clone(),
         }
         let repository: str = if opts.repository.len() > 0u64 {
-            opts.repository.trim()
+            repo_name
         } else {
             fields.repository.clone()
         }
@@ -612,6 +642,7 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             repository,
             sender: fields.sender,
             ref: fields.ref,
+            provider: provider_name(provider),
         }
         say("event: ${vars.event}\n")
         if vars.repository.len() > 0u64 {
@@ -626,6 +657,7 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
                 event_name: vars.event_name.clone(),
                 action: vars.action.clone(),
                 payload: payload.clone(),
+                provider: vars.provider.clone(),
             })
             if matched.len() == 0u64 {
                 say("no commands match ${vars.event}\n")
