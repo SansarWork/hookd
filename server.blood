@@ -285,6 +285,9 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         let total_repositories: u64 = cfg.repositories.len()
         let has_secret: bool = cfg.server.secret.len() > 0u64
         let max_body: u64 = cfg.server.max_body_bytes
+        let configured_workers: u64 = cfg.server.workers
+        let queue_depth: u64 = cfg.server.queue_depth
+        let retry_after_secs: u64 = cfg.server.retry_after_secs
         let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
         let base_env: Vec<str> = base_env_from_map(env_map)
         for repo in cfg.repositories {
@@ -296,8 +299,12 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         let max_workers: u64 = http.WorkerPool.max_workers()
-        let workers: u64 = if max_workers < 8u64 { max_workers } else { 8u64 }
-        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig { workers })?
+        let workers: u64 = resolve_workers(configured_workers, max_workers)
+        let max_in_flight: u64 = resolve_admission_limit(workers, queue_depth)
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+            workers,
+            offload: http.OffloadOptions { max_in_flight, retry_after_secs: Option.Some(retry_after_secs) },
+        })?
         defer pool.release()
         provide { HookWorker(move cfg, move base_env, move env_map, user_mode_default), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
             scope {
@@ -314,6 +321,7 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
                     })?
                     defer handle.release()
                     std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
+                    std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
                     if Telemetry.enabled() {
                         std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
                     }
@@ -340,8 +348,8 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
             std.sys.Stdio.eprintln("hookd: invalid webhook path '$path': $reason")
             1u8
         },
-        http.WorkerLimitExceeded { .. } => {
-            std.sys.Stdio.eprintln("hookd: could not start worker pool")
+        http.WorkerLimitExceeded { requested, limit } => {
+            std.sys.Stdio.eprintln("hookd: server.workers=$requested exceeds the host limit of $limit worker(s); lower server.workers or omit it for the default")
             1u8
         },
         _ => {

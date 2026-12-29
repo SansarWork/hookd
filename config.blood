@@ -4,6 +4,12 @@ pub const DEFAULT_HOST: str = "127.0.0.1"
 pub const DEFAULT_PORT: u16 = 8787
 pub const DEFAULT_PATH: str = "/"
 pub const DEFAULT_MAX_BODY: u64 = 10485760
+pub const DEFAULT_QUEUE_DEPTH: u64 = 64
+pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1
+/// Automatic `server.workers` mode (the default when the key is omitted).
+pub const AUTO_WORKERS: u64 = 0
+/// Upper bound for automatic worker selection.
+pub const AUTO_WORKER_CAP: u64 = 8
 
 /// Settings for the webhook HTTP listener.
 pub struct ServerConfig {
@@ -15,6 +21,26 @@ pub struct ServerConfig {
     pub cwd: str = ""
     pub timeout_secs: u64 = 0
     pub max_body_bytes: u64 = 10485760
+    pub workers: u64 = 0
+    pub queue_depth: u64 = 64
+    pub retry_after_secs: u64 = 1
+}
+
+/// Resolves `server.workers`: `0` picks up to [[AUTO_WORKER_CAP]] workers, capped by the
+/// host's [[http.WorkerPool.max_workers]] limit. Explicit values pass through unchanged.
+pub fn resolve_workers(configured: u64, max_workers: u64) -> u64 {
+    if configured > 0u64 {
+        configured
+    } else if max_workers < AUTO_WORKER_CAP {
+        max_workers
+    } else {
+        AUTO_WORKER_CAP
+    }
+}
+
+/// Total deliveries admitted at once: active workers plus waiting queue slots.
+pub fn resolve_admission_limit(workers: u64, queue_depth: u64) -> u64 {
+    workers.saturating_add(queue_depth)
 }
 
 /// A condition tree evaluated against the webhook JSON payload.
@@ -386,7 +412,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -467,6 +493,22 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "use a positive byte limit, for example 10485760",
         )?
         out.max_body_bytes = n
+    }
+    if optional_uint(doc, id, "workers", "server")? is .Some(n) {
+        ensure_at(
+            field_node(doc, id, "workers"),
+            n >= 1u64,
+            ErrorCode.CfgInvalidValue,
+            "'workers' in server must be greater than 0",
+            "use a positive worker count such as 8, or omit 'workers' for the default",
+        )?
+        out.workers = n
+    }
+    if optional_uint(doc, id, "queue_depth", "server")? is .Some(n) {
+        out.queue_depth = n
+    }
+    if optional_uint(doc, id, "retry_after_secs", "server")? is .Some(n) {
+        out.retry_after_secs = n
     }
     out
 }

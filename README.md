@@ -82,6 +82,9 @@ server:
   cwd: .                   # default working directory for commands (default: current directory)
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
   max_body_bytes: 10485760 # largest accepted request body (default: 10 MiB)
+  # workers: 8             # concurrent workers (default: up to 8, capped by host limit)
+  # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
+  # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
 
 # Each top-level key other than `server:` is a repository scope, named by the
 # repository's fully qualified name. Its commands only match deliveries whose
@@ -196,6 +199,15 @@ repository key maps to a list of commands and matches the delivery's
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
 | `timeout_secs` | `0` | Default per-command wall timeout; `0` means no limit. |
 | `max_body_bytes` | `10485760` | Largest accepted request body before the HTTP layer answers `413`. |
+| `workers` | automatic | Positive number of concurrent delivery workers. When omitted, uses up to 8 workers, capped by the host worker limit. Must be greater than 0 when set. |
+| `queue_depth` | `64` | Extra deliveries allowed to wait while all `workers` are busy. Total admitted at once is `workers + queue_depth`; `0` allows no waiting queue. |
+| `retry_after_secs` | `1` | Seconds placed in the `Retry-After` header on a `503 Service Unavailable` rejection. `0` emits `Retry-After: 0`. |
+
+Concurrency: deliveries run in parallel up to `workers`; commands within one delivery still run
+sequentially. Up to `workers + queue_depth` deliveries are admitted at once (running or
+waiting). Deliveries beyond that receive `503 Service Unavailable` with
+`Retry-After: <retry_after_secs>`. Setting `workers` above the host's worker limit makes
+`serve` exit with an error naming the limit.
 
 CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
 `--secret`, `--secret-env`.
@@ -621,7 +633,7 @@ multi-line form with:
 ```text
 hookd: error [HOOKD-CFG002] hookd.yaml:2:3 (server.prot)
   unknown key 'prot' in server
-  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes
+  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs
 
 hookd: error [HOOKD-CLI003] at argument 3 ('abc')
   invalid --port value 'abc': expected an integer 1..65535
@@ -707,6 +719,7 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
+| More than `workers + queue_depth` deliveries in flight | `503 Service Unavailable` with `Retry-After: <retry_after_secs>`. |
 
 Only commands in repository sections matching the payload's `repository.full_name` are
 considered. Matching commands run in configuration order (repository sections in order, commands
@@ -717,9 +730,10 @@ deliveries follow the same matching rules as any other event.
 
 Commands within one delivery run sequentially in configuration order. Delivery handlers run on
 a bounded `http.WorkerPool` over `std.tasks.PoolTasks`, so long-running commands do not block the
-HTTP reactor or other deliveries; concurrent deliveries run in parallel up to the worker limit,
-and excess concurrent deliveries past the bounded admission queue receive `503 Service
-Unavailable` with `Retry-After: 1`. A `timeout_secs` on the command or `server` bounds each run.
+HTTP reactor or other deliveries; concurrent deliveries run in parallel up to `server.workers`,
+and excess concurrent deliveries past `workers + server.queue_depth` receive `503 Service
+Unavailable` with `Retry-After: <server.retry_after_secs>`. A `timeout_secs` on the command or
+`server` bounds each run.
 
 ## OpenTelemetry
 
