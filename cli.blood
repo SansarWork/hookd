@@ -30,7 +30,7 @@ COMMANDS:
   completions  Print a shell completion script for bash, zsh or fish
 
 GLOBAL OPTIONS:
-  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -h, --help          Show help
   -v, --version       Print the version
 
@@ -43,7 +43,7 @@ USAGE:
   hookd serve [options]
 
 OPTIONS:
-  -c, --config PATH     Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH     Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -H, --host HOST       Bind address: IPv4 or localhost (default 127.0.0.1)
   -P, --port PORT       Bind port (default 8787)
   -w, --path PATH       Webhook route path (default /; trailing slash optional)
@@ -63,7 +63,7 @@ USAGE:
   hookd test [options]
 
 OPTIONS:
-  -c, --config PATH       Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH       Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -e, --event EVENT       Event name, e.g. push or issues.opened (required)
   -a, --action ACTION     Event action; overrides the payload's action field
   -r, --repository REPO   Repository scope, e.g. octocat/hello-world
@@ -91,7 +91,7 @@ USAGE:
   hookd replay --delivery ID [options]
 
 OPTIONS:
-  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -d, --delivery ID   Captured provider delivery id or numeric capture id (required)
   -n, --dry-run       Show matching commands without running them
   -h, --help          Show this help
@@ -106,7 +106,7 @@ USAGE:
   hookd deliveries [options]
 
 OPTIONS:
-  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -t, --status STATUS Filter by status: all (default), pending, running,
                       success, failed, skipped or duplicate
   -h, --help          Show this help
@@ -120,7 +120,7 @@ USAGE:
   hookd list [options]
 
 OPTIONS:
-  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -h, --help          Show this help
 
 Validates the configuration and host environment before printing server
@@ -133,7 +133,7 @@ USAGE:
   hookd check [options]
 
 OPTIONS:
-  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -h, --help          Show this help
 
 Parses and validates the configuration file, including host support for
@@ -147,7 +147,7 @@ USAGE:
   hookd init [PATH] [options]
 
 OPTIONS:
-  -c, --config PATH   Config file path (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -c, --config PATH   Config file path (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
   -f, --force         Overwrite an existing config file
   -h, --help          Show this help
 

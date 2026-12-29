@@ -264,6 +264,7 @@ octocat/demo:
     sh: "true"
 "#)?
     assert !default_cfg.server.metrics
+    assert effective_metrics_endpoint(default_cfg.server) == ""
     let enabled_cfg: Config = parse_config(r#"
 server:
   metrics:
@@ -274,19 +275,32 @@ octocat/demo:
 "#)?
     assert enabled_cfg.server.metrics
     assert enabled_cfg.server.metrics_endpoint == "/internal/metrics"
-    let shorthand_cfg: Config = parse_config(r#"
+    let default_endpoint_cfg: Config = parse_config(r#"
 server:
-  metrics: true
+  metrics:
+    enabled: true
 octocat/demo:
   - event: push
     sh: "true"
 "#)?
-    assert shorthand_cfg.server.metrics
-    assert shorthand_cfg.server.metrics_endpoint == "/metrics"
-    assert config_error_of("server:\n  metrics: maybe\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'metrics' in server must be a boolean")
+    assert default_endpoint_cfg.server.metrics
+    assert default_endpoint_cfg.server.metrics_endpoint == "/metrics"
+    let disabled_cfg: Config = parse_config(r#"
+server:
+  metrics:
+    enabled: false
+    endpoint: /internal/metrics
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert !disabled_cfg.server.metrics
+    assert effective_metrics_endpoint(disabled_cfg.server) == ""
+    assert config_error_of("server:\n  metrics: true\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'metrics' in server must be a mapping")
     assert config_error_of("server:\n  metrics:\n    endpoint: inside\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'endpoint' in server.metrics must start with '/'")
     assert config_error_of("server:\n  metrics:\n    endpoint: ''\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'endpoint' in server.metrics must not be empty")
     assert config_error_of("server:\n  metrics:\n    other: /metrics\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("unknown key 'other' in server.metrics")
+    assert config_error_of("server:\n  metrics:\n    enabled: maybe\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'enabled' in server.metrics must be a boolean")
 
     provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
         let disabled_cfg: Config = Config {

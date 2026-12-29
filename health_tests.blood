@@ -94,3 +94,100 @@ test "HookExchange serves health endpoints inline without offloading" {
         assert http.TestServer.get(srv, "/missing").status == 404u16
     }
 }
+
+test "health endpoints are enabled by default and configurable or opt-out" {
+    let default_cfg: Config = parse_config(r#"
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert default_cfg.server.health.enabled
+    assert default_cfg.server.health.liveness == "/healthz"
+    assert default_cfg.server.health.readiness == "/readyz"
+    assert effective_healthz_endpoint(default_cfg.server) == "/healthz"
+    assert effective_readyz_endpoint(default_cfg.server) == "/readyz"
+
+    let custom_cfg: Config = parse_config(r#"
+server:
+  health:
+    liveness: /live/
+    readiness: /ready
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert custom_cfg.server.health.enabled
+    assert custom_cfg.server.health.liveness == "/live"
+    assert custom_cfg.server.health.readiness == "/ready"
+
+    let disabled_cfg: Config = parse_config(r#"
+server:
+  health:
+    enabled: false
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert !disabled_cfg.server.health.enabled
+    assert effective_healthz_endpoint(disabled_cfg.server) == ""
+    assert effective_readyz_endpoint(disabled_cfg.server) == ""
+    assert config_error_of("server:\n  health: false\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'health' in server must be a mapping")
+    assert config_error_of("server:\n  health:\n    liveness: live\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'liveness' in server.health must start with '/'")
+    assert config_error_of("server:\n  health:\n    readiness: ''\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'readiness' in server.health must not be empty")
+    assert config_error_of("server:\n  health:\n    enabled: maybe\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'enabled' in server.health must be a boolean")
+    assert config_error_of("server:\n  health:\n    other: /healthz\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("unknown key 'other' in server.health")
+
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let configured: Config = Config {
+            server: ServerConfig {
+                health: HealthConfig { liveness: "/live", readiness: "/ready" },
+                cwd: "/tmp",
+                timeout_secs: 5,
+            },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move configured) } {
+            assert http.call(http.Method.Get, "/live").status == 200u16
+            assert http.call(http.Method.Get, "/ready").status == 200u16
+            assert http.call(http.Method.Get, "/healthz").status == 404u16
+            assert http.call(http.Method.Get, "/readyz").status == 404u16
+        }
+        let opted_out: Config = Config {
+            server: ServerConfig {
+                path: "/healthz",
+                health: HealthConfig { enabled: false },
+                cwd: "/tmp",
+                timeout_secs: 5,
+            },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move opted_out) } {
+            assert http.call(http.Method.Get, "/healthz").status == 405u16
+            assert http.call(http.Method.Get, "/readyz").status == 404u16
+        }
+    }
+}

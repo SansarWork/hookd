@@ -174,15 +174,15 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     }
 }
 
-/// The HTTP application: accepts webhook POSTs at `server.path` and exposes loopback-safe
-/// `/healthz` and `/readyz` GET endpoints outside the webhook route.
+/// The HTTP application: accepts webhook POSTs at `server.path` and exposes configured
+/// loopback-safe health and metrics GET endpoints outside the webhook route.
 pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_webhook_routes(mut b, cfg.server.path)?
-        add_health_routes(mut b)?
-        let metrics_endpoint: str = effective_metrics_endpoint(cfg.server)
-        if metrics_endpoint.len() > 0u64 {
-            b.add(http.Method.Get, metrics_endpoint, METRICS_ROUTE_ID)?
+        let endpoints: EndpointPaths = endpoint_paths(cfg.server)
+        add_webhook_routes(mut b, endpoints.webhook)?
+        add_health_routes(mut b, endpoints.healthz, endpoints.readyz)?
+        if endpoints.metrics.len() > 0u64 {
+            b.add(http.Method.Get, endpoints.metrics, METRICS_ROUTE_ID)?
         }
     }
 
@@ -203,11 +203,11 @@ pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, Delivery
 pub layer HookApp.Reloadable: http.App needs { ActiveConfig, DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let cfg: Config = ActiveConfig.current()
-        add_webhook_routes(mut b, cfg.server.path)?
-        add_health_routes(mut b)?
-        let metrics_endpoint: str = effective_metrics_endpoint(cfg.server)
-        if metrics_endpoint.len() > 0u64 {
-            b.add(http.Method.Get, metrics_endpoint, METRICS_ROUTE_ID)?
+        let endpoints: EndpointPaths = endpoint_paths(cfg.server)
+        add_webhook_routes(mut b, endpoints.webhook)?
+        add_health_routes(mut b, endpoints.healthz, endpoints.readyz)?
+        if endpoints.metrics.len() > 0u64 {
+            b.add(http.Method.Get, endpoints.metrics, METRICS_ROUTE_ID)?
         }
     }
 
@@ -227,6 +227,22 @@ pub layer HookApp.Reloadable: http.App needs { ActiveConfig, DeliveryExecutor, D
     }
 }
 
+priv struct EndpointPaths {
+    webhook: str,
+    healthz: str,
+    readyz: str,
+    metrics: str,
+}
+
+priv fn endpoint_paths(server: ServerConfig) -> EndpointPaths {
+    EndpointPaths {
+        webhook: server.path.clone(),
+        healthz: effective_healthz_endpoint(server),
+        readyz: effective_readyz_endpoint(server),
+        metrics: effective_metrics_endpoint(server),
+    }
+}
+
 priv fn add_webhook_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
     let canonical: str = normalize_route_path(path)
     b.add(http.Method.Post, canonical, 0u32)?
@@ -236,9 +252,13 @@ priv fn add_webhook_routes(mut b: http.RouterBuilder, path: str) fails { http.Ro
     }
 }
 
-priv fn add_health_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add(http.Method.Get, HEALTHZ_PATH, HEALTHZ_ROUTE_ID)?
-    b.add(http.Method.Get, READYZ_PATH, READYZ_ROUTE_ID)?
+priv fn add_health_routes(mut b: http.RouterBuilder, healthz: str, readyz: str) fails { http.RouteConflict } {
+    if healthz.len() > 0u64 {
+        b.add(http.Method.Get, healthz, HEALTHZ_ROUTE_ID)?
+    }
+    if readyz.len() > 0u64 {
+        b.add(http.Method.Get, readyz, READYZ_ROUTE_ID)?
+    }
 }
 
 priv fn add_webhook_worker_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
@@ -285,11 +305,11 @@ pub layer HookWorker.Reloadable: http.WorkerHandler needs { ActiveConfig, Delive
     }
 }
 
-priv fn add_exchange_routes(mut b: http.RouterBuilder, path: str, metrics_endpoint: str) fails { http.RouteConflict } {
-    add_webhook_worker_routes(mut b, path)?
-    add_health_routes(mut b)?
-    if metrics_endpoint.len() > 0u64 {
-        b.add_with_plan(http.Method.Get, metrics_endpoint, METRICS_ROUTE_ID, http.BodyPlan.Worker {})?
+priv fn add_exchange_routes(mut b: http.RouterBuilder, endpoints: EndpointPaths) fails { http.RouteConflict } {
+    add_webhook_worker_routes(mut b, endpoints.webhook)?
+    add_health_routes(mut b, endpoints.healthz, endpoints.readyz)?
+    if endpoints.metrics.len() > 0u64 {
+        b.add_with_plan(http.Method.Get, endpoints.metrics, METRICS_ROUTE_ID, http.BodyPlan.Worker {})?
     }
 }
 
@@ -305,10 +325,10 @@ priv fn handle_exchange_request(mut req: http.Request) -> http.Outcome needs { D
 }
 
 /// Reactor-side routes: webhook requests carry BodyPlan.Worker for offload to HookWorker;
-/// `/healthz` and `/readyz` are answered inline without consuming worker slots.
+/// configured health endpoints are answered inline without consuming worker slots.
 pub layer HookExchange(path: str): http.Exchange needs { DeliveryExecutor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_exchange_routes(mut b, path, "")?
+        add_exchange_routes(mut b, endpoint_paths(ServerConfig { path: path.clone() }))?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -319,7 +339,12 @@ pub layer HookExchange(path: str): http.Exchange needs { DeliveryExecutor } {
 /// Reactor-side routes with opt-in Prometheus metrics at the default `/metrics`.
 pub layer HookExchange.WithMetrics(path: str, metrics_enabled: bool): http.Exchange needs { DeliveryExecutor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_exchange_routes(mut b, path, if metrics_enabled { METRICS_PATH.clone() } else { "" })?
+        let server: ServerConfig = ServerConfig {
+            path: path.clone(),
+            metrics: metrics_enabled,
+            metrics_endpoint: if metrics_enabled { METRICS_PATH.clone() } else { "" },
+        }
+        add_exchange_routes(mut b, endpoint_paths(server))?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -330,7 +355,12 @@ pub layer HookExchange.WithMetrics(path: str, metrics_enabled: bool): http.Excha
 /// Reactor-side routes with an explicit opt-in Prometheus metrics endpoint path.
 pub layer HookExchange.WithMetricsAt(path: str, metrics_endpoint: str): http.Exchange needs { DeliveryExecutor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_exchange_routes(mut b, path, metrics_endpoint)?
+        let server: ServerConfig = ServerConfig {
+            path: path.clone(),
+            metrics: metrics_endpoint.len() > 0u64,
+            metrics_endpoint: metrics_endpoint.clone(),
+        }
+        add_exchange_routes(mut b, endpoint_paths(server))?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -342,7 +372,7 @@ pub layer HookExchange.WithMetricsAt(path: str, metrics_endpoint: str): http.Exc
 pub layer HookExchange.Reloadable: http.Exchange needs { DeliveryExecutor, ActiveConfig } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let cfg: Config = ActiveConfig.current()
-        add_exchange_routes(mut b, cfg.server.path, effective_metrics_endpoint(cfg.server))?
+        add_exchange_routes(mut b, endpoint_paths(cfg.server))?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -350,11 +380,11 @@ pub layer HookExchange.Reloadable: http.Exchange needs { DeliveryExecutor, Activ
     }
 }
 
-/// Validates that the configured webhook/metrics routes compile before swapping a reloaded config.
+/// Validates that the configured webhook, health and metrics routes compile before swapping a reloaded config.
 pub fn route_config_error(cfg: Config) -> Option<ConfigError> {
     let b: http.RouterBuilder = http.RouterBuilder.new()
     try {
-        add_exchange_routes(mut b, cfg.server.path.clone(), effective_metrics_endpoint(cfg.server))?
+        add_exchange_routes(mut b, endpoint_paths(cfg.server))?
         let _router: http.Router = b.compile()?
         Option.None
     } catch {
@@ -368,9 +398,9 @@ pub fn route_config_error(cfg: Config) -> Option<ConfigError> {
         },
         _ => {
             let err: ConfigError = ConfigError {
-                message: "configured webhook and metrics routes conflict with each other or /healthz and /readyz",
+                message: "configured webhook and metrics routes conflict with each other or health endpoints",
                 code: ErrorCode.CfgConflict,
-                hint: "keep server.path and server.metrics.endpoint distinct from /healthz and /readyz and from each other",
+                hint: "keep server.path, server.health.liveness, server.health.readiness and server.metrics.endpoint distinct from each other",
             }
             Option.Some(err)
         },
@@ -397,6 +427,8 @@ priv fn serve_config_inner(
         let port: u16 = cfg.server.port
         let host: str = cfg.server.host.clone()
         let path: str = cfg.server.path.clone()
+        let healthz_endpoint: str = effective_healthz_endpoint(cfg.server)
+        let readyz_endpoint: str = effective_readyz_endpoint(cfg.server)
         let metrics_endpoint: str = effective_metrics_endpoint(cfg.server)
         let total_commands: u64 = command_count(cfg)
         let total_repositories: u64 = cfg.repositories.len()
@@ -464,10 +496,15 @@ priv fn serve_config_inner(
                                     if !has_secret {
                                         std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
                                     }
-                                    if metrics_endpoint.len() > 0u64 {
-                                        std.sys.Stdio.eprintln("hookd: Prometheus metrics enabled at http://$host:$port$metrics_endpoint")
+                                    let endpoints_log: str = "hookd: send webhooks to http://$host:$port$path"
+                                    if healthz_endpoint.len() > 0u64 {
+                                        endpoints_log.push("; health: http://$host:$port$healthz_endpoint and http://$host:$port$readyz_endpoint")
                                     }
-                                    std.sys.Stdio.eprintln("hookd: send webhooks to http://$host:$port$path; health: http://$host:$port$HEALTHZ_PATH and $READYZ_PATH; press Ctrl-C to stop")
+                                    if metrics_endpoint.len() > 0u64 {
+                                        endpoints_log.push("; metrics: http://$host:$port$metrics_endpoint")
+                                    }
+                                    endpoints_log.push("; press Ctrl-C to stop")
+                                    std.sys.Stdio.eprintln(endpoints_log)
                                     server.run_on_signals(signals)?
                                 }
                                 }
@@ -498,7 +535,7 @@ priv fn serve_config_inner(
             1u8
         },
         _ => {
-            std.sys.Stdio.eprintln("hookd: could not register the webhook route; check server.path in the config")
+            std.sys.Stdio.eprintln("hookd: could not register the configured routes; check server.path, server.health and server.metrics.endpoint in the config")
             1u8
         },
     }

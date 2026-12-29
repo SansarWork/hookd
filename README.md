@@ -39,13 +39,16 @@ you configure for one or many events.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
   optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
-- Configured with YAML in `hookd.yaml` (or `hookd.yml`).
+- Configured with YAML in `./hookd.yaml`, `$HOME/.config/hookd.yaml`, or `/etc/hookd/hookd.yaml`
+  (or an explicit `--config`/`$HOOKD_CONFIG` path).
 - Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
 - Checks environment-specific config up front: Quadlet requires Linux with a healthy systemd manager, and
   non-Linux hosts reject Quadlet commands before validating/starting other work.
-- Exposes loopback-safe `GET /healthz` and `GET /readyz` endpoints for watchdog and monitoring probes.
+- Exposes loopback-safe, configurable health endpoints (`GET /healthz` and `GET /readyz` by
+  default, opt out with `server.health.enabled: false`) for watchdog and monitoring probes.
 - Exports OpenTelemetry traces and metrics over OTLP/HTTP when standard `OTEL_*` environment variables are set.
-- Optionally serves Prometheus text metrics at `server.metrics.endpoint` (for example `/metrics`).
+- Optionally serves Prometheus text metrics at `server.metrics.endpoint` (for example `/metrics`,
+  opt in with `server.metrics.enabled: true`).
 - Reloads its configuration on `SIGHUP`: validates with existing diagnostics, atomically swaps the
   active config, recompiles routes, and keeps the listener open (failed reloads keep the previous
   config).
@@ -91,12 +94,15 @@ tunnel) when exposing it to GitHub.
 
 ## Configuration (`hookd.yaml`)
 
-`hookd` reads `hookd.yaml` from the current directory, or `hookd.yml` when only that file
-exists, or the file named by `--config` / `-c`, or `$HOOKD_CONFIG`.
+`hookd` resolves its config path in this order: `--config` / `-c`, `$HOOKD_CONFIG`, then the
+first existing file among `./hookd.yaml`, `$HOME/.config/hookd.yaml`, and
+`/etc/hookd/hookd.yaml` (defaulting to `./hookd.yaml` when none exists yet).
 
-`serve` also keeps a SQLite delivery log beside the config file: `hookd.yaml` uses
-`hookd.deliveries.sqlite3`, and `/etc/hookd/prod.yml` uses
-`/etc/hookd/prod.deliveries.sqlite3`. See [Delivery deduplication](#delivery-deduplication).
+`serve` keeps a SQLite delivery log beside the selected config file, so the database follows the
+same directory precedence: `./hookd.yaml` uses `./hookd.deliveries.sqlite3`,
+`$HOME/.config/hookd.yaml` uses `$HOME/.config/hookd.deliveries.sqlite3`, and
+`/etc/hookd/hookd.yaml` uses `/etc/hookd/hookd.deliveries.sqlite3`. See
+[Delivery deduplication](#delivery-deduplication).
 
 ```yaml
 server:
@@ -104,8 +110,13 @@ server:
   port: 8787
   path: /                  # root by default; trailing slash is optional
   provider: auto           # auto (default), github, gitea, gitlab, bitbucket or generic
+  health:                  # enabled by default; set enabled: false to opt out
+    enabled: true
+    liveness: /healthz     # liveness probe path
+    readiness: /readyz     # readiness probe path
   # metrics:
-  #   endpoint: /metrics   # opt in to Prometheus scrape endpoint
+  #   enabled: true        # opt in to Prometheus scrape endpoint
+  #   endpoint: /metrics   # scrape path (default: /metrics)
   secret_env: GITHUB_WEBHOOK_SECRET  # or: secret: "literal-secret"
   cwd: .                   # default working directory for commands (default: current directory)
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
@@ -236,7 +247,11 @@ name (for example `octocat/hello-world` from GitHub/Gitea `repository.full_name`
 | `port` | `8787` | TCP port (`1..65535`). |
 | `path` | `/` | HTTP route that accepts `POST` deliveries. `/hooks` and `/hooks/` are treated as the same route; the root `/` accepts both `http://host:port` and `http://host:port/`. |
 | `provider` | `auto` | Provider profile: `auto` detects GitHub, Gitea, GitLab, Bitbucket, or generic from request headers. Setting `github`, `gitea`, `gitlab`, `bitbucket`, or `generic` forces that profile. Selects header names, signature/token verification, and payload field extraction (`repository`, `sender`, `action`, `ref`). |
-| `metrics.endpoint` | unset (disabled) | Opt in to the Prometheus scrape endpoint at this route path, e.g. `metrics: { endpoint: /metrics }`. When unset, no metrics route is registered (`404`), preventing accidental Internet exposure; `metrics: true` is also accepted as shorthand for `/metrics`. OTLP metrics export is controlled independently by `OTEL_*` variables. |
+| `health.enabled` | `true` | Health endpoints are enabled by default; set `false` to opt out and register no health routes (`404`). |
+| `health.liveness` | `/healthz` | Route path for the liveness probe (`GET`). |
+| `health.readiness` | `/readyz` | Route path for the readiness probe (`GET`). |
+| `metrics.enabled` | `false` (when omitted) | Opt in to the Prometheus scrape endpoint with `metrics: { enabled: true, endpoint: /metrics }`. Omit `metrics` (or set `enabled: false`) to register no metrics route (`404`). OTLP metrics export is controlled independently by `OTEL_*` variables. |
+| `metrics.endpoint` | `/metrics` | Route path for the Prometheus scrape endpoint when metrics are enabled. |
 | `secret` | empty | Literal webhook secret; empty disables signature checks. |
 | `secret_env` | empty | Environment variable holding the secret. Mutually exclusive with `secret`. A missing or empty variable makes `serve` fail at startup. |
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
@@ -766,8 +781,9 @@ Then inspect and replay:
 ### `init`
 
 `hookd init [PATH]` writes `hookd.yaml` (or the path given by `--config`/the positional argument)
-with a working starter config and a survey of hookd's full feature set: server tuning and
-metrics, capture/replay, shell commands (`sh`, `cmd`, `ps`), payload `when` filters, multi-event
+with a working starter config and a survey of hookd's full feature set: server tuning, default
+health endpoint config, metrics, capture/replay, shell commands (`sh`, `cmd`, `ps`), payload
+`when` filters, multi-event
 mappings, concurrency and pending strategies, container package filtering, and inline/file
 Podman/Systemd Quadlet deployment. Optional server and command entries are included as comments
 to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` is given.
@@ -816,7 +832,7 @@ multi-line form with:
 ```text
 hookd: error [HOOKD-CFG002] hookd.yaml:2:3 (server.prot)
   unknown key 'prot' in server
-  hint: did you mean 'port'? valid keys: host, port, path, provider, metrics, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs, pending_strategy, capture
+  hint: did you mean 'port'? valid keys: host, port, path, provider, metrics, health, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs, pending_strategy, capture
 
 hookd: error [HOOKD-CLI003] at argument 3 ('abc')
   invalid --port value 'abc': expected an integer 1..65535
@@ -870,9 +886,11 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 
 ## Delivery deduplication
 
-`serve` records accepted deliveries in a SQLite database next to the config file
-(`hookd.yaml` -> `hookd.deliveries.sqlite3`, `prod.yml` -> `prod.deliveries.sqlite3`), so
-GitHub redeliveries and manual retries do not run the same delivery's commands twice.
+`serve` records accepted deliveries in a SQLite database next to the resolved config file
+(`./hookd.yaml` -> `./hookd.deliveries.sqlite3`,
+`$HOME/.config/hookd.yaml` -> `$HOME/.config/hookd.deliveries.sqlite3`,
+`/etc/hookd/hookd.yaml` -> `/etc/hookd/hookd.deliveries.sqlite3`), so GitHub redeliveries and
+manual retries do not run the same delivery's commands twice.
 
 - After the `X-GitHub-Event` and signature checks pass, `hookd` atomically claims the
   `X-GitHub-Delivery` id and inserts the delivery into `pending_deliveries` in one SQLite
@@ -959,14 +977,15 @@ Capture status moves through `pending`, `running`, and a terminal state:
 `--host`, `--port`, `--path`, `--provider`, `--secret` and `--secret-env` overrides) and
 re-validating it through the normal parser, host checks and existing `HOOKD-*` diagnostics:
 
-- On success, the new config is validated completely, including that the webhook and metrics
-  routes compile, and then atomically swapped. Webhook requests and background delivery workers
-  take a complete config snapshot per request/job, so commands, secrets, provider, `server.path`,
+- On success, the new config is validated completely, including that the webhook, health and
+  metrics routes compile, and then atomically swapped. Webhook requests and background delivery
+  workers take a complete config snapshot per request/job, so commands, secrets, provider,
+  `server.path`, `health.enabled`, `health.liveness`, `health.readiness`, `metrics.enabled`,
   `metrics.endpoint`, `cwd`, timeouts, `pending_strategy`, `capture.enabled`,
   `capture.retention` and concurrency groups apply without dropping the listener or closing
   existing connections. The server logs
   `hookd: reloaded configuration from '<path>' (N command(s) in M repository scope(s), generation G)`.
-- Routes are recompiled on the next server turn, so a changed `server.path` or
+- Routes are recompiled on the next server turn, so a changed `server.path`, health endpoint or
   `server.metrics.endpoint` takes effect immediately on the same bound address/port.
 - On failure (missing/unreadable file, YAML/config/host error, missing `secret_env`, or route
   conflict), the standard diagnostic is printed to stderr followed by
@@ -987,9 +1006,9 @@ re-validating it through the normal parser, host checks and existing `HOOKD-*` d
 | Repeated `X-GitHub-Delivery` id | `200` with `ok: true`, `accepted: false`, `duplicate: true`, and no commands queued. |
 | Missing provider event header (e.g. `X-GitHub-Event`, `X-Gitea-Event`, `X-Gitlab-Event`, `X-Event-Key`) | `400` with a JSON error. |
 | Invalid or missing provider signature/token when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
-| `GET /healthz` | `200` JSON liveness reply (`{"ok":true,"status":"ok"}`), outside the webhook route. |
-| `GET /readyz` | `200` JSON ready reply, or `503` with `status: "draining"` while shutting down. |
-| `GET <server.metrics.endpoint>` (only when configured) | `200` Prometheus text exposition; `POST`/other registered methods return `405`. When disabled, no metrics route is registered (`404`). |
+| `GET <server.health.liveness>` (default `/healthz`) | `200` JSON liveness reply (`{"ok":true,"status":"ok"}`), outside the webhook route; `404` when health is disabled. |
+| `GET <server.health.readiness>` (default `/readyz`) | `200` JSON ready reply, or `503` with `status: "draining"` while shutting down; `404` when health is disabled. |
+| `GET <server.metrics.endpoint>` (only when enabled) | `200` Prometheus text exposition; `POST`/other registered methods return `405`. When disabled, no metrics route is registered (`404`). |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
@@ -1008,16 +1027,27 @@ on the command or `server` bounds each command run.
 
 ## Health endpoints
 
-`hookd` serves two fixed-path `GET` endpoints on the webhook listener for systemd watchdogs and
-monitoring:
+`hookd` serves two configurable `GET` endpoints on the webhook listener for systemd watchdogs
+and monitoring. They are enabled by default and can be renamed or disabled under `server.health`:
+
+```yaml
+server:
+  health:
+    enabled: true          # opt out with false
+    liveness: /healthz     # default
+    readiness: /readyz     # default
+```
 
 | Endpoint | Response |
 | --- | --- |
-| `GET /healthz` | `200` with `{"ok":true,"status":"ok"}` while the process is alive. |
-| `GET /readyz` | `200` with `{"ok":true,"status":"ready"}` while accepting deliveries; `503` with `{"ok":false,"status":"draining"}` during graceful shutdown drain. |
+| `GET /healthz` (default) | `200` with `{"ok":true,"status":"ok"}` while the process is alive. |
+| `GET /readyz` (default) | `200` with `{"ok":true,"status":"ready"}` while accepting deliveries; `503` with `{"ok":false,"status":"draining"}` during graceful shutdown drain. |
 
 - They are distinct from the configurable webhook route (`server.path`), require no secret,
   signature, or provider event header, and are safe to probe over loopback.
+- Set `server.health.enabled: false` to opt out; no health routes are registered (`404`). Custom
+  `liveness` and `readiness` paths must be valid routes distinct from each other, the webhook
+  route, and any enabled metrics endpoint.
 - Health requests are answered inline without occupying worker slots, writing to the delivery
   log/pending spool, or running commands. `POST`/other methods on these paths return `405`.
 
@@ -1025,17 +1055,19 @@ monitoring:
 
 `hookd` turns on OpenTelemetry OTLP traces and metrics automatically when standard `OTEL_*`
 environment variables are configured. With no OTLP trace/metrics exporter configured, no OTLP
-network traffic happens. The local Prometheus endpoint is opt-in via `server.metrics.endpoint`
-in YAML (default disabled); for example:
+network traffic happens. The local Prometheus endpoint is opt-in via `server.metrics` in YAML
+(default disabled); for example:
 
 ```yaml
 server:
   metrics:
+    enabled: true
     endpoint: /metrics
 ```
 
-When disabled, no metrics route is registered (`404`), so it is not accidentally exposed on
-the Internet. `server.metrics: true` is accepted as shorthand for `/metrics`.
+When `metrics` is omitted or `enabled: false`, no metrics route is registered (`404`), so it is
+not accidentally exposed on the Internet. `endpoint` defaults to `/metrics` when enabled. The
+configured metrics URL is logged on the same startup line as the health endpoints.
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"   # -> /v1/traces and /v1/metrics
@@ -1096,7 +1128,8 @@ trace export continues. If neither signal remains valid, OTLP telemetry stays of
 ### Metrics
 
 The same telemetry layer records these hookd metrics and exports them over OTLP/HTTP alongside
-traces (and renders them as Prometheus text at `GET /metrics`):
+traces (and renders them as Prometheus text at the configured `server.metrics.endpoint`,
+`/metrics` by default):
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
@@ -1107,7 +1140,7 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 | `hookd_delivery_duration_seconds` | histogram | Webhook acceptance duration. |
 | `hookd_command_duration_seconds` | histogram | Command execution duration (including timeouts/failures). |
 
-- When `server.metrics.endpoint` is set (for example `/metrics`), `GET` on that path returns
+- When metrics are enabled, `GET` on `server.metrics.endpoint` (default `/metrics`) returns
   Prometheus text (`text/plain; version=0.0.4; charset=utf-8`) on the same listener. It is
   distinct from the webhook route and requires no secret/signature, so keep it disabled unless
   you intentionally expose it (firewall/proxy it if the listener is public).
@@ -1150,8 +1183,8 @@ traces (and renders them as Prometheus text at `GET /metrics`):
   system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
   writing/starting/restarting generated units.
-- `server.blood` — webhook acceptance handler (`202`), loopback-safe `GET /healthz` and
-  `GET /readyz` endpoints, in-memory `http.App` layer, offloaded `http.Exchange` /
+- `server.blood` — webhook acceptance handler (`202`), configurable loopback-safe health and
+  metrics endpoints, in-memory `http.App` layer, offloaded `http.Exchange` /
   `http.WorkerHandler` layers, HTTP responses, and the serve lifecycle.
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*` via `otel.http.Config.from_env`,
   per-delivery trace sessions, span and metric recording, OTLP flushing, and the shareable

@@ -20,6 +20,9 @@ server:
   secret: new-secret
   metrics:
     endpoint: /metrics
+  health:
+    liveness: /live
+    readiness: /ready
 
 octocat/demo:
   - name: new-command
@@ -39,6 +42,9 @@ test "active config swaps snapshots and bumps generation" {
         let second: Config = ActiveConfig.current()
         assert second.server.path == "/hooks"
         assert second.server.secret == "new-secret"
+        assert effective_metrics_endpoint(second.server) == "/metrics"
+        assert effective_healthz_endpoint(second.server) == "/live"
+        assert effective_readyz_endpoint(second.server) == "/ready"
         assert second.repositories[0].commands[0].name == "new-command"
     }
 }
@@ -72,6 +78,9 @@ server:
   secret: new-secret
   metrics:
     endpoint: /metrics
+  health:
+    liveness: /live
+    readiness: /ready
 
 octocat/demo:
   - name: new-command
@@ -84,6 +93,8 @@ octocat/demo:
             assert cfg.server.path == "/hooks"
             assert cfg.server.secret == "new-secret"
             assert effective_metrics_endpoint(cfg.server) == "/metrics"
+            assert effective_healthz_endpoint(cfg.server) == "/live"
+            assert effective_readyz_endpoint(cfg.server) == "/ready"
             assert cfg.repositories[0].commands[0].name == "new-command"
 
             std.sys.write_text(path, r#"
@@ -242,6 +253,9 @@ test "reloadable hook app routes and authenticates from the active config" {
             let unauth = http.call(http.Method.Post, "/hooks", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-new", payload)
             assert unauth.status == 401u16
             assert http.call(http.Method.Get, "/metrics").status == 200u16
+            assert http.call(http.Method.Get, "/live").status == 200u16
+            assert http.call(http.Method.Get, "/ready").status == 200u16
+            assert http.call(http.Method.Get, "/healthz").status == 404u16
         }
     }
 }

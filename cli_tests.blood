@@ -331,7 +331,12 @@ test "init config showcases full capabilities with commented optional entries" {
     assert cfg.repositories.len() == 1u64
     assert cfg.repositories[0].commands.len() == 2u64
     assert EXAMPLE_CONFIG.contains("# provider: auto")
+    assert EXAMPLE_CONFIG.contains("health:")
+    assert EXAMPLE_CONFIG.contains("enabled: true")
+    assert EXAMPLE_CONFIG.contains("liveness: /healthz")
+    assert EXAMPLE_CONFIG.contains("readiness: /readyz")
     assert EXAMPLE_CONFIG.contains("# metrics:")
+    assert EXAMPLE_CONFIG.contains("#   endpoint: /metrics")
     assert EXAMPLE_CONFIG.contains("# workers:")
     assert EXAMPLE_CONFIG.contains("# queue_depth:")
     assert EXAMPLE_CONFIG.contains("# retry_after_secs:")

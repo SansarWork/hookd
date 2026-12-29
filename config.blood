@@ -21,6 +21,13 @@ pub struct CaptureConfig {
     pub retention: str = "P2W"
 }
 
+/// Health probe settings (`server.health`). Enabled by default; opt out with `enabled: false`.
+pub struct HealthConfig {
+    pub enabled: bool = true
+    pub liveness: str = "/healthz"
+    pub readiness: str = "/readyz"
+}
+
 /// Settings for the webhook HTTP listener.
 pub struct ServerConfig {
     pub host: str = "127.0.0.1"
@@ -29,6 +36,7 @@ pub struct ServerConfig {
     pub provider: str = "auto"
     pub metrics: bool = false
     pub metrics_endpoint: str = ""
+    pub health: HealthConfig = HealthConfig {}
     pub secret: str = ""
     pub secret_env: str = ""
     pub cwd: str = ""
@@ -44,10 +52,29 @@ pub struct ServerConfig {
 
 /// Effective Prometheus scrape endpoint path for the server, or empty when disabled.
 pub fn effective_metrics_endpoint(server: ServerConfig) -> str {
+    if !server.metrics {
+        return ""
+    }
     if server.metrics_endpoint.len() > 0u64 {
         server.metrics_endpoint.clone()
-    } else if server.metrics {
-        "/metrics".clone()
+    } else {
+        "/metrics"
+    }
+}
+
+/// Effective liveness probe endpoint path, or empty when health endpoints are disabled.
+pub fn effective_healthz_endpoint(server: ServerConfig) -> str {
+    if server.health.enabled {
+        server.health.liveness.clone()
+    } else {
+        ""
+    }
+}
+
+/// Effective readiness probe endpoint path, or empty when health endpoints are disabled.
+pub fn effective_readyz_endpoint(server: ServerConfig) -> str {
+    if server.health.enabled {
+        server.health.readiness.clone()
     } else {
         ""
     }
@@ -517,6 +544,48 @@ priv fn optional_uint(doc: yaml.Doc, map: yaml.NodeId, key: str, what: str) -> O
     )
 }
 
+priv fn parse_endpoint_field(
+    doc: yaml.Doc, map: yaml.NodeId, key: str, what: str, example: str, default_path: str,
+) -> str fails { ConfigError } {
+    let .Some(value) = optional_str(doc, map, key, what)? else { return default_path.clone() }
+    let trimmed: str = value.trim()
+    let node: yaml.NodeId = field_node(doc, map, key)
+    ensure_at(
+        node,
+        trimmed.len() > 0u64,
+        ErrorCode.CfgEmptyValue,
+        "'$key' in $what must not be empty",
+        "set '$key' to a route path such as $example",
+    )?
+    ensure_at(
+        node,
+        valid_route_path(trimmed),
+        ErrorCode.CfgInvalidValue,
+        "'$key' in $what must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'",
+        "use a path starting with '/', for example $example",
+    )?
+    normalize_route_path(trimmed)
+}
+
+priv fn parse_mapping_enabled(
+    doc: yaml.Doc, map: yaml.NodeId, what: str, enabled: bool,
+) -> bool fails { ConfigError } {
+    let .Some(raw_id) = map_value(doc, map, "enabled") else { return enabled }
+    let node: yaml.NodeId = resolved(doc, raw_id)
+    if doc.is_null(node) {
+        return enabled
+    }
+    match doc.as_bool(node) {
+        .Some(value) => value,
+        .None => fail cfg_error_at(
+            node,
+            ErrorCode.CfgType,
+            "'enabled' in $what must be a boolean",
+            "use 'enabled: true' or 'enabled: false'",
+        ),
+    }
+}
+
 priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fails { ConfigError } {
     let out: ServerConfig = ServerConfig {}
     let .Some(id) = opt else { return out }
@@ -528,7 +597,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "provider", "metrics", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy", "capture"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "provider", "metrics", "health", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy", "capture"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -595,47 +664,40 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
     if map_value(doc, id, "metrics") is .Some(metrics_id) {
         let metrics_node: yaml.NodeId = resolved(doc, metrics_id)
         if !doc.is_null(metrics_node) {
-            if doc.as_bool(metrics_node) is .Some(enabled) {
-                out.metrics = enabled
-                out.metrics_endpoint = if enabled { METRICS_PATH.clone() } else { "" }
-            } else if doc.kind(metrics_node) == yaml.NodeKind.Map {
-                check_keys(doc, metrics_node, ["endpoint"], "server.metrics")?
-                let endpoint: str = match optional_str(doc, metrics_node, "endpoint", "server.metrics")? {
-                    .Some(value) => {
-                        let trimmed: str = value.trim()
-                        ensure_at(
-                            field_node(doc, metrics_node, "endpoint"),
-                            trimmed.len() > 0u64,
-                            ErrorCode.CfgEmptyValue,
-                            "'endpoint' in server.metrics must not be empty",
-                            "set endpoint to a route path such as /metrics",
-                        )?
-                        ensure_at(
-                            field_node(doc, metrics_node, "endpoint"),
-                            valid_route_path(trimmed),
-                            ErrorCode.CfgInvalidValue,
-                            "'endpoint' in server.metrics must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'",
-                            "use a path starting with '/', for example /metrics",
-                        )?
-                        normalize_route_path(trimmed)
-                    },
-                    .None => fail cfg_error_at(
-                        metrics_node,
-                        ErrorCode.CfgMissingField,
-                        "'metrics' in server must define 'endpoint'",
-                        "set 'metrics: { endpoint: /metrics }' to enable the Prometheus endpoint",
-                    ),
-                }
-                out.metrics = true
-                out.metrics_endpoint = endpoint
-            } else {
+            if doc.kind(metrics_node) != yaml.NodeKind.Map {
                 fail cfg_error_at(
                     metrics_node,
                     ErrorCode.CfgType,
-                    "'metrics' in server must be a boolean or a mapping with 'endpoint'",
-                    "use 'metrics: false' to disable it, or 'metrics: { endpoint: /metrics }' to enable it",
+                    "'metrics' in server must be a mapping with 'enabled' and 'endpoint'",
+                    "omit 'metrics' to disable it, or use 'metrics: { enabled: true, endpoint: /metrics }'",
                 )
             }
+            check_keys(doc, metrics_node, ["enabled", "endpoint"], "server.metrics")?
+            out.metrics = parse_mapping_enabled(doc, metrics_node, "server.metrics", true)?
+            out.metrics_endpoint = parse_endpoint_field(
+                doc, metrics_node, "endpoint", "server.metrics", "/metrics", METRICS_PATH.clone(),
+            )?
+        }
+    }
+    if map_value(doc, id, "health") is .Some(health_id) {
+        let health_node: yaml.NodeId = resolved(doc, health_id)
+        if !doc.is_null(health_node) {
+            if doc.kind(health_node) != yaml.NodeKind.Map {
+                fail cfg_error_at(
+                    health_node,
+                    ErrorCode.CfgType,
+                    "'health' in server must be a mapping with 'enabled', 'liveness' and 'readiness'",
+                    "use 'health: { enabled: false }' to opt out, or configure 'liveness' and 'readiness' paths",
+                )
+            }
+            check_keys(doc, health_node, ["enabled", "liveness", "readiness"], "server.health")?
+            out.health.enabled = parse_mapping_enabled(doc, health_node, "server.health", true)?
+            out.health.liveness = parse_endpoint_field(
+                doc, health_node, "liveness", "server.health", "/healthz", "/healthz",
+            )?
+            out.health.readiness = parse_endpoint_field(
+                doc, health_node, "readiness", "server.health", "/readyz", "/readyz",
+            )?
         }
     }
     if optional_str(doc, id, "secret", "server")? is .Some(secret) {
@@ -2164,8 +2226,33 @@ priv fn yaml_error_diag(err: yaml.Error) -> ConfigError {
     }
 }
 
-/// Resolves the config path: an explicit `--config`, then `$HOOKD_CONFIG`, then `hookd.yaml`
-/// (falling back to `hookd.yml` when only that file exists).
+/// System-wide config fallback tried after the local and user config files.
+pub const SYSTEM_CONFIG_PATH: str = "/etc/hookd/hookd.yaml";
+
+/// User config path `$HOME/.config/hookd.yaml`, when a home directory is available.
+pub fn home_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(value) {
+        let home: str = value.trim()
+        if home.len() > 0u64 {
+            return Option.Some(std.path.join(home, ".config/hookd.yaml"))
+        }
+    }
+    match std.sys.home_dir() {
+        .Some(home) => {
+            let trimmed: str = home.trim()
+            if trimmed.len() > 0u64 {
+                Option.Some(std.path.join(trimmed, ".config/hookd.yaml"))
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Resolves the config path: explicit `--config`, then `$HOOKD_CONFIG`, then the first existing
+/// file in `./hookd.yaml`, `$HOME/.config/hookd.yaml`, `/etc/hookd/hookd.yaml`, defaulting to
+/// `./hookd.yaml` when none exists yet.
 pub fn config_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if explicit.len() > 0u64 {
         return explicit.trim()
@@ -2179,8 +2266,13 @@ pub fn config_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Fs.exists("hookd.yaml") ?? false {
         return "hookd.yaml"
     }
-    if std.sys.Fs.exists("hookd.yml") ?? false {
-        return "hookd.yml"
+    if home_config_path() is .Some(home_path) {
+        if std.sys.Fs.exists(home_path) ?? false {
+            return home_path
+        }
+    }
+    if std.sys.Fs.exists(SYSTEM_CONFIG_PATH) ?? false {
+        return SYSTEM_CONFIG_PATH
     }
     "hookd.yaml"
 }

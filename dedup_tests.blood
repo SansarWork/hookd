@@ -13,8 +13,23 @@ test "delivery log path sits next to the config file" {
     assert delivery_log_path("hookd.yaml") == "hookd.deliveries.sqlite3"
     assert delivery_log_path("a/b/hookd.yaml") == "a/b/hookd.deliveries.sqlite3"
     assert delivery_log_path("/etc/hookd/prod.yml") == "/etc/hookd/prod.deliveries.sqlite3"
+    assert delivery_log_path("/home/ada/.config/hookd.yaml") == "/home/ada/.config/hookd.deliveries.sqlite3"
+    assert delivery_log_path("/etc/hookd/hookd.yaml") == "/etc/hookd/hookd.deliveries.sqlite3"
     assert delivery_log_path("hookd") == "hookd.deliveries.sqlite3"
     assert delivery_log_path("/x/y.z/hookd") == "/x/y.z/hookd.deliveries.sqlite3"
+}
+
+test "config path uses explicit, env, and home precedence" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/home/ada")
+            std.sys.Env.Test.unset("HOOKD_CONFIG")
+            assert home_config_path() is .Some("/home/ada/.config/hookd.yaml")
+            assert config_path("/tmp/explicit.yaml") == "/tmp/explicit.yaml"
+            std.sys.Env.Test.set("HOOKD_CONFIG", "/tmp/from-env.yaml")
+            assert config_path("") == "/tmp/from-env.yaml"
+        }
+    }
 }
 
 test "delivery log claims each delivery id once and persists across restarts" {

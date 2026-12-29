@@ -8,3 +8,4 @@
 *.obj
 /hookd
 /hookd.yaml
+/hookd.deliveries.sqlite3
