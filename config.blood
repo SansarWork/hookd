@@ -86,6 +86,7 @@ pub struct CommandConfig {
     pub cwd: str = ""
     pub timeout_secs: u64 = 0
     pub when: Option<Condition> = Option.None
+    pub concurrency: str = ""
 }
 
 /// One repository scope: the commands that run only for deliveries from this repository.
@@ -1383,7 +1384,7 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
             _ => {},
         }
     }
-    check_keys(doc, node, ["name", "event", "events", "sh", "cmd", "ps", "quadlet", "cwd", "timeout_secs", "when"], what)?
+    check_keys(doc, node, ["name", "event", "events", "sh", "cmd", "ps", "quadlet", "cwd", "timeout_secs", "when", "concurrency"], what)?
 
     let name: str = match optional_str(doc, node, "name", what)? {
         .Some(n) => {
@@ -1444,7 +1445,21 @@ priv fn parse_command(doc: yaml.Doc, id: yaml.NodeId, index: u64, repository: st
     let cwd: str = optional_str(doc, node, "cwd", label)? ?? ""
     let timeout_secs: u64 = optional_uint(doc, node, "timeout_secs", label)? ?? 0u64
     let when: Option<Condition> = parse_when_condition(doc, node, label)?
-    CommandConfig { name, events, shell, script, quadlet, cwd, timeout_secs, when }
+    let concurrency: str = match optional_str(doc, node, "concurrency", label)? {
+        .Some(value) => {
+            let trimmed: str = value.trim()
+            ensure_at(
+                field_node(doc, node, "concurrency"),
+                trimmed.len() > 0u64,
+                ErrorCode.CfgEmptyValue,
+                "'concurrency' in $label must not be empty",
+                "name the concurrency group, for example concurrency: deploy-app",
+            )?
+            trimmed
+        },
+        .None => "",
+    }
+    CommandConfig { name, events, shell, script, quadlet, cwd, timeout_secs, when, concurrency }
 }
 
 priv fn parse_repository(doc: yaml.Doc, name: str, id: yaml.NodeId) -> RepositoryConfig fails { ConfigError } {

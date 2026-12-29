@@ -83,7 +83,7 @@ test "resolve_secret uses override, then secret_env, then literal" {
 }
 
 test "shell runner executes matching commands with event metadata" {
-    provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled } {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled } {
         let cfg = Config {
             server: ServerConfig {},
             repositories: [
@@ -145,7 +145,7 @@ test "shell runner executes matching commands with event metadata" {
 }
 
 test "shell runner exposes payload path, reports failures and enforces timeout" {
-    provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled } {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled } {
         let cfg = Config {
             server: ServerConfig {},
             repositories: [
@@ -208,7 +208,7 @@ test "shell runner exposes payload path, reports failures and enforces timeout" 
 }
 
 test "webhook handler checks signatures and dispatches through the HTTP app" {
-    provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
         let cfg = Config {
             server: ServerConfig { secret: "test-secret", cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -283,7 +283,7 @@ test "webhook handler checks signatures and dispatches through the HTTP app" {
 }
 
 test "webhook handler applies payload filters" {
-    provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -328,7 +328,7 @@ test "webhook handler applies payload filters" {
 }
 
 test "webhook route accepts an optional trailing slash" {
-    provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled, DeliveryLog.Disabled } {
         let cfg = Config {
             server: ServerConfig { path: "/hooks", cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -358,7 +358,7 @@ test "webhook route accepts an optional trailing slash" {
 }
 
 test "webhook handler deduplicates deliveries by X-GitHub-Delivery" {
-    provide { std.sys.Host, Telemetry.Disabled } {
+    provide { std.sys.Host, ConcurrencyGate.Disabled, Telemetry.Disabled } {
         let tmp = std.r#test.TempDir.with_prefix("hookd-http-dedup")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?

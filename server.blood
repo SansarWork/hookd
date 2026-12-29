@@ -79,7 +79,7 @@ priv fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } 
     }
 }
 
-priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_user_mode: bool) -> http.Response needs { DeliveryLog, Telemetry, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_user_mode: bool) -> http.Response needs { ConcurrencyGate, DeliveryLog, Telemetry, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let traceparent: str = match req.header("traceparent") {
         .Some(v) => v.trim(),
         .None => "",
@@ -204,7 +204,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request, base_env: [str], default_
 }
 
 /// The HTTP application: accepts GitHub webhook POSTs at `server.path`.
-pub layer HookApp(move cfg: Config): http.App needs { DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+pub layer HookApp(move cfg: Config): http.App needs { ConcurrencyGate, DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_webhook_routes(mut b, cfg.server.path)?
     }
@@ -247,7 +247,7 @@ priv fn worker_state_new(move cfg: Config, move base_env: Vec<str>, move env_map
 }
 
 /// Worker-side webhook handler: runs matching commands off the reactor thread.
-pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { ConcurrencyGate, DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg, move base_env, move env_map)
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -273,7 +273,7 @@ pub layer HookExchange(path: str): http.Exchange {
 }
 
 /// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
-pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, std.tasks.Tasks } {
+pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
     defer Telemetry.shutdown()
     try {
         let user_mode_default: bool = cfg.default_user_mode

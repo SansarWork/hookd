@@ -6,6 +6,7 @@ GitHub webhook deliveries and runs shell commands you configure for one or many 
 - Receives GitHub webhooks over HTTP (`POST /` by default; a trailing slash is optional).
 - Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
 - Deduplicates deliveries by `X-GitHub-Delivery` using a SQLite log next to the config file.
+- Serializes commands that share a `concurrency` group across concurrent deliveries.
 - Scopes commands per repository: each top-level config key is a fully qualified repository name
   (`owner/repo` or `group/sub/repo`) and only runs for matching `repository.full_name` values.
 - Matches events by name, action, or wildcard: `push`, `issues`, `issues.opened`,
@@ -224,10 +225,37 @@ Each item in a repository section is a command:
 | `cwd` | no | Working directory for this command; falls back to `server.cwd`. Also the base for a quadlet `file` path. |
 | `timeout_secs` | no | Timeout for this command; falls back to `server.timeout_secs`. |
 | `when` | no | Payload condition tree (`and`, `or`, `xor`, `not`, field comparisons). At command level it applies to every event; under an `events` mapping entry it applies only to that event. See below. |
+| `concurrency` | no | Named concurrency group; commands sharing the same group run one at a time across deliveries. See below. |
 
 Unknown keys, wrong types, duplicate YAML keys, invalid repository keys, empty values,
 duplicate command names within a repository section, and invalid patterns or filter paths are
 rejected by `hookd check`, `hookd serve`, `hookd list`, and `hookd test`.
+
+### Concurrency groups
+
+Set an optional `concurrency` group name on a command to serialize it with every other command
+that uses the same group name:
+
+```yaml
+octocat/hello-world:
+  - name: deploy
+    event: push
+    concurrency: deploy-app
+    sh: ./scripts/deploy.sh
+```
+
+- The lock is exclusive and server-wide: two commands with the same group never execute at the
+  same time, even in different deliveries or different repository sections (and for both shell
+  and Quadlet commands). Commands with different groups, or no `concurrency`, still run in
+  parallel up to `server.workers`.
+- Group names are global; use distinct names per repository (for example
+  `octocat/hello-world-deploy`) when repositories should not share a lock.
+- A delivery waits for the group to become free before starting the command. Waiting does not
+  count toward `timeout_secs`, which bounds the command itself; the lock is released when the
+  command finishes, fails, or times out.
+- Commands within one delivery still run sequentially in configuration order. If consecutive
+  commands in one delivery share a group, the lock is acquired and released around each command.
+- `hookd list` and `hookd test --dry-run` show each command's group.
 
 ### Event patterns
 
@@ -799,6 +827,7 @@ tracing without stopping the server.
 
 - `main.blood` — minimal entry point wiring the host, task pool, and curl client.
 - `dedup.blood` — SQLite delivery log (`DeliveryLog` service) and delivery log path derivation.
+- `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
 - `commands.blood` — `serve`, `test`, `list`, `check`, and `init` subcommand implementations.
@@ -820,16 +849,20 @@ tracing without stopping the server.
   recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
   layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
-  `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood` —
-  tests covering CLI parsing, config validation, diagnostics and source locations, matching,
-  signatures, payload parsing, shell execution, telemetry environment settings, Quadlet
-  naming/execution, delivery deduplication, and the HTTP handler through in-memory calls.
+  `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
+  `concurrency_tests.blood` — tests covering CLI parsing, config validation, diagnostics and
+  source locations, matching, signatures, payload parsing, shell execution, telemetry
+  environment settings, Quadlet naming/execution, delivery deduplication, concurrency groups,
+  and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 
 - Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
 - Delivery deduplication is at most once per `X-GitHub-Delivery` id, backed by a SQLite file
   beside the config; ids expire after 30 days and deliveries without an id are not tracked.
+- Commands sharing a `concurrency` group serialize on an in-process lock; a command waiting for
+  its group occupies its delivery worker until the group is free, and the wait is not bounded by
+  `timeout_secs`.
 - Repository scoping relies on the payload `repository.full_name`; deliveries without it match no
   repository section.
 - The listener is HTTP-only. The HTTP reactor runs on one thread while command execution is

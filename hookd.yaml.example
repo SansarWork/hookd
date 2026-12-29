@@ -54,6 +54,7 @@ octocat/hello-world:
 
   # - name: deploy
   #   events: [release.published, workflow_run.completed]
+  #   concurrency: deploy-app  # one command per group at a time across deliveries
   #   sh: ./scripts/deploy.sh
   #   cwd: ./scripts
   #   timeout_secs: 300

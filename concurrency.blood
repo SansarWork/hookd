@@ -1,0 +1,78 @@
+namespace hookd
+
+/// Server-wide exclusive locks for commands with the same `concurrency` group.
+pub shareable service ConcurrencyGate {
+    fn acquire(group: str);
+    fn release(group: str);
+}
+
+/// Locking off: every command runs immediately.
+pub layer ConcurrencyGate.Disabled: ConcurrencyGate {
+    fn acquire(_group: str) {}
+    fn release(_group: str) {}
+}
+
+priv struct ConcurrencyState {
+    keys: Vec<str>,
+    locks: Vec<std.sync.Semaphore>,
+}
+
+/// Unique non-empty `concurrency` groups configured on any command, in config order.
+pub fn concurrency_groups(cfg: Config) -> Vec<str> {
+    let groups: Vec<str> = []
+    for repo in cfg.repositories {
+        for cmd in repo.commands {
+            if cmd.concurrency.len() > 0u64 && !groups.contains(cmd.concurrency) {
+                groups.push(cmd.concurrency.clone())
+            }
+        }
+    }
+    groups
+}
+
+priv fn make_group_locks(count: u64) -> Vec<std.sync.Semaphore> {
+    let locks: Vec<std.sync.Semaphore> = Vec.with_capacity(count)
+    for _ in 0..count {
+        locks.push(std.sync.Semaphore.new(1u64))
+    }
+    locks
+}
+
+priv fn concurrency_state_new(move keys: Vec<str>) -> ConcurrencyState {
+    let locks: Vec<std.sync.Semaphore> = make_group_locks(keys.len())
+    ConcurrencyState { keys, locks }
+}
+
+priv fn concurrency_group_index(keys: [str], group: str) -> Option<u64> {
+    let i: u64 = 0u64
+    for name in keys {
+        if name == group {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Layer holding one exclusive semaphore per configured concurrency group.
+pub layer ConcurrencyGate.Locks(move groups: Vec<str>): ConcurrencyGate {
+    let state: ConcurrencyState = concurrency_state_new(move groups)
+
+    fn acquire(group: str) {
+        match concurrency_group_index(state.keys.view_of(), group) {
+            .Some(index) => {
+                state.locks[index].acquire(1u64)
+            },
+            .None => {},
+        }
+    }
+
+    fn release(group: str) {
+        match concurrency_group_index(state.keys.view_of(), group) {
+            .Some(index) => {
+                state.locks[index].release(1u64)
+            },
+            .None => {},
+        }
+    }
+}

@@ -281,8 +281,29 @@ priv fn execute_command(
     }
 }
 
+priv fn execute_selected(
+    server: ServerConfig, cmd: CommandConfig, vars: EventVars, payload_path: str, base_env: [str], default_user_mode: bool,
+) -> CommandResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if cmd.quadlet is .Some(_) {
+        execute_quadlet(server, cmd, default_user_mode)
+    } else {
+        execute_command(server, cmd, vars, payload_path, base_env)
+    }
+}
+
+priv fn run_one_command(
+    server: ServerConfig, cmd: CommandConfig, vars: EventVars, payload_path: str, base_env: [str], default_user_mode: bool,
+) -> CommandResult needs { ConcurrencyGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if cmd.concurrency.len() > 0u64 {
+        ConcurrencyGate.acquire(cmd.concurrency)
+        defer ConcurrencyGate.release(cmd.concurrency)
+        return execute_selected(server, cmd, vars, payload_path, base_env, default_user_mode)
+    }
+    execute_selected(server, cmd, vars, payload_path, base_env, default_user_mode)
+}
+
 /// Executes each matching command with the host shell using a pre-snapshotted environment.
-pub fn run_shell_commands(cfg: Config, vars: EventVars, payload: str, base_env: [str], default_user_mode: bool) -> Vec<CommandResult> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn run_shell_commands(cfg: Config, vars: EventVars, payload: str, base_env: [str], default_user_mode: bool) -> Vec<CommandResult> needs { ConcurrencyGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let results: Vec<CommandResult> = []
     let cmds: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
         repository: vars.repository.clone(),
@@ -306,18 +327,14 @@ pub fn run_shell_commands(cfg: Config, vars: EventVars, payload: str, base_env: 
     defer { std.sys.Fs.remove(payload_path) ?? () }
     let env_path: str = if wrote { payload_path.clone() } else { "" }
     for cmd in cmds {
-        let result: CommandResult = if cmd.quadlet is .Some(_) {
-            execute_quadlet(cfg.server, cmd, default_user_mode)
-        } else {
-            execute_command(cfg.server, cmd, vars, env_path, base_env)
-        }
+        let result: CommandResult = run_one_command(cfg.server, cmd, vars, env_path, base_env, default_user_mode)
         results.push(result)
     }
     results
 }
 
 /// The real runner: executes each matching command with the host shell.
-pub layer Runner.Shell(default_user_mode: bool): Runner needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Telemetry } {
+pub layer Runner.Shell(default_user_mode: bool): Runner needs { ConcurrencyGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Telemetry } {
     fn run(cfg: Config, vars: EventVars, payload: str) -> Vec<CommandResult> {
         let base_env: Vec<str> = snapshot_base_env()
         let results: Vec<CommandResult> = run_shell_commands(cfg, vars, payload, base_env.view_of(), default_user_mode)

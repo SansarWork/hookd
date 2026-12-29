@@ -56,6 +56,7 @@ octocat/hello-world:
 
   # - name: deploy
   #   events: [release.published, workflow_run.completed]
+  #   concurrency: deploy-app  # one command per group at a time across deliveries
   #   sh: ./scripts/deploy.sh
   #   cwd: ./scripts
   #   timeout_secs: 300
@@ -280,7 +281,8 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
         return 1u8
     }
     let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
-    provide { Telemetry.FromSettings(move settings), DeliveryLog.Sqlite(log_path) } {
+    let groups: Vec<str> = concurrency_groups(cfg)
+    provide { Telemetry.FromSettings(move settings), DeliveryLog.Sqlite(log_path), ConcurrencyGate.Locks(move groups) } {
         serve_config(move cfg)
     }
 }
@@ -363,6 +365,9 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
                 }
                 if cmd.timeout_secs > 0u64 {
                     say("      timeout: ${cmd.timeout_secs}s\n")
+                }
+                if cmd.concurrency.len() > 0u64 {
+                    say("      concurrency: ${cmd.concurrency}\n")
                 }
             }
         }
@@ -532,7 +537,7 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
 /// Runs the `test` subcommand.
 pub fn cmd_test(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, http.Client } {
     let settings: Option<TelemetrySettings> = telemetry_settings_from_env()
-    provide { Telemetry.FromSettings(move settings), Runner.Shell(default_user_mode) } {
+    provide { Telemetry.FromSettings(move settings), ConcurrencyGate.Disabled, Runner.Shell(default_user_mode) } {
         cmd_test_run(opts, default_user_mode)
     }
 }
@@ -622,6 +627,9 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
                 let timeout_secs: u64 = if cmd.timeout_secs > 0u64 { cmd.timeout_secs } else { cfg.server.timeout_secs }
                 if timeout_secs > 0u64 {
                     say("    timeout: ${timeout_secs}s\n")
+                }
+                if cmd.concurrency.len() > 0u64 {
+                    say("    concurrency: ${cmd.concurrency}\n")
                 }
             }
             return 0u8

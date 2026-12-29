@@ -85,7 +85,7 @@ octocat/demo:
 
 test "sh multiline scripts execute all lines" {
     if std.os.target() is .Linux || std.os.target() is .MacOs {
-        provide { std.sys.Host, Runner.Shell(true), Telemetry.Disabled } {
+        provide { std.sys.Host, ConcurrencyGate.Disabled, Runner.Shell(true), Telemetry.Disabled } {
             let cfg = Config {
                 server: ServerConfig {}
                 repositories: [

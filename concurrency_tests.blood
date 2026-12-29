@@ -1,0 +1,131 @@
+namespace hookd
+
+priv fn concurrency_config_error(text: str) -> str {
+    try {
+        let _cfg = parse_config(text)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+test "config reads command concurrency groups and defaults to none" {
+    let cfg = parse_config(r#"
+octocat/demo:
+  - name: deploy
+    event: push
+    concurrency: deploy-app
+    sh: ./deploy.sh
+  - name: other
+    event: push
+    sh: "true"
+"#)?
+    assert cfg.repositories[0].commands[0].concurrency == "deploy-app"
+    assert cfg.repositories[0].commands[1].concurrency == ""
+    let groups: Vec<str> = concurrency_groups(cfg)
+    assert groups.len() == 1
+    assert groups[0] == "deploy-app"
+}
+
+test "concurrency_groups deduplicates names in config order" {
+    let cfg = parse_config(r#"
+octocat/demo:
+  - name: first
+    event: push
+    concurrency: deploy
+    sh: "true"
+  - name: second
+    event: push
+    concurrency: audit
+    sh: "true"
+  - name: third
+    event: push
+    concurrency: deploy
+    sh: "true"
+"#)?
+    let groups: Vec<str> = concurrency_groups(cfg)
+    assert groups.len() == 2
+    assert groups[0] == "deploy"
+    assert groups[1] == "audit"
+}
+
+test "config rejects empty or non-string command concurrency groups" {
+    let empty = concurrency_config_error(r#"
+octocat/demo:
+  - name: deploy
+    event: push
+    concurrency: "  "
+    sh: "true"
+"#)
+    assert empty.contains("'concurrency' in command 'deploy' must not be empty")
+
+    let wrong_type = concurrency_config_error(r#"
+octocat/demo:
+  - name: deploy
+    event: push
+    concurrency: [deploy]
+    sh: "true"
+"#)
+    assert wrong_type.contains("'concurrency' in command 'deploy' must be a string")
+}
+
+test "concurrency gate serializes matching groups and releases after each command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let groups: Vec<str> = ["deploy"]
+        provide { ConcurrencyGate.Locks(move groups) } {
+            let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+            let overlap: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+            std.tasks.parallel_for(4u64, |i: u64| {
+                ConcurrencyGate.acquire("deploy")
+                let current: u64 = active.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                if current > 1u64 {
+                    let _ = overlap.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                let _ = active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                ConcurrencyGate.release("deploy")
+            })
+            assert overlap.load(std.sync.Ordering.Acquire) == 0u64
+            assert active.load(std.sync.Ordering.Acquire) == 0u64
+        }
+    }
+}
+
+test "runner acquires concurrency groups and releases after commands" {
+    provide { std.sys.Host, ConcurrencyGate.Locks(["deploy"]) } {
+        let cfg = Config {
+            server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "octocat/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "deploy"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "printf ok"
+                            concurrency: "deploy"
+                        },
+                    ]
+                },
+            ],
+        }
+        let vars = EventVars {
+            event: "push",
+            event_name: "push",
+            action: "",
+            delivery: "d-lock-1",
+            repository: "octocat/demo",
+            sender: "ada",
+            ref: "refs/heads/main",
+        }
+        let empty_env: Vec<str> = []
+        let first: Vec<CommandResult> = run_shell_commands(cfg, vars, "", empty_env.view_of(), true)
+        assert first.len() == 1
+        assert first[0].ok
+        assert first[0].stdout == "ok"
+        let second: Vec<CommandResult> = run_shell_commands(cfg, vars, "", empty_env.view_of(), true)
+        assert second.len() == 1
+        assert second[0].ok
+    }
+}
