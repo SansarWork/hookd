@@ -86,6 +86,7 @@ server:
   # workers: 8             # concurrent workers (default: up to 8, capped by host limit)
   # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
+  # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
 
 # Each top-level key other than `server:` is a repository scope, named by the
 # repository's fully qualified name. Its commands only match deliveries whose
@@ -203,6 +204,7 @@ repository key maps to a list of commands and matches the delivery's
 | `workers` | automatic | Positive number of concurrent delivery workers. When omitted, uses up to 8 workers, capped by the host worker limit. Must be greater than 0 when set. |
 | `queue_depth` | `64` | Extra deliveries allowed to wait while all `workers` are busy. Total admitted at once is `workers + queue_depth`; `0` allows no waiting queue. |
 | `retry_after_secs` | `1` | Seconds placed in the `Retry-After` header on a `503 Service Unavailable` rejection. `0` emits `Retry-After: 0`. |
+| `drain_secs` | `30` | Graceful shutdown window after `SIGINT`/`SIGTERM` while in-flight deliveries finish and responses are still delivered. `0` closes connections immediately; running commands still finish before exit. |
 
 Concurrency: deliveries run in parallel up to `workers`; commands within one delivery still run
 sequentially. Up to `workers + queue_depth` deliveries are admitted at once (running or
@@ -661,7 +663,7 @@ multi-line form with:
 ```text
 hookd: error [HOOKD-CFG002] hookd.yaml:2:3 (server.prot)
   unknown key 'prot' in server
-  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs
+  hint: did you mean 'port'? valid keys: host, port, path, secret, secret_env, cwd, timeout_secs, max_body_bytes, workers, queue_depth, retry_after_secs, drain_secs
 
 hookd: error [HOOKD-CLI003] at argument 3 ('abc')
   invalid --port value 'abc': expected an integer 1..65535
@@ -735,6 +737,25 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 - Recorded ids are pruned after 30 days when `serve` starts and on each claim.
 - `hookd test`, `check`, and `list` do not claim or modify deliveries; `list` prints the
   delivery log path.
+
+## Graceful shutdown
+
+`serve` handles `SIGINT` and `SIGTERM` gracefully:
+
+- It immediately stops accepting new connections and logs the signal with the number of admitted
+  in-flight deliveries, for example `hookd: SIGTERM received; draining 2 in-flight delivery(ies)
+  (timeout 30s)`.
+- Deliveries that were already admitted (running or queued) continue during the drain window
+  `server.drain_secs` (default `30`). Responses still owed to those connections are sent with
+  `Connection: close`, and queued deliveries start as workers become free.
+- When `drain_secs` expires, connections still open are closed. Queued deliveries that have not
+  started are cancelled; commands already running are allowed to finish before the process exits,
+  although their HTTP client may no longer be connected. `drain_secs: 0` closes connections
+  immediately, cancels queued deliveries, and still waits for running commands.
+- After the worker pool has finished, `hookd` logs the drained counts, for example
+  `hookd: drain complete: 2 delivery(ies) drained, 0 cancelled`, then `hookd: stopped` and exits
+  with status `0`. Additional signals received during the drain are logged as ignored.
+- A running command is still bounded by its own `timeout_secs`.
 
 ## HTTP behavior
 
@@ -827,6 +848,7 @@ tracing without stopping the server.
 
 - `main.blood` — minimal entry point wiring the host, task pool, and curl client.
 - `dedup.blood` — SQLite delivery log (`DeliveryLog` service) and delivery log path derivation.
+- `shutdown.blood` — graceful drain counters/logging (`ShutdownTracker`) and signal watch layer.
 - `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
@@ -850,10 +872,11 @@ tracing without stopping the server.
   layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
-  `concurrency_tests.blood` — tests covering CLI parsing, config validation, diagnostics and
-  source locations, matching, signatures, payload parsing, shell execution, telemetry
-  environment settings, Quadlet naming/execution, delivery deduplication, concurrency groups,
-  and the HTTP handler through in-memory calls.
+  `concurrency_tests.blood`, `shutdown_tests.blood` — tests covering CLI parsing, config
+  validation, diagnostics and source locations, matching, signatures, payload parsing, shell
+  execution, telemetry environment settings, Quadlet naming/execution, delivery deduplication,
+  concurrency groups, graceful shutdown tracking/signals, and the HTTP handler through in-memory
+  calls.
 
 ## Notes and limits
 

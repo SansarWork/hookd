@@ -247,7 +247,7 @@ priv fn worker_state_new(move cfg: Config, move base_env: Vec<str>, move env_map
 }
 
 /// Worker-side webhook handler: runs matching commands off the reactor thread.
-pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { ConcurrencyGate, DeliveryLog, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: std.sys.EnvMap, default_user_mode: bool): http.WorkerHandler needs { ConcurrencyGate, DeliveryLog, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg, move base_env, move env_map)
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -257,6 +257,7 @@ pub layer HookWorker(move cfg: Config, move base_env: Vec<str>, move env_map: st
                 handle_webhook(st.cfg, req, st.base_env.view_of(), default_user_mode)
             }
         })
+        ShutdownTracker.delivery_finished()
         http.Outcome.Reply(move response)
     }
 }
@@ -288,6 +289,8 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         let configured_workers: u64 = cfg.server.workers
         let queue_depth: u64 = cfg.server.queue_depth
         let retry_after_secs: u64 = cfg.server.retry_after_secs
+        let drain_secs: u64 = cfg.server.drain_secs
+        let drain_ms: u64 = drain_secs.saturating_mul(1000u64)
         let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
         let base_env: Vec<str> = base_env_from_map(env_map)
         for repo in cfg.repositories {
@@ -306,32 +309,38 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
             offload: http.OffloadOptions { max_in_flight, retry_after_secs: Option.Some(retry_after_secs) },
         })?
         defer pool.release()
-        provide { HookWorker(move cfg, move base_env, move env_map, user_mode_default), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
-            scope {
-                let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
-                defer {
-                    pool.close()
-                    std.tasks.Task.join_ok<()>(move pool_task)
-                }
-                provide { http.WorkerLane.FromPool(pool), HookExchange(path.clone()) } {
-                    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-                        addr,
-                        port,
-                        config: http.Config { max_body },
-                    })?
-                    defer handle.release()
-                    std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
-                    std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
-                    if Telemetry.enabled() {
-                        std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+        provide { ShutdownTracker.Live } {
+            provide { Signals.DrainWatch(pool, drain_secs) } {
+                provide { HookWorker(move cfg, move base_env, move env_map, user_mode_default), http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+                    scope {
+                        let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+                        defer {
+                            pool.close()
+                            std.tasks.Task.join_ok<()>(move pool_task)
+                        }
+                        provide { http.WorkerLane.FromPool(pool), HookExchange(path.clone()) } {
+                            let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                                addr,
+                                port,
+                                drain_ms,
+                                config: http.Config { max_body },
+                            })?
+                            defer handle.release()
+                            std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
+                            std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
+                            if Telemetry.enabled() {
+                                std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+                            }
+                            if !has_secret {
+                                std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                            }
+                            std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host$port$path; press Ctrl-C to stop")
+                            server.run_on_signals(signals)?
+                        }
                     }
-                    if !has_secret {
-                        std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
-                    }
-                    std.sys.Stdio.eprintln("hookd: send GitHub webhooks to http://$host:$port$path; press Ctrl-C to stop")
-                    server.run_on_signals(signals)?
                 }
             }
+            ShutdownTracker.finish()
         }
         std.sys.Stdio.eprintln("hookd: stopped")
         0u8

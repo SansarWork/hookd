@@ -1,0 +1,92 @@
+namespace hookd
+
+/// Counters and logs for graceful shutdown on SIGINT/SIGTERM.
+pub shareable service ShutdownTracker {
+    /// Records the first drain-triggering signal and logs the in-flight count.
+    fn signal_received(signal: str, in_flight: u64, drain_secs: u64);
+    /// Counts a processed HTTP delivery that finished; used to report drained totals.
+    fn delivery_finished();
+    /// Logs the final drained/cancelled counts after the worker pool has joined.
+    fn finish();
+}
+
+priv struct ShutdownState {
+    triggered: bool = false,
+    signal: str = "",
+    drain_secs: u64 = 0u64,
+    in_flight: u64 = 0u64,
+    finished_before: u64 = 0u64,
+    finished_total: u64 = 0u64,
+}
+
+priv fn shutdown_state_new() -> std.sync.Shared<std.sync.Mutex<ShutdownState>> {
+    std.sync.Shared.new_mutex<ShutdownState>(ShutdownState {})
+}
+
+pub fn signal_name(signal: std.sys.Signal) -> str {
+    match signal {
+        .Int => "SIGINT",
+        .Term => "SIGTERM",
+        .Hup => "SIGHUP",
+        .Quit => "SIGQUIT",
+        .Usr1 => "SIGUSR1",
+        .Usr2 => "SIGUSR2",
+    }
+}
+
+/// Tracks shutdown drain counts and logs them to stderr.
+pub layer ShutdownTracker.Live: ShutdownTracker needs { std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<ShutdownState>> = shutdown_state_new()
+
+    fn signal_received(signal: str, in_flight: u64, drain_secs: u64) {
+        let message: str = std.sync.Shared.with_mutex<ShutdownState, str>(state, |mut st: ShutdownState| -> str {
+            if st.triggered {
+                return "hookd: $signal received while already draining"
+            }
+            st.triggered = true
+            st.signal = signal.clone()
+            st.in_flight = in_flight
+            st.drain_secs = drain_secs
+            st.finished_before = st.finished_total
+            "hookd: $signal received; draining $in_flight in-flight delivery(ies) (timeout ${drain_secs}s)"
+        })
+        std.sys.Stdio.eprintln(message)
+    }
+
+    fn delivery_finished() {
+        std.sync.Shared.with_mutex<ShutdownState, ()>(state, |mut st: ShutdownState| {
+            st.finished_total = st.finished_total.saturating_add(1u64)
+        })
+    }
+
+    fn finish() {
+        let message: str = std.sync.Shared.with_mutex<ShutdownState, str>(state, |mut st: ShutdownState| -> str {
+            if !st.triggered {
+                return ""
+            }
+            let finished: u64 = st.finished_total.saturating_sub(st.finished_before)
+            let cancelled: u64 = st.in_flight.saturating_sub(finished)
+            st.triggered = false
+            "hookd: drain complete: $finished delivery(ies) drained, $cancelled cancelled"
+        })
+        if message.len() > 0u64 {
+            std.sys.Stdio.eprintln(message)
+        }
+    }
+}
+
+/// Intercepts SIGINT/SIGTERM read by `run_on_signals`, logs the in-flight delivery count
+/// from `pool`, and forwards every signal to the HTTP server unchanged.
+pub layer Signals.DrainWatch(pool: http.WorkerPool, drain_secs: u64): std.sys.Signals needs { std.sys.Signals, ShutdownTracker } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(w)?
+        match sig {
+            .Some(.Hup) | .None => {},
+            .Some(s) => {
+                ShutdownTracker.signal_received(signal_name(s), pool.in_flight(), drain_secs)
+            },
+        }
+        sig
+    }
+    ..
+}

@@ -44,6 +44,7 @@ server:
   workers: 3
   queue_depth: 12
   retry_after_secs: 5
+  drain_secs: 7
 
 octocat/demo:
   - name: multi
@@ -64,6 +65,7 @@ octocat/demo:
     assert cfg.server.workers == 3
     assert cfg.server.queue_depth == 12
     assert cfg.server.retry_after_secs == 5
+    assert cfg.server.drain_secs == 7
     assert cfg.repositories[0].commands.len() == 2
     assert cfg.repositories[0].commands[0].name == "multi"
     assert cfg.repositories[0].commands[0].events.len() == 2
@@ -128,6 +130,7 @@ octocat/demo:
     assert cfg.server.workers == 0
     assert cfg.server.queue_depth == 64
     assert cfg.server.retry_after_secs == 1
+    assert cfg.server.drain_secs == 30
     assert cfg.repositories[0].commands.len() == 1
     assert cfg.repositories[0].commands[0].name == "command-1"
     assert cfg.repositories[0].commands[0].events[0].pattern == "*"
@@ -217,6 +220,9 @@ test "config reports useful YAML errors" {
 
     let negative_retry = config_error_of("server:\n  retry_after_secs: -1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
     assert negative_retry.contains("'retry_after_secs' in server must not be negative")
+
+    let negative_drain = config_error_of("server:\n  drain_secs: -1\noctocat/demo:\n  - sh: x\n    events: ['*']\n")
+    assert negative_drain.contains("'drain_secs' in server must not be negative")
 
     let both_events = config_error_of("octocat/demo:\n  - event: push\n    events: [push]\n    sh: x\n")
     assert both_events.contains("only one of 'event' and 'events'")
@@ -745,6 +751,7 @@ test "config accepts zero-length queue and retry-after values" {
 server:
   queue_depth: 0
   retry_after_secs: 0
+  drain_secs: 0
 
 octocat/demo:
   - sh: x
@@ -752,6 +759,7 @@ octocat/demo:
 "#)?
     assert cfg.server.queue_depth == 0
     assert cfg.server.retry_after_secs == 0
+    assert cfg.server.drain_secs == 0
 }
 
 test "concurrency settings resolve workers and admission limits" {

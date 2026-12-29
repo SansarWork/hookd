@@ -6,6 +6,7 @@ pub const DEFAULT_PATH: str = "/"
 pub const DEFAULT_MAX_BODY: u64 = 10485760
 pub const DEFAULT_QUEUE_DEPTH: u64 = 64
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1
+pub const DEFAULT_DRAIN_SECS: u64 = 30
 /// Automatic `server.workers` mode (the default when the key is omitted).
 pub const AUTO_WORKERS: u64 = 0
 /// Upper bound for automatic worker selection.
@@ -24,6 +25,7 @@ pub struct ServerConfig {
     pub workers: u64 = 0
     pub queue_depth: u64 = 64
     pub retry_after_secs: u64 = 1
+    pub drain_secs: u64 = 30
 }
 
 /// Resolves `server.workers`: `0` picks up to [[AUTO_WORKER_CAP]] workers, capped by the
@@ -413,7 +415,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -510,6 +512,9 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
     }
     if optional_uint(doc, id, "retry_after_secs", "server")? is .Some(n) {
         out.retry_after_secs = n
+    }
+    if optional_uint(doc, id, "drain_secs", "server")? is .Some(n) {
+        out.drain_secs = n
     }
     out
 }

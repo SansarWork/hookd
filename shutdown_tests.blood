@@ -1,0 +1,57 @@
+namespace hookd
+
+test "signal_name maps watched signals" {
+    assert signal_name(std.sys.Signal.Int) == "SIGINT"
+    assert signal_name(std.sys.Signal.Term) == "SIGTERM"
+    assert signal_name(std.sys.Signal.Hup) == "SIGHUP"
+    assert signal_name(std.sys.Signal.Quit) == "SIGQUIT"
+    assert signal_name(std.sys.Signal.Usr1) == "SIGUSR1"
+    assert signal_name(std.sys.Signal.Usr2) == "SIGUSR2"
+}
+
+test "shutdown tracker logs signal and drained/cancelled counts" {
+    provide { std.sys.Stdio.Capture } {
+        provide { ShutdownTracker.Live } {
+            ShutdownTracker.delivery_finished()
+            ShutdownTracker.signal_received("SIGTERM", 3u64, 30u64)
+            ShutdownTracker.signal_received("SIGINT", 9u64, 1u64)
+            ShutdownTracker.delivery_finished()
+            ShutdownTracker.delivery_finished()
+            ShutdownTracker.finish()
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("hookd: SIGTERM received; draining 3 in-flight delivery(ies) (timeout 30s)")
+            assert err.contains("hookd: SIGINT received while already draining")
+            assert err.contains("hookd: drain complete: 2 delivery(ies) drained, 1 cancelled")
+        }
+    }
+}
+
+test "shutdown tracker logs nothing when no signal was received" {
+    provide { std.sys.Stdio.Capture } {
+        provide { ShutdownTracker.Live } {
+            ShutdownTracker.delivery_finished()
+            ShutdownTracker.finish()
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err == ""
+        }
+    }
+}
+
+test "drain watch layer logs and forwards SIGTERM" {
+    provide { std.sys.Stdio.Capture, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let sig = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move sig) ?? () }
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+            workers: 1u64,
+            offload: http.OffloadOptions { max_in_flight: 1u64 },
+        })?
+        defer http.WorkerPool.release(move pool)
+        provide { ShutdownTracker.Live, Signals.DrainWatch(pool, 7u64) } {
+            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(sig)?
+            assert got is .Some { .. }
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("hookd: SIGTERM received; draining 0 in-flight delivery(ies) (timeout 7s)")
+        }
+    }
+}

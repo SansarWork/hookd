@@ -17,6 +17,7 @@ server:
   # workers: 8             # concurrent workers (default: up to 8, capped by host limit)
   # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
+  # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
 
 # Each top-level key other than `server` is a repository scope, named by the
 # repository's fully qualified name (owner/repo, or group/sub/repo). Commands

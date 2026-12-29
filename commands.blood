@@ -19,6 +19,7 @@ server:
   # workers: 8             # concurrent workers (default: up to 8, capped by host limit)
   # queue_depth: 64        # waiting deliveries beyond workers before 503 (default: 64)
   # retry_after_secs: 1    # Retry-After seconds on 503 (default: 1)
+  # drain_secs: 30         # graceful shutdown wait after SIGINT/SIGTERM (default: 30)
 
 # Each top-level key other than `server` is a repository scope, named by the
 # repository's fully qualified name (owner/repo, or group/sub/repo). Commands
@@ -335,6 +336,9 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         }
         if cfg.server.retry_after_secs != DEFAULT_RETRY_AFTER_SECS {
             say("retry after: ${cfg.server.retry_after_secs}s\n")
+        }
+        if cfg.server.drain_secs != DEFAULT_DRAIN_SECS {
+            say("drain timeout: ${cfg.server.drain_secs}s\n")
         }
         say("commands: ${command_count(cfg)} in ${cfg.repositories.len()} repository scope(s)\n")
         for repo in cfg.repositories {
