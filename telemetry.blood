@@ -4,8 +4,8 @@ const TELEMETRY_SERVICE_NAME: str = "hookd"
 const TELEMETRY_SCOPE_NAME: str = "hookd"
 const TELEMETRY_SCOPE_VERSION: str = "0.1.0"
 
-/// Standard OpenTelemetry environment variables that turn tracing on.
-const OTEL_ENV_VARS: [str; 15] = [
+/// Standard OpenTelemetry tracing environment variables.
+const TRACE_ENV_VARS: [str; 15] = [
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -23,12 +23,31 @@ const OTEL_ENV_VARS: [str; 15] = [
     "OTEL_RESOURCE_ATTRIBUTES",
 ]
 
-/// Everything the OTLP tracing layer needs, resolved once at startup from `OTEL_*` variables.
+/// Standard OpenTelemetry metrics environment variables.
+const METRICS_ENV_VARS: [str; 8] = [
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+    "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_METRIC_EXPORT_INTERVAL",
+    "OTEL_METRIC_EXPORT_TIMEOUT",
+]
+
+/// Everything a telemetry exporter needs, resolved once at startup from `OTEL_*` variables.
+pub struct MetricsSettings {
+    pub exporter: otel.OtlpHttpConfig,
+    pub interval_ms: u64 = 60_000u64,
+}
+
 pub struct TelemetrySettings {
     pub exporter: otel.OtlpHttpConfig,
     pub resource: otel.Resource,
     pub tracer: otel.Tracer,
     pub batch: otel.BatchConfig,
+    pub metrics: Option<MetricsSettings> = Option.None,
+    pub tracing: bool = true,
 }
 
 /// Inbound request metadata for a server span.
@@ -43,6 +62,9 @@ struct TelemetryRuntime {
     tracer: otel.Tracer,
     batch: otel.BatchProcessor,
     exporter: otel.OtlpHttpExporter,
+    resource: otel.Resource,
+    metrics: Option<MetricsSettings>,
+    tracing: bool = true,
 }
 
 /// Per-request tracing state owned by the caller, so concurrent worker requests never share spans.
@@ -54,6 +76,8 @@ pub struct TraceSession {
     pub succeeded: u64 = 0u64,
     pub failed: u64 = 0u64,
     pub has_counts: bool = false,
+    pub is_request: bool = false,
+    pub start_ns: u64 = 0u64,
 }
 
 priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
@@ -66,10 +90,16 @@ priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
 }
 
 priv fn telemetry_runtime_build(move settings: TelemetrySettings) -> TelemetryRuntime {
+    let resource: otel.Resource = settings.resource.clone()
+    let tracing: bool = settings.tracing
+    let metrics: Option<MetricsSettings> = move settings.metrics
     TelemetryRuntime {
         tracer: move settings.tracer,
         batch: otel.BatchProcessor.new(move settings.resource, settings.batch),
         exporter: otel.OtlpHttpExporter.new(move settings.exporter),
+        resource,
+        metrics,
+        tracing,
     }
 }
 
@@ -97,6 +127,8 @@ pub shareable service Telemetry {
     fn finish(mut session: TraceSession, status: u16, error: str);
     fn flush();
     fn shutdown();
+    /// Prometheus text exposition for `GET /metrics`.
+    fn metrics_text() -> str;
 }
 
 /// Tracing off: every hook is a no-op.
@@ -110,6 +142,7 @@ pub layer Telemetry.Disabled: Telemetry {
     fn finish(mut _session: TraceSession, _status: u16, _error: str) {}
     fn flush() {}
     fn shutdown() {}
+    fn metrics_text() -> str { "" }
 }
 
 priv fn env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
@@ -126,13 +159,25 @@ priv fn env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
-priv fn telemetry_env_configured() -> bool needs { std.sys.Env } {
-    for name in OTEL_ENV_VARS {
+priv fn env_vars_configured(names: [str]) -> bool needs { std.sys.Env } {
+    for name in names {
         if env_trimmed(name) is .Some(_) {
             return true
         }
     }
     false
+}
+
+priv fn telemetry_env_configured() -> bool needs { std.sys.Env } {
+    env_vars_configured(TRACE_ENV_VARS) || env_vars_configured(METRICS_ENV_VARS)
+}
+
+priv fn traces_env_configured() -> bool needs { std.sys.Env } {
+    env_vars_configured(TRACE_ENV_VARS)
+}
+
+priv fn metrics_env_configured() -> bool needs { std.sys.Env } {
+    env_vars_configured(METRICS_ENV_VARS)
 }
 
 priv fn sampler_ratio() -> f64 needs { std.sys.Env, std.sys.Stdio } {
@@ -195,6 +240,98 @@ priv fn telemetry_resource() -> otel.Resource needs { std.sys.Env } {
     resource
 }
 
+priv fn normalize_metrics_endpoint(base: str) -> str {
+    let trimmed: str = base.trim()
+    if trimmed.len() == 0u64 {
+        return "http://localhost:4318/v1/metrics"
+    }
+    let q: u64 = try {
+        std.text.find(trimmed, "?")?
+    } catch {
+        std.NotFound { .. } => trimmed.len(),
+    }
+    let path_part: str = trimmed[..q].clone()
+    let suffix: str = if q < trimmed.len() {
+        trimmed[q..].clone()
+    } else {
+        ""
+    }
+    if path_part.ends_with("/v1/metrics") {
+        return trimmed.clone()
+    }
+    if path_part.ends_with("/") {
+        return "${path_part}v1/metrics$suffix"
+    }
+    "${path_part}/v1/metrics$suffix"
+}
+
+priv fn metrics_settings_from_env() -> MetricsSettings needs { std.sys.Env } fails { otel.Error } {
+    let cfg: otel.OtlpHttpConfig = otel.OtlpHttpConfig.default()
+    match env_trimmed("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") {
+        .Some(endpoint) => cfg.endpoint = endpoint,
+        .None => match env_trimmed("OTEL_EXPORTER_OTLP_ENDPOINT") {
+            .Some(base) => cfg.endpoint = normalize_metrics_endpoint(base),
+            .None => cfg.endpoint = "http://localhost:4318/v1/metrics",
+        },
+    }
+    let protocol: Option<str> = match env_trimmed("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL") {
+        .Some(value) => Option.Some(value),
+        .None => env_trimmed("OTEL_EXPORTER_OTLP_PROTOCOL"),
+    }
+    if protocol is .Some(p) {
+        if std.text.eq_ignore_ascii_case(p, "http/protobuf") {
+            cfg.protocol = .Protobuf
+        } else if std.text.eq_ignore_ascii_case(p, "http/json") {
+            cfg.protocol = .Json
+        } else {
+            fail otel.Error.InvalidConfig { detail: "unsupported OTLP protocol: $p" }
+        }
+    }
+    let compression: Option<str> = match env_trimmed("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION") {
+        .Some(value) => Option.Some(value),
+        .None => env_trimmed("OTEL_EXPORTER_OTLP_COMPRESSION"),
+    }
+    if compression is .Some(c) {
+        if std.text.eq_ignore_ascii_case(c, "gzip") {
+            cfg.compression = .Gzip
+        } else if std.text.eq_ignore_ascii_case(c, "none") {
+            cfg.compression = .None
+        } else {
+            fail otel.Error.InvalidConfig { detail: "unsupported OTLP compression: $c" }
+        }
+    }
+    let headers_raw: Option<str> = match env_trimmed("OTEL_EXPORTER_OTLP_METRICS_HEADERS") {
+        .Some(value) => Option.Some(value),
+        .None => env_trimmed("OTEL_EXPORTER_OTLP_HEADERS"),
+    }
+    if headers_raw is .Some(raw) {
+        cfg.headers = otel.parse_otlp_headers_env(raw)
+    }
+    let timeout_raw: Option<str> = match env_trimmed("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT") {
+        .Some(value) => Option.Some(value),
+        .None => env_trimmed("OTEL_EXPORTER_OTLP_TIMEOUT"),
+    }
+    if timeout_raw is .Some(t) {
+        let parsed: u64 = try {
+            std.num.parse_u64(t)?
+        } catch {
+            std.Malformed { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTLP timeout: $t" },
+            std.Overflow { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTLP timeout: $t" },
+        }
+        cfg.timeout_ms = parsed
+    }
+    let interval_ms: u64 = 60_000u64
+    if env_trimmed("OTEL_METRIC_EXPORT_INTERVAL") is .Some(raw) {
+        interval_ms = try {
+            std.num.parse_u64(raw)?
+        } catch {
+            std.Malformed { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTEL_METRIC_EXPORT_INTERVAL: $raw" },
+            std.Overflow { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTEL_METRIC_EXPORT_INTERVAL: $raw" },
+        }
+    }
+    MetricsSettings { exporter: cfg, interval_ms }
+}
+
 /// Resolves tracing settings from `OTEL_*` environment variables.
 /// Returns `None` when tracing is not configured, explicitly disabled, or misconfigured
 /// (misconfiguration prints a warning and turns tracing off instead of failing startup).
@@ -204,16 +341,46 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
             return Option.None
         }
     }
-    if env_trimmed("OTEL_TRACES_EXPORTER") is .Some(exporter_name) {
-        if std.text.eq_ignore_ascii_case(exporter_name, "none") {
-            return Option.None
-        }
-        if !std.text.eq_ignore_ascii_case(exporter_name, "otlp") {
+    let trace_exporter: Option<str> = env_trimmed("OTEL_TRACES_EXPORTER")
+    let trace_exporter_none: bool = match trace_exporter {
+        .Some(name) => std.text.eq_ignore_ascii_case(name, "none"),
+        .None => false,
+    }
+    if trace_exporter is .Some(exporter_name) {
+        if !std.text.eq_ignore_ascii_case(exporter_name, "none")
+            && !std.text.eq_ignore_ascii_case(exporter_name, "otlp")
+        {
             std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: unsupported OTEL_TRACES_EXPORTER '$exporter_name' (supported: otlp, none)")
             return Option.None
         }
     }
     if !telemetry_env_configured() {
+        return Option.None
+    }
+    let tracing_enabled: bool = !trace_exporter_none && traces_env_configured()
+    let metrics_specific: bool = metrics_env_configured()
+    let metrics_exporter: Option<str> = env_trimmed("OTEL_METRICS_EXPORTER")
+    let metrics_disabled: bool = match metrics_exporter {
+        .Some(name) => {
+            if std.text.eq_ignore_ascii_case(name, "none") {
+                true
+            } else if std.text.eq_ignore_ascii_case(name, "otlp") {
+                false
+            } else {
+                std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: unsupported OTEL_METRICS_EXPORTER '$name' (supported: otlp, none)")
+                true
+            }
+        },
+        .None => false,
+    }
+    let metrics_enabled: bool = if metrics_disabled {
+        false
+    } else if trace_exporter_none {
+        metrics_specific
+    } else {
+        traces_env_configured() || metrics_specific
+    }
+    if !tracing_enabled && !metrics_enabled {
         return Option.None
     }
     let exporter: otel.OtlpHttpConfig = try {
@@ -223,6 +390,18 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
             std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: ${std.text.show(err)}")
             return Option.None
         },
+    }
+    let metrics: Option<MetricsSettings> = if metrics_enabled {
+        try {
+            Option.Some(metrics_settings_from_env()?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: ${std.text.show(err)}")
+                return Option.None
+            },
+        }
+    } else {
+        Option.None
     }
     let resource: otel.Resource = telemetry_resource()
     let sampler: otel.Sampler = sampler_from_env()
@@ -242,6 +421,8 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
         resource,
         tracer,
         batch: otel.BatchConfig.default(),
+        metrics,
+        tracing: tracing_enabled,
     })
 }
 
@@ -253,9 +434,28 @@ priv fn telemetry_state_new(move settings: Option<TelemetrySettings>) -> std.syn
     std.sync.Shared.new_mutex<Option<TelemetryRuntime>>(move initial)
 }
 
-/// Tracing when settings are present; otherwise every hook is a no-op.
+priv fn telemetry_flush_metrics(
+    runtime: TelemetryRuntime,
+    metrics_state: std.sync.Shared<std.sync.Mutex<MetricsStore>>,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let .Some(settings) = runtime.metrics else { return }
+    let failure: Option<str> = std.sync.Shared.with_mutex<MetricsStore, Option<str>>(
+        metrics_state,
+        |mut store: MetricsStore| -> Option<str> {
+            export_metrics_otlp(settings.exporter, runtime.resource, store, store.start_ns)
+        },
+    )
+    if failure is .Some(message) {
+        std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics export failed: $message")
+    }
+}
+
+/// Telemetry hooks: OTLP traces/metrics when configured, with Prometheus metrics always tracked.
 pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Telemetry needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let state: std.sync.Shared<std.sync.Mutex<Option<TelemetryRuntime>>> = telemetry_state_new(move settings)
+    let metrics_state: std.sync.Shared<std.sync.Mutex<MetricsStore>> = std.sync.Shared.new_mutex<MetricsStore>(
+        metrics_store_new(0u64),
+    )
 
     fn enabled() -> bool {
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, bool>(state, |mut rt: Option<TelemetryRuntime>| -> bool {
@@ -264,18 +464,20 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
     }
 
     fn begin(req: RequestTrace) -> TraceSession {
-        let session: TraceSession = TraceSession {}
+        let now_ns: u64 = wall_now_ns()
+        let session: TraceSession = TraceSession { active: true, is_request: true, start_ns: now_ns }
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, ()>(state, |mut rt: Option<TelemetryRuntime>| -> () {
             let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
             match runtime {
                 .Some(r) => {
-                    let parent: Option<otel.TraceContext> = otel.extract_trace_context_from_str(req.traceparent, req.tracestate)
-                    let span: otel.Span = r.tracer.start_span(req.name, .Server, parent, wall_now_ns())
-                    span.set_str("http.request.method", req.method)
-                    span.set_str("http.route", req.route)
-                    span.set_str("url.path", req.route)
-                    session.active = true
-                    session.request_span = Option.Some(move span)
+                    if r.tracing {
+                        let parent: Option<otel.TraceContext> = otel.extract_trace_context_from_str(req.traceparent, req.tracestate)
+                        let span: otel.Span = r.tracer.start_span(req.name, .Server, parent, now_ns)
+                        span.set_str("http.request.method", req.method)
+                        span.set_str("http.route", req.route)
+                        span.set_str("url.path", req.route)
+                        session.request_span = Option.Some(move span)
+                    }
                     rt = Option.Some(move r)
                 },
                 .None => {},
@@ -285,10 +487,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
     }
 
     fn begin_commands() -> TraceSession {
-        let active: bool = std.sync.Shared.with_mutex<Option<TelemetryRuntime>, bool>(state, |mut rt: Option<TelemetryRuntime>| -> bool {
-            rt is .Some(_)
-        })
-        TraceSession { active }
+        TraceSession { active: true, start_ns: wall_now_ns() }
     }
 
     fn event(mut session: TraceSession, vars: EventVars) {
@@ -300,10 +499,17 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
         session.succeeded = succeeded
         session.failed = failed
         session.has_counts = true
+        std.sync.Shared.with_mutex<MetricsStore, ()>(metrics_state, |mut store: MetricsStore| -> () {
+            store.record_counts(matched, succeeded, failed)
+        })
     }
 
     fn command(mut session: TraceSession, res: CommandResult) {
         if !session.active { return }
+        let elapsed_seconds: f64 = res.elapsed_ms.to_f64() / 1000.0
+        std.sync.Shared.with_mutex<MetricsStore, ()>(metrics_state, |mut store: MetricsStore| -> () {
+            store.record_command_duration(elapsed_seconds)
+        })
         let parent: Option<otel.TraceContext> = match session.request_span {
             .Some(span) => Option.Some(span.context.clone()),
             .None => Option.None,
@@ -315,26 +521,28 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
             let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
             match runtime {
                 .Some(r) => {
-                    let span_name: str = "hookd.command ${res.name}"
-                    let span: otel.Span = r.tracer.start_span(span_name, .Internal, parent, start_ns)
-                    span.set_str("hookd.command.name", res.name)
-                    span.set_bool("hookd.command.ok", res.ok)
-                    span.set_str("hookd.command.status", res.status)
-                    span.set_bool("hookd.command.timed_out", res.timed_out)
-                    span.set_int("hookd.command.elapsed_ms", res.elapsed_ms.to_i64())
-                    if res.ok {
-                        span.set_status(otel.StatusCode.Ok)
-                    } else {
-                        let message: str = if res.message.len() > 0u64 {
-                            res.message.clone()
+                    if r.tracing {
+                        let span_name: str = "hookd.command ${res.name}"
+                        let span: otel.Span = r.tracer.start_span(span_name, .Internal, parent, start_ns)
+                        span.set_str("hookd.command.name", res.name)
+                        span.set_bool("hookd.command.ok", res.ok)
+                        span.set_str("hookd.command.status", res.status)
+                        span.set_bool("hookd.command.timed_out", res.timed_out)
+                        span.set_int("hookd.command.elapsed_ms", res.elapsed_ms.to_i64())
+                        if res.ok {
+                            span.set_status(otel.StatusCode.Ok)
                         } else {
-                            res.status.clone()
+                            let message: str = if res.message.len() > 0u64 {
+                                res.message.clone()
+                            } else {
+                                res.status.clone()
+                            }
+                            span.set_status(otel.StatusCode.Error, message)
+                            span.record_error("CommandFailed", message, end_ns)
                         }
-                        span.set_status(otel.StatusCode.Error, message)
-                        span.record_error("CommandFailed", message, end_ns)
-                    }
-                    if span.finish(end_ns) is .Some(done) {
-                        let _ = r.batch.on_end(move done)
+                        if span.finish(end_ns) is .Some(done) {
+                            let _ = r.batch.on_end(move done)
+                        }
                     }
                     rt = Option.Some(move r)
                 },
@@ -345,6 +553,14 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
 
     fn finish(mut session: TraceSession, status: u16, error: str) {
         if !session.active { return }
+        let now_ns: u64 = wall_now_ns()
+        if session.is_request {
+            let elapsed_ns: u64 = if now_ns >= session.start_ns { now_ns - session.start_ns } else { 0u64 }
+            let elapsed_seconds: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+            std.sync.Shared.with_mutex<MetricsStore, ()>(metrics_state, |mut store: MetricsStore| -> () {
+                store.record_delivery(elapsed_seconds)
+            })
+        }
         let current: Option<otel.Span> = std.mem.replace(mut session.request_span, Option.None)
         let event: Option<EventVars> = std.mem.replace(mut session.event, Option.None)
         let matched: u64 = std.mem.replace(mut session.matched, 0u64)
@@ -358,7 +574,6 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
                     match move current {
                         .Some(span) => {
                             let s: otel.Span = move span
-                            let now_ns: u64 = wall_now_ns()
                             s.set_int("http.response.status_code", status.to_i64())
                             match event {
                                 .Some(vars) => {
@@ -390,6 +605,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
                         .None => {},
                     }
                     telemetry_flush_runtime(mut r)
+                    telemetry_flush_metrics(r, metrics_state)
                     rt = Option.Some(move r)
                 },
                 .None => {},
@@ -403,6 +619,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
             match runtime {
                 .Some(r) => {
                     telemetry_flush_runtime(mut r)
+                    telemetry_flush_metrics(r, metrics_state)
                     rt = Option.Some(move r)
                 },
                 .None => {},
@@ -416,10 +633,17 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
             match runtime {
                 .Some(r) => {
                     telemetry_flush_runtime(mut r)
+                    telemetry_flush_metrics(r, metrics_state)
                     rt = Option.Some(move r)
                 },
                 .None => {},
             }
+        })
+    }
+
+    fn metrics_text() -> str {
+        std.sync.Shared.with_mutex<MetricsStore, str>(metrics_state, |mut store: MetricsStore| -> str {
+            store.prometheus_text()
         })
     }
 }

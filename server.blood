@@ -25,6 +25,7 @@ pub const HEALTHZ_PATH: str = "/healthz"
 pub const READYZ_PATH: str = "/readyz"
 const HEALTHZ_ROUTE_ID: u32 = 2u32
 const READYZ_ROUTE_ID: u32 = 3u32
+const METRICS_ROUTE_ID: u32 = 4u32
 
 pub fn error_reply(status: u16, message: str) -> http.Response {
     http.Response.json(status, ErrorReply { ok: false, error: message.clone() })
@@ -42,6 +43,11 @@ pub fn readyz_response() -> http.Response needs { DeliveryExecutor } {
     } else {
         http.Response.json(200u16, HealthReply { ok: true, status: "ready" })
     }
+}
+
+/// Prometheus text exposition response for `GET /metrics`.
+pub fn metrics_response() -> http.Response needs { Telemetry } {
+    http.Response.text(200u16, Telemetry.metrics_text()).with_content_type(metrics_content_type())
 }
 
 /// Resolves the webhook secret: CLI override, then `secret_env`, then the literal `secret`.
@@ -173,6 +179,10 @@ pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, Delivery
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_webhook_routes(mut b, cfg.server.path)?
         add_health_routes(mut b)?
+        let metrics_endpoint: str = effective_metrics_endpoint(cfg.server)
+        if metrics_endpoint.len() > 0u64 {
+            b.add(http.Method.Get, metrics_endpoint, METRICS_ROUTE_ID)?
+        }
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -182,6 +192,7 @@ pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, Delivery
         match http.Request.route_id(req) {
             HEALTHZ_ROUTE_ID => healthz_response(),
             READYZ_ROUTE_ID => readyz_response(),
+            METRICS_ROUTE_ID => metrics_response(),
             _ => handle_webhook(cfg, req),
         }
     }
@@ -223,6 +234,9 @@ pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecu
     let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg)
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.Request.route_id(req) == METRICS_ROUTE_ID {
+            return http.Outcome.Reply(metrics_response())
+        }
         let response: http.Response = std.sync.Shared.with<WorkerState, http.Response>(state, |st: WorkerState| -> http.Response {
             handle_webhook(st.cfg, req)
         })
@@ -230,23 +244,56 @@ pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecu
     }
 }
 
+priv fn add_exchange_routes(mut b: http.RouterBuilder, path: str, metrics_endpoint: str) fails { http.RouteConflict } {
+    add_webhook_worker_routes(mut b, path)?
+    add_health_routes(mut b)?
+    if metrics_endpoint.len() > 0u64 {
+        b.add_with_plan(http.Method.Get, metrics_endpoint, METRICS_ROUTE_ID, http.BodyPlan.Worker {})?
+    }
+}
+
+priv fn handle_exchange_request(mut req: http.Request) -> http.Outcome needs { DeliveryExecutor } {
+    if http.unmatched_response(req) is .Some(answer) {
+        return http.Outcome.Reply(answer)
+    }
+    match http.Request.route_id(req) {
+        HEALTHZ_ROUTE_ID => http.Outcome.Reply(healthz_response()),
+        READYZ_ROUTE_ID => http.Outcome.Reply(readyz_response()),
+        _ => http.Outcome.Reply(http.Response.status(503u16)),
+    }
+}
+
 /// Reactor-side routes: webhook requests carry BodyPlan.Worker for offload to HookWorker;
 /// `/healthz` and `/readyz` are answered inline without consuming worker slots.
 pub layer HookExchange(path: str): http.Exchange needs { DeliveryExecutor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_webhook_worker_routes(mut b, path)?
-        add_health_routes(mut b)?
+        add_exchange_routes(mut b, path, "")?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if http.unmatched_response(req) is .Some(answer) {
-            return http.Outcome.Reply(answer)
-        }
-        match http.Request.route_id(req) {
-            HEALTHZ_ROUTE_ID => http.Outcome.Reply(healthz_response()),
-            READYZ_ROUTE_ID => http.Outcome.Reply(readyz_response()),
-            _ => http.Outcome.Reply(http.Response.status(503u16)),
-        }
+        handle_exchange_request(mut req)
+    }
+}
+
+/// Reactor-side routes with opt-in Prometheus metrics at the default `/metrics`.
+pub layer HookExchange.WithMetrics(path: str, metrics_enabled: bool): http.Exchange needs { DeliveryExecutor } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_exchange_routes(mut b, path, if metrics_enabled { METRICS_PATH.clone() } else { "" })?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_exchange_request(mut req)
+    }
+}
+
+/// Reactor-side routes with an explicit opt-in Prometheus metrics endpoint path.
+pub layer HookExchange.WithMetricsAt(path: str, metrics_endpoint: str): http.Exchange needs { DeliveryExecutor } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_exchange_routes(mut b, path, metrics_endpoint)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_exchange_request(mut req)
     }
 }
 
@@ -259,6 +306,7 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
         let port: u16 = cfg.server.port
         let host: str = cfg.server.host.clone()
         let path: str = cfg.server.path.clone()
+        let metrics_endpoint: str = effective_metrics_endpoint(cfg.server)
         let total_commands: u64 = command_count(cfg)
         let total_repositories: u64 = cfg.repositories.len()
         let has_secret: bool = cfg.server.secret.len() > 0u64
@@ -308,7 +356,7 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
                                 pool.close()
                                 std.tasks.Task.join_ok<()>(move pool_task)
                             }
-                            provide { http.WorkerLane.FromPool(pool), HookExchange(path.clone()) } {
+                            provide { http.WorkerLane.FromPool(pool), HookExchange.WithMetricsAt(path.clone(), metrics_endpoint.clone()) } {
                                 let (server, handle) = http.BoundServer.bind(http.ServerConfig {
                                     addr,
                                     port,
@@ -319,10 +367,13 @@ pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, Del
                                 std.sys.Stdio.eprintln("hookd: listening on http://$host:$port$path ($total_commands command(s) in $total_repositories repository scope(s))")
                                 std.sys.Stdio.eprintln("hookd: concurrency: $workers worker(s), queue depth $queue_depth, Retry-After ${retry_after_secs}s")
                                 if Telemetry.enabled() {
-                                    std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing enabled")
+                                    std.sys.Stdio.eprintln("hookd: OpenTelemetry enabled")
                                 }
                                 if !has_secret {
                                     std.sys.Stdio.eprintln("hookd: warning: no secret configured; webhook signatures are not verified")
+                                }
+                                if metrics_endpoint.len() > 0u64 {
+                                    std.sys.Stdio.eprintln("hookd: Prometheus metrics enabled at http://$host:$port$metrics_endpoint")
                                 }
                                 std.sys.Stdio.eprintln("hookd: send webhooks to http://$host:$port$path; health: http://$host:$port$HEALTHZ_PATH and $READYZ_PATH; press Ctrl-C to stop")
                                 server.run_on_signals(signals)?

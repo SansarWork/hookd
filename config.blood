@@ -19,6 +19,8 @@ pub struct ServerConfig {
     pub port: u16 = 8787
     pub path: str = "/"
     pub provider: str = "auto"
+    pub metrics: bool = false
+    pub metrics_endpoint: str = ""
     pub secret: str = ""
     pub secret_env: str = ""
     pub cwd: str = ""
@@ -29,6 +31,17 @@ pub struct ServerConfig {
     pub retry_after_secs: u64 = 1
     pub drain_secs: u64 = 30
     pub pending_strategy: str = "skip"
+}
+
+/// Effective Prometheus scrape endpoint path for the server, or empty when disabled.
+pub fn effective_metrics_endpoint(server: ServerConfig) -> str {
+    if server.metrics_endpoint.len() > 0u64 {
+        server.metrics_endpoint.clone()
+    } else if server.metrics {
+        "/metrics".clone()
+    } else {
+        ""
+    }
 }
 
 /// Resolves `server.workers`: `0` picks up to [[AUTO_WORKER_CAP]] workers, capped by the
@@ -506,7 +519,7 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "list server settings as indented 'key: value' lines under 'server:'",
         )
     }
-    check_keys(doc, id, ["host", "port", "path", "provider", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy"], "server")?
+    check_keys(doc, id, ["host", "port", "path", "provider", "metrics", "secret", "secret_env", "cwd", "timeout_secs", "max_body_bytes", "workers", "queue_depth", "retry_after_secs", "drain_secs", "pending_strategy"], "server")?
 
     if optional_str(doc, id, "host", "server")? is .Some(host) {
         let trimmed: str = host.trim()
@@ -569,6 +582,52 @@ priv fn parse_server(doc: yaml.Doc, opt: Option<yaml.NodeId>) -> ServerConfig fa
             "use 'auto' (default) to detect providers per request, or name a provider to force it",
         )?
         out.provider = canonical_provider_setting(trimmed) ?? DEFAULT_PROVIDER
+    }
+    if map_value(doc, id, "metrics") is .Some(metrics_id) {
+        let metrics_node: yaml.NodeId = resolved(doc, metrics_id)
+        if !doc.is_null(metrics_node) {
+            if doc.as_bool(metrics_node) is .Some(enabled) {
+                out.metrics = enabled
+                out.metrics_endpoint = if enabled { METRICS_PATH.clone() } else { "" }
+            } else if doc.kind(metrics_node) == yaml.NodeKind.Map {
+                check_keys(doc, metrics_node, ["endpoint"], "server.metrics")?
+                let endpoint: str = match optional_str(doc, metrics_node, "endpoint", "server.metrics")? {
+                    .Some(value) => {
+                        let trimmed: str = value.trim()
+                        ensure_at(
+                            field_node(doc, metrics_node, "endpoint"),
+                            trimmed.len() > 0u64,
+                            ErrorCode.CfgEmptyValue,
+                            "'endpoint' in server.metrics must not be empty",
+                            "set endpoint to a route path such as /metrics",
+                        )?
+                        ensure_at(
+                            field_node(doc, metrics_node, "endpoint"),
+                            valid_route_path(trimmed),
+                            ErrorCode.CfgInvalidValue,
+                            "'endpoint' in server.metrics must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'",
+                            "use a path starting with '/', for example /metrics",
+                        )?
+                        normalize_route_path(trimmed)
+                    },
+                    .None => fail cfg_error_at(
+                        metrics_node,
+                        ErrorCode.CfgMissingField,
+                        "'metrics' in server must define 'endpoint'",
+                        "set 'metrics: { endpoint: /metrics }' to enable the Prometheus endpoint",
+                    ),
+                }
+                out.metrics = true
+                out.metrics_endpoint = endpoint
+            } else {
+                fail cfg_error_at(
+                    metrics_node,
+                    ErrorCode.CfgType,
+                    "'metrics' in server must be a boolean or a mapping with 'endpoint'",
+                    "use 'metrics: false' to disable it, or 'metrics: { endpoint: /metrics }' to enable it",
+                )
+            }
+        }
     }
     if optional_str(doc, id, "secret", "server")? is .Some(secret) {
         out.secret = secret

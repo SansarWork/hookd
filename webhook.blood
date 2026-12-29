@@ -333,6 +333,14 @@ pub layer Runner.Shell(default_user_mode: bool): Runner needs { ConcurrencyGate,
         let base_env: Vec<str> = snapshot_base_env()
         let results: Vec<CommandResult> = run_shell_commands(cfg, vars, payload, base_env.view_of(), default_user_mode)
         let trace: TraceSession = Telemetry.begin_commands()
+        let succeeded: u64 = 0u64
+        for res in results {
+            if res.ok {
+                succeeded = succeeded.saturating_add(1u64)
+            }
+        }
+        let failed: u64 = results.len().saturating_sub(succeeded)
+        Telemetry.counts(mut trace, results.len(), succeeded, failed)
         for res in results {
             Telemetry.command(mut trace, res)
         }

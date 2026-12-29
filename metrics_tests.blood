@@ -1,0 +1,323 @@
+namespace hookd
+
+priv fn metrics_telemetry_env(pairs: [(str, str)]) -> Option<TelemetrySettings> {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move map), std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        telemetry_settings_from_env()
+    }
+}
+
+priv fn test_command_result(name: str, ok: bool, elapsed_ms: u64) -> CommandResult {
+    CommandResult {
+        name: name.clone(),
+        ok,
+        status: if ok { "exit 0" } else { "exit 1" },
+        timed_out: false,
+        elapsed_ms,
+        stdout: "",
+        stderr: "",
+        message: "",
+    }
+}
+
+test "telemetry settings resolve OTLP metrics endpoints and exporter controls" {
+    let base = metrics_telemetry_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+    ])
+    match base {
+        .Some(settings) => {
+            assert settings.exporter.endpoint == "http://collector:4318/v1/traces"
+            match settings.metrics {
+                .Some(metrics_settings) => {
+                    assert metrics_settings.exporter.endpoint == "http://collector:4318/v1/metrics"
+                    assert metrics_settings.interval_ms == 60_000u64
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+
+    let explicit = metrics_telemetry_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://ignored:4318"),
+        ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://collector:4318/custom/metrics"),
+        ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json"),
+        ("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "gzip"),
+        ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "authorization=Bearer%20metrics,x-tenant=ada"),
+        ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "2500"),
+        ("OTEL_METRIC_EXPORT_INTERVAL", "5000"),
+    ])
+    match explicit {
+        .Some(settings) => {
+            match settings.metrics {
+                .Some(metrics_settings) => {
+                    assert metrics_settings.exporter.endpoint == "http://collector:4318/custom/metrics"
+                    assert metrics_settings.exporter.protocol == otel.OtlpProtocol.Json
+                    assert metrics_settings.exporter.compression == otel.Compression.Gzip
+                    assert metrics_settings.exporter.timeout_ms == 2500u64
+                    assert metrics_settings.exporter.headers.len() == 2u64
+                    assert metrics_settings.exporter.headers[0].0 == "authorization"
+                    assert metrics_settings.exporter.headers[0].1 == "Bearer metrics"
+                    assert metrics_settings.interval_ms == 5000u64
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+
+    let disabled = metrics_telemetry_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_METRICS_EXPORTER", "none"),
+    ])
+    match disabled {
+        .Some(settings) => assert settings.metrics is .None && settings.tracing,
+        .None => assert false,
+    }
+
+    let metrics_only = metrics_telemetry_env([
+        ("OTEL_TRACES_EXPORTER", "none"),
+        ("OTEL_METRICS_EXPORTER", "otlp"),
+        ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://collector:4318/v1/metrics"),
+    ])
+    match metrics_only {
+        .Some(settings) => {
+            assert !settings.tracing
+            match settings.metrics {
+                .Some(metrics_settings) => assert metrics_settings.exporter.endpoint == "http://collector:4318/v1/metrics",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+}
+
+test "metrics store records counters, histograms and Prometheus text" {
+    let store: MetricsStore = metrics_store_new(1u64)
+    store.record_delivery(0.25)
+    store.record_delivery(1.5)
+    store.record_counts(3u64, 2u64, 1u64)
+    store.record_command_duration(0.5)
+    let prom: str = store.prometheus_text()
+    assert prom.contains("# TYPE hookd_deliveries_total counter")
+    assert prom.contains("hookd_deliveries_total 2")
+    assert prom.contains("# TYPE hookd_commands_matched_total counter")
+    assert prom.contains("hookd_commands_matched_total 3")
+    assert prom.contains("hookd_commands_succeeded_total 2")
+    assert prom.contains("hookd_commands_failed_total 1")
+    assert prom.contains("# TYPE hookd_delivery_duration_seconds histogram")
+    assert prom.contains("hookd_delivery_duration_seconds_bucket{le=\"0.25\"} 1")
+    assert prom.contains("hookd_delivery_duration_seconds_bucket{le=\"1\"} 1")
+    assert prom.contains("hookd_delivery_duration_seconds_bucket{le=\"+Inf\"} 2")
+    assert prom.contains("hookd_delivery_duration_seconds_count 2")
+    assert prom.contains("hookd_command_duration_seconds_count 1")
+    assert prom.contains("hookd_command_duration_seconds_sum 0.5")
+
+    let json: str = metrics_otlp_json(
+        store,
+        otel.Resource.with_service_name("hookd-test"),
+        100u64,
+        200u64,
+    )
+    assert json.contains("\"hookd_deliveries_total\"")
+    assert json.contains("\"asInt\":\"2\"")
+    assert json.contains("\"hookd_delivery_duration_seconds\"")
+    assert json.contains("\"bucketCounts\":[")
+    assert json.contains("\"service.name\"")
+    assert json.contains("\"hookd-test\"")
+
+    let proto_bytes: Vec<u8> = metrics_otlp_proto(
+        store,
+        otel.Resource.with_service_name("hookd-test"),
+        100u64,
+        200u64,
+    )
+    assert proto_bytes.len() > 100u64
+    let proto_text: str = std.text.from_utf8_lossy(proto_bytes.view_of())
+    assert proto_text.contains("hookd_deliveries_total")
+    assert proto_text.contains("hookd_delivery_duration_seconds")
+}
+
+test "GET /metrics serves Prometheus metrics while webhook deliveries are counted" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), Telemetry.FromSettings(Option.None), DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = Config {
+            server: ServerConfig { metrics: true, cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move cfg) } {
+            let accepted = http.call(
+                http.Method.Post,
+                "/",
+                "X-GitHub-Event: push\r\nX-GitHub-Delivery: metrics-1",
+                r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#,
+            )
+            assert accepted.status == 202u16
+            let scrape = http.call(http.Method.Get, "/metrics")
+            assert scrape.status == 200u16
+            match scrape.body {
+                http.Body.Text(text) => {
+                    assert text.contains("hookd_deliveries_total 1")
+                    assert text.contains("hookd_delivery_duration_seconds_count 1")
+                },
+                _ => assert false,
+            }
+            assert http.call(http.Method.Post, "/metrics", "", "").status == 405u16
+        }
+    }
+}
+
+test "OTLP JSON metrics are exported alongside traces" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            http.Method.Post,
+            http.StubMatch.Any {},
+            200u16,
+            "",
+        )
+        let configured: Option<TelemetrySettings> = metrics_telemetry_env([
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+        ])
+        let .Some(settings) = configured else {
+            assert false
+            return
+        }
+        provide { Telemetry.FromSettings(Option.Some(move settings)) } {
+            let session: TraceSession = Telemetry.begin(RequestTrace {
+                name: "POST /",
+                method: "POST",
+                route: "/",
+            })
+            Telemetry.counts(mut session, 1u64, 1u64, 0u64)
+            Telemetry.command(mut session, test_command_result("ok", true, 50u64))
+            Telemetry.finish(mut session, 202u16, "")
+            Telemetry.flush()
+        }
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let saw_metrics: bool = false
+        for i in 0..sent.len() {
+            if sent[i].url.ends_with("/v1/metrics") {
+                saw_metrics = true
+                assert sent[i].headers.get("Content-Type") == Option.Some("application/json")
+                match sent[i].body {
+                    http.ClientBody.Bytes { data } => {
+                        let body: str = std.bytes.to_str(data.view_of()) ?? ""
+                        assert body.contains("\"resourceMetrics\"")
+                        assert body.contains("\"hookd_deliveries_total\"")
+                        assert body.contains("\"hookd_commands_matched_total\"")
+                        assert body.contains("\"hookd_command_duration_seconds\"")
+                        assert body.contains("\"asInt\":\"1\"")
+                    },
+                    _ => assert false,
+                }
+            }
+        }
+        assert saw_metrics
+    }
+}
+
+
+test "metrics endpoint is opt-in via server.metrics" {
+    let default_cfg: Config = parse_config(r#"
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert !default_cfg.server.metrics
+    let enabled_cfg: Config = parse_config(r#"
+server:
+  metrics:
+    endpoint: /internal/metrics
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert enabled_cfg.server.metrics
+    assert enabled_cfg.server.metrics_endpoint == "/internal/metrics"
+    let shorthand_cfg: Config = parse_config(r#"
+server:
+  metrics: true
+octocat/demo:
+  - event: push
+    sh: "true"
+"#)?
+    assert shorthand_cfg.server.metrics
+    assert shorthand_cfg.server.metrics_endpoint == "/metrics"
+    assert config_error_of("server:\n  metrics: maybe\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'metrics' in server must be a boolean")
+    assert config_error_of("server:\n  metrics:\n    endpoint: inside\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'endpoint' in server.metrics must start with '/'")
+    assert config_error_of("server:\n  metrics:\n    endpoint: ''\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("'endpoint' in server.metrics must not be empty")
+    assert config_error_of("server:\n  metrics:\n    other: /metrics\noctocat/demo:\n  - sh: x\n    events: [push]\n").contains("unknown key 'other' in server.metrics")
+
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let disabled_cfg: Config = Config {
+            server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move disabled_cfg) } {
+            assert http.call(http.Method.Get, "/metrics").status == 404u16
+        }
+        let enabled_cfg: Config = Config {
+            server: ServerConfig { metrics: true, cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move enabled_cfg) } {
+            assert http.call(http.Method.Get, "/metrics").status == 200u16
+        }
+        let custom_cfg: Config = Config {
+            server: ServerConfig { metrics: true, metrics_endpoint: "/internal/metrics", cwd: "/tmp", timeout_secs: 5 },
+            repositories: [
+                RepositoryConfig {
+                    name: "ada/demo"
+                    commands: [
+                        CommandConfig {
+                            name: "ok"
+                            events: [EventRule.new("push")]
+                            shell: Option.Some(ShellKind.Sh)
+                            script: "true"
+                        },
+                    ]
+                },
+            ],
+        }
+        provide { HookApp(move custom_cfg) } {
+            assert http.call(http.Method.Get, "/internal/metrics").status == 200u16
+            assert http.call(http.Method.Get, "/metrics").status == 404u16
+        }
+    }
+}

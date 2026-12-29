@@ -11,6 +11,8 @@ server:
   port: 8787
   path: /                  # root path; a trailing slash is optional
   # provider: auto         # auto (default), github, gitea, gitlab, bitbucket or generic
+  # metrics:
+  #   endpoint: /metrics   # opt in to Prometheus scrape endpoint
   secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
   cwd: .                   # default working directory for commands
   timeout_secs: 60         # default per-command timeout (0 = no limit)

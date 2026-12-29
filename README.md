@@ -37,7 +37,8 @@ you configure for one or many events.
 - Checks environment-specific config up front: Quadlet requires Linux with a healthy systemd manager, and
   non-Linux hosts reject Quadlet commands before validating/starting other work.
 - Exposes loopback-safe `GET /healthz` and `GET /readyz` endpoints for watchdog and monitoring probes.
-- Exports OpenTelemetry traces over OTLP/HTTP when standard `OTEL_*` environment variables are set.
+- Exports OpenTelemetry traces and metrics over OTLP/HTTP when standard `OTEL_*` environment variables are set.
+- Optionally serves Prometheus text metrics at `server.metrics.endpoint` (for example `/metrics`).
 
 ## Build
 
@@ -93,6 +94,8 @@ server:
   port: 8787
   path: /                  # root by default; trailing slash is optional
   provider: auto           # auto (default), github, gitea, gitlab, bitbucket or generic
+  # metrics:
+  #   endpoint: /metrics   # opt in to Prometheus scrape endpoint
   secret_env: GITHUB_WEBHOOK_SECRET  # or: secret: "literal-secret"
   cwd: .                   # default working directory for commands (default: current directory)
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
@@ -220,6 +223,7 @@ name (for example `octocat/hello-world` from GitHub/Gitea `repository.full_name`
 | `port` | `8787` | TCP port (`1..65535`). |
 | `path` | `/` | HTTP route that accepts `POST` deliveries. `/hooks` and `/hooks/` are treated as the same route; the root `/` accepts both `http://host:port` and `http://host:port/`. |
 | `provider` | `auto` | Provider profile: `auto` detects GitHub, Gitea, GitLab, Bitbucket, or generic from request headers. Setting `github`, `gitea`, `gitlab`, `bitbucket`, or `generic` forces that profile. Selects header names, signature/token verification, and payload field extraction (`repository`, `sender`, `action`, `ref`). |
+| `metrics.endpoint` | unset (disabled) | Opt in to the Prometheus scrape endpoint at this route path, e.g. `metrics: { endpoint: /metrics }`. When unset, no metrics route is registered (`404`), preventing accidental Internet exposure; `metrics: true` is also accepted as shorthand for `/metrics`. OTLP metrics export is controlled independently by `OTEL_*` variables. |
 | `secret` | empty | Literal webhook secret; empty disables signature checks. |
 | `secret_env` | empty | Environment variable holding the secret. Mutually exclusive with `secret`. A missing or empty variable makes `serve` fail at startup. |
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
@@ -831,6 +835,7 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 | Invalid or missing provider signature/token when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
 | `GET /healthz` | `200` JSON liveness reply (`{"ok":true,"status":"ok"}`), outside the webhook route. |
 | `GET /readyz` | `200` JSON ready reply, or `503` with `status: "draining"` while shutting down. |
+| `GET <server.metrics.endpoint>` (only when configured) | `200` Prometheus text exposition; `POST`/other registered methods return `405`. When disabled, no metrics route is registered (`404`). |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
@@ -862,11 +867,21 @@ monitoring:
 - Health requests are answered inline without occupying worker slots, writing to the delivery
   log/pending spool, or running commands. `POST`/other methods on these paths return `405`.
 
-## OpenTelemetry
+## OpenTelemetry and metrics
 
-`hookd` turns on OpenTelemetry tracing automatically when standard `OTEL_*` environment
-variables are configured. With none set, telemetry is disabled and no extra work or network
-traffic happens.
+`hookd` turns on OpenTelemetry OTLP traces and metrics automatically when standard `OTEL_*`
+environment variables are configured. With no OTLP trace/metrics exporter configured, no OTLP
+network traffic happens. The local Prometheus endpoint is opt-in via `server.metrics.endpoint`
+in YAML (default disabled); for example:
+
+```yaml
+server:
+  metrics:
+    endpoint: /metrics
+```
+
+When disabled, no metrics route is registered (`404`), so it is not accidentally exposed on
+the Internet. `server.metrics: true` is accepted as shorthand for `/metrics`.
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"   # -> /v1/traces
@@ -874,7 +889,7 @@ export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"           # or http/json
 export OTEL_SERVICE_NAME="hookd-prod"
 export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production"
 ./hookd serve
-# hookd: OpenTelemetry tracing enabled
+# hookd: OpenTelemetry enabled
 ```
 
 Recognized environment variables:
@@ -882,21 +897,25 @@ Recognized environment variables:
 | Variable | Meaning |
 | --- | --- |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Full OTLP/HTTP traces URL. Takes precedence over the base endpoint. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base collector URL; `/v1/traces` is appended when missing. |
-| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `http/json`. |
-| `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `none`. |
-| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` | Comma-separated `key=value` request headers (values may be percent-encoded). |
-| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | Per-export timeout in milliseconds. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base collector URL; `/v1/traces` and `/v1/metrics` are appended for the respective signal when missing. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full OTLP/HTTP metrics URL. Takes precedence over the base endpoint. |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `http/json`. |
+| `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `none`. |
+| `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_METRICS_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` | Comma-separated `key=value` request headers (values may be percent-encoded). |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | Per-export timeout in milliseconds. |
 | `OTEL_SERVICE_NAME` | `service.name` resource attribute (defaults to `hookd`). |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes (`key=value,key=value`). |
 | `OTEL_TRACES_SAMPLER` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on` (default), `parentbased_always_off`, `parentbased_traceidratio`. |
 | `OTEL_TRACES_SAMPLER_ARG` | Ratio (`0..1`) for the `traceidratio` samplers (default `1.0`). |
 | `OTEL_TRACES_EXPORTER` | `otlp` (default when configured) or `none` to disable tracing. |
-| `OTEL_SDK_DISABLED` | `true` disables tracing even when other variables are set. |
+| `OTEL_METRICS_EXPORTER` | `otlp` (default when configured) or `none` to disable metrics export. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Metrics export interval in milliseconds (default `60000`). |
+| `OTEL_SDK_DISABLED` | `true` disables all telemetry even when other variables are set. |
 
-Setting any exporter, sampler, or resource variable from the table enables tracing; the default endpoint is
-`http://localhost:4318/v1/traces`. An invalid value prints a warning to stderr and disables
-tracing without stopping the server.
+Setting any exporter, sampler, or resource variable from the table enables OTLP telemetry; the
+default trace endpoint is `http://localhost:4318/v1/traces` and the default metrics endpoint is
+`http://localhost:4318/v1/metrics`. An invalid value prints a warning to stderr and disables OTLP
+telemetry without stopping the server.
 
 ### What is traced
 
@@ -917,11 +936,31 @@ tracing without stopping the server.
   (`hookd test` flushes its command spans when the run ends). Background command spans are
   independent of the short acceptance server span. Export errors are logged to stderr and never
   fail webhook acceptance.
-- The telemetry only covers traces (no metrics or logs). The OTLP HTTP client allows plain
-  `http://` and private/loopback collector addresses so local collectors work out of the box.
+
+### Metrics
+
+The same telemetry layer records these hookd metrics and exports them over OTLP/HTTP alongside
+traces (and renders them as Prometheus text at `GET /metrics`):
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `hookd_deliveries_total` | counter | Webhook deliveries received (including rejected/duplicate requests). |
+| `hookd_commands_matched_total` | counter | Configured commands matched to deliveries. |
+| `hookd_commands_succeeded_total` | counter | Commands that succeeded. |
+| `hookd_commands_failed_total` | counter | Commands that failed or timed out. |
+| `hookd_delivery_duration_seconds` | histogram | Webhook acceptance duration. |
+| `hookd_command_duration_seconds` | histogram | Command execution duration (including timeouts/failures). |
+
+- When `server.metrics.endpoint` is set (for example `/metrics`), `GET` on that path returns
+  Prometheus text (`text/plain; version=0.0.4; charset=utf-8`) on the same listener. It is
+  distinct from the webhook route and requires no secret/signature, so keep it disabled unless
+  you intentionally expose it (firewall/proxy it if the listener is public).
+- OTLP metrics use `OTEL_EXPORTER_OTLP_METRICS_*` variables with `OTEL_EXPORTER_OTLP_*`
+  fallbacks; the default endpoint is `http://localhost:4318/v1/metrics`.
 - OTLP export uses the system `curl` program as its HTTP/TLS transport, so `curl` must be
-  available on `PATH` when tracing is enabled. All OTLP encoding, retries, compression and
-  response decoding still come from the `otel` package.
+  available on `PATH` when OTLP telemetry is enabled. Traces use the `otel` package; metrics
+  encode OTLP/HTTP JSON or Protobuf with the same protocol/compression/header settings.
+- Logs are not exported via OTLP.
 
 ## Project layout
 
@@ -942,6 +981,8 @@ tracing without stopping the server.
 - `provider.blood` — provider abstraction for GitHub, Gitea, GitLab, Bitbucket, and generic HMAC
   webhooks: header names, auto-detection, signature/token verification, event normalization,
   and payload extraction.
+- `metrics.blood` — hookd counters/histograms, Prometheus text exposition, and OTLP/HTTP
+  JSON/Protobuf metrics encoding/export.
 - `webhook.blood` — provider-compatible signature verification/payload wrappers, environment snapshot helpers,
   `Runner` service and shell layer, and temp payload file handling.
 - `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
@@ -952,8 +993,8 @@ tracing without stopping the server.
   `GET /readyz` endpoints, in-memory `http.App` layer, offloaded `http.Exchange` /
   `http.WorkerHandler` layers, HTTP responses, and the serve lifecycle.
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, per-delivery trace sessions, span
-  recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
-  layers).
+  and metric recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` /
+  `Disabled` layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
   `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood` — tests covering

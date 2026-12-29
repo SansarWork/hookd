@@ -222,6 +222,14 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
             let results: Vec<CommandResult> = provide { std.sys.Env.Fixed(move local_env) } {
                 run_shell_commands_filtered(cfg, vars, item.payload, base_env, default_user_mode, job.pending)
             }
+            let succeeded: u64 = 0u64
+            for res in results {
+                if res.ok {
+                    succeeded = succeeded.saturating_add(1u64)
+                }
+            }
+            let failed: u64 = results.len().saturating_sub(succeeded)
+            Telemetry.counts(mut trace, results.len(), succeeded, failed)
             for res in results {
                 Telemetry.command(mut trace, res)
                 log_result(vars, res)

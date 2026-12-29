@@ -13,6 +13,8 @@ server:
   port: 8787
   path: /                  # root path; a trailing slash is optional
   # provider: auto         # auto (default), github, gitea, gitlab, bitbucket or generic
+  # metrics:
+  #   endpoint: /metrics   # opt in to Prometheus scrape endpoint
   secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
   cwd: .                   # default working directory for commands
   timeout_secs: 60         # default per-command timeout (0 = no limit)
@@ -324,6 +326,10 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         say("server: $addr\n")
         if cfg.server.provider != DEFAULT_PROVIDER {
             say("provider: ${cfg.server.provider}\n")
+        }
+        let configured_metrics: str = effective_metrics_endpoint(cfg.server)
+        if configured_metrics.len() > 0u64 {
+            say("metrics: enabled at $configured_metrics\n")
         }
         if cfg.server.secret_env.len() > 0u64 {
             say("secret: from environment variable ${cfg.server.secret_env}\n")
