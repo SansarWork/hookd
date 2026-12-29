@@ -17,10 +17,19 @@ test "completion scripts mention commands, options and shells" {
         let script: str = completion_script(shell) ?? ""
         assert script.len() > 200u64
         assert script.contains("hookd")
-        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions", "help", "version"] {
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions"] {
             assert script.contains(command)
         }
-        assert script.contains("force")
+        for alias in ["simulate", "trigger", "validate"] {
+            assert !script.contains(alias)
+        }
+        assert !script.contains("Alias for")
+        assert script.contains("-v") || script.contains("-s v")
+        assert script.contains("version")
+        assert !script.contains("-V") && !script.contains("-s V")
+        for option in ["config", "host", "port", "path", "provider", "secret", "secret-env", "event", "action", "repository", "payload", "delivery", "status", "dry-run", "force", "help", "version"] {
+            assert script.contains(option)
+        }
         assert !script.contains("--template")
         assert !script.contains("list-templates")
         assert script.contains("bash")
@@ -39,8 +48,8 @@ test "cmd_completions prints scripts and validates the shell argument" {
             assert bash_script.contains("complete -F _hookd_complete hookd")
 
             std.sys.Stdio.Capture.clear_stdout()
-            let alias_opts = parse_args(["completion", "FISH"])?
-            assert cmd_completions(alias_opts) == 0u8
+            let fish_opts = parse_args(["completions", "FISH"])?
+            assert cmd_completions(fish_opts) == 0u8
             let fish_script: str = std.sys.Stdio.Capture.stdout_text()?
             assert fish_script.starts_with("# fish completion for hookd")
             assert fish_script.contains("complete -c hookd")

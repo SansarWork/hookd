@@ -63,7 +63,61 @@ test "cli parses serve options in short and inline forms" {
     assert command_use.value == "serve"
 }
 
-test "cli parses test options and aliases" {
+test "cli accepts short aliases for every option" {
+    let serve = parse_args([
+        "serve",
+        "-c", "cfg.yaml",
+        "-H", "127.0.0.1",
+        "-P", "9000",
+        "-w", "/hooks",
+        "-o", "github",
+        "-s", "s3cret",
+        "-S", "SECRET",
+    ])?
+    assert serve.config == "cfg.yaml"
+    assert serve.host == "127.0.0.1"
+    assert serve.port == Option.Some(9000u16)
+    assert serve.path == "/hooks"
+    assert serve.provider == "github"
+    assert serve.secret == Option.Some("s3cret")
+    assert serve.secret_env == "SECRET"
+    assert arg_use_by_name(serve, "--host") is .Some(_)
+    assert arg_use_by_name(serve, "--port") is .Some(_)
+    assert arg_use_by_name(serve, "--path") is .Some(_)
+    assert arg_use_by_name(serve, "--provider") is .Some(_)
+    assert arg_use_by_name(serve, "--secret") is .Some(_)
+    assert arg_use_by_name(serve, "--secret-env") is .Some(_)
+
+    let test_opts = parse_args([
+        "test",
+        "-e", "issues.opened",
+        "-a", "opened",
+        "-r", "octocat/demo",
+        "-p", "payload.json",
+        "-d", "d-1",
+        "-n",
+    ])?
+    assert test_opts.event == "issues.opened"
+    assert test_opts.action == "opened"
+    assert test_opts.repository == "octocat/demo"
+    assert test_opts.payload == "payload.json"
+    assert test_opts.delivery == "d-1"
+    assert test_opts.dry_run
+    assert arg_use_by_name(test_opts, "--delivery") is .Some(_)
+    assert arg_use_by_name(test_opts, "--dry-run") is .Some(_)
+
+    let replay = parse_args(["replay", "-d", "d-1", "-n"])?
+    assert replay.delivery == "d-1"
+    assert replay.dry_run
+
+    let deliveries = parse_args(["deliveries", "-t", "FAILED"])?
+    assert deliveries.status == "failed"
+
+    let init = parse_args(["init", "-f"])?
+    assert init.force
+}
+
+test "cli parses test, replay and deliveries options" {
     let opts = parse_args([
         "-c", "cfg.yaml",
         "test",
@@ -87,15 +141,15 @@ test "cli parses test options and aliases" {
     assert repo_use.position == 7u64
     assert repo_use.value == "octocat/hello-world"
 
-    let stdin_payload = parse_args(["trigger", "--event", "push", "--payload", "-"])?
-    assert stdin_payload.command == "trigger"
+    let stdin_payload = parse_args(["test", "--event", "push", "--payload", "-"])?
+    assert stdin_payload.command == "test"
     assert stdin_payload.payload == "-"
 
-    let simulate = parse_args(["simulate", "-e", "issues.opened", "-a", "opened", "-r", "my-org/group/repo"])?
-    assert simulate.command == "simulate"
-    assert simulate.event == "issues.opened"
-    assert simulate.action == "opened"
-    assert simulate.repository == "my-org/group/repo"
+    let shorthand = parse_args(["test", "-e", "issues.opened", "-a", "opened", "-r", "my-org/group/repo"])?
+    assert shorthand.command == "test"
+    assert shorthand.event == "issues.opened"
+    assert shorthand.action == "opened"
+    assert shorthand.repository == "my-org/group/repo"
 
     let replay = parse_args(["replay", "--delivery", "d-1", "--dry-run"])?
     assert replay.command == "replay"
@@ -135,9 +189,17 @@ test "cli collects positionals and boolean flags" {
     assert help.help
     assert help.command == ""
 
-    let version = parse_args(["-V"])?
+    let short_help = parse_args(["test", "-h"])?
+    assert short_help.help
+    assert short_help.command == "test"
+
+    let version = parse_args(["-v"])?
     assert version.version
     assert version.command == ""
+
+    let long_version = parse_args(["--version"])?
+    assert long_version.version
+    assert long_version.command == ""
 }
 
 test "cli accepts an empty secret value and keeps the last repeated option" {
@@ -154,6 +216,7 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["test", "-r", "  "]).contains("option '-r' requires a non-empty repository name")
     assert cli_error(["serve", "--bogus"]).contains("unknown option '--bogus'")
     assert cli_error(["serve", "-x"]).contains("unknown option '-x'")
+    assert cli_error(["-V"]).contains("unknown option '-V'")
     assert cli_error(["serve", "--host", "  "]).contains("option '--host' requires a non-empty host")
     assert cli_error(["serve", "--path", "  "]).contains("option '--path' requires a non-empty path")
     assert cli_error(["test", "--event", " "]).contains("option '--event' requires a non-empty event name")
@@ -170,6 +233,92 @@ test "cli validates port numbers" {
     assert cli_error(["serve", "--port", "http"]).contains("invalid --port value 'http'")
     assert cli_error(["serve", "--port", "-1"]).contains("invalid --port value '-1'")
     assert cli_error(["serve", "--port=abc"]).contains("invalid --port value 'abc'")
+}
+
+test "help prints a short command summary and per-command help" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stdout()
+        print_help()
+        let top: str = std.sys.Stdio.Capture.stdout_text()?
+        assert top.contains("USAGE:")
+        assert top.contains("COMMANDS:")
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions"] {
+            assert top.contains(command)
+        }
+        assert top.contains("-h, --help")
+        assert top.contains("-v, --version")
+        assert !top.contains("-V")
+        assert !top.contains("--dry-run")
+        assert !top.contains("SERVE OPTIONS")
+
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert print_command_help(command)
+            let page: str = std.sys.Stdio.Capture.stdout_text()?
+            assert page.starts_with("hookd $VERSION")
+            assert page.contains("hookd $command")
+            assert page.contains("-h, --help")
+            assert page.contains("USAGE:")
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("serve")
+        let serve_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert serve_page.contains("-H, --host")
+        assert serve_page.contains("-P, --port")
+        assert serve_page.contains("-w, --path")
+        assert serve_page.contains("-o, --provider")
+        assert serve_page.contains("-s, --secret")
+        assert serve_page.contains("-S, --secret-env")
+        assert serve_page.contains("SIGHUP")
+        assert !serve_page.contains("--dry-run")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("test")
+        let test_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert test_page.contains("-e, --event")
+        assert test_page.contains("-d, --delivery")
+        assert test_page.contains("-n, --dry-run")
+        assert !test_page.contains("--secret")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("replay")
+        let replay_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert replay_page.contains("-d, --delivery")
+        assert replay_page.contains("-n, --dry-run")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("deliveries")
+        let deliveries_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert deliveries_page.contains("-t, --status")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("list")
+        let list_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert list_page.contains("event patterns")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("check")
+        let check_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert check_page.contains("HOOKD-CFG005")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("init")
+        let init_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert init_page.contains("-f, --force")
+        assert init_page.contains("PATH")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("completions")
+        let completions_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert completions_page.contains("bash, zsh, fish")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert !print_command_help("simulate")
+        assert !print_command_help("help")
+        assert !print_command_help("version")
+        assert !print_command_help("completion")
+    }
 }
 
 test "init config showcases full capabilities with commented optional entries" {

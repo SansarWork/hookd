@@ -6,7 +6,7 @@ pub const COMPLETION_SHELLS: [str; 3] = ["bash", "zsh", "fish"]
 const BASH_COMPLETION: str = r#"# bash completion for hookd
 _hookd_complete() {
     local cur prev word cmd i opts
-    local commands="serve test simulate trigger replay deliveries list check validate init completions completion help version"
+    local commands="serve test replay deliveries list check init completions"
 
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev=""
@@ -19,7 +19,7 @@ _hookd_complete() {
     while [ "$i" -lt "$COMP_CWORD" ]; do
         word="${COMP_WORDS[$i]}"
         case "$word" in
-            -c|--config|--host|--port|--path|--provider|--secret|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|--delivery|--status)
+            -c|--config|-H|--host|-P|--port|-w|--path|-o|--provider|-s|--secret|-S|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|-d|--delivery|-t|--status)
                 i=$((i + 2))
                 continue
                 ;;
@@ -39,11 +39,11 @@ _hookd_complete() {
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
-        --provider)
+        -o|--provider)
             COMPREPLY=( $(compgen -W "auto github gitea gitlab bitbucket generic" -- "$cur") )
             return 0
             ;;
-        --status)
+        -t|--status)
             COMPREPLY=( $(compgen -W "all pending running success failed skipped duplicate" -- "$cur") )
             return 0
             ;;
@@ -55,14 +55,14 @@ _hookd_complete() {
             COMPREPLY=( $(compgen -W "opened closed published created edited deleted completed" -- "$cur") )
             return 0
             ;;
-        --host|--port|--path|--secret|--secret-env|-r|--repository|--delivery)
+        -H|--host|-P|--port|-w|--path|-s|--secret|-S|--secret-env|-r|--repository|-d|--delivery)
             return 0
             ;;
     esac
 
     if [ -z "$cmd" ]; then
         if [[ "$cur" == -* ]]; then
-            COMPREPLY=( $(compgen -W "-c --config -h --help -V --version" -- "$cur") )
+            COMPREPLY=( $(compgen -W "-c --config -h --help -v --version" -- "$cur") )
         else
             COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
         fi
@@ -71,24 +71,24 @@ _hookd_complete() {
 
     case "$cmd" in
         serve)
-            opts="-c --config -h --help --host --port --path --provider --secret --secret-env"
+            opts="-c --config -h --help -H --host -P --port -w --path -o --provider -s --secret -S --secret-env"
             ;;
-        test|simulate|trigger)
-            opts="-c --config -h --help -e --event -a --action -r --repository -p --payload --delivery --dry-run"
+        test)
+            opts="-c --config -h --help -e --event -a --action -r --repository -p --payload -d --delivery -n --dry-run"
             ;;
         replay)
-            opts="-c --config -h --help --delivery --dry-run"
+            opts="-c --config -h --help -d --delivery -n --dry-run"
             ;;
         deliveries)
-            opts="-c --config -h --help --status"
+            opts="-c --config -h --help -t --status"
             ;;
-        list|check|validate)
+        list|check)
             opts="-c --config -h --help"
             ;;
         init)
             opts="-c --config -h --help -f --force"
             ;;
-        completions|completion)
+        completions)
             opts="-h --help"
             ;;
         *)
@@ -105,7 +105,7 @@ _hookd_complete() {
         init)
             COMPREPLY=( $(compgen -f -- "$cur") )
             ;;
-        completions|completion)
+        completions)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
             ;;
     esac
@@ -122,24 +122,18 @@ _hookd() {
   commands=(
     'serve:Listen for provider webhooks and run matching commands'
     'test:Simulate an event locally and run matching commands'
-    'simulate:Alias for test'
-    'trigger:Alias for test'
     'replay:Replay a captured delivery from the delivery log'
     'deliveries:List captured deliveries, optionally filtered by status'
     'list:List configured commands and their event patterns'
     'check:Validate the configuration file'
-    'validate:Alias for check'
     'init:Write a fully annotated example hookd.yaml'
     'completions:Print a shell completion script'
-    'completion:Alias for completions'
-    'help:Show help'
-    'version:Print the version'
   )
 
   _arguments -C \
     '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
     '(-h --help)'{-h,--help}'[Show help]' \
-    '(-V --version)'{-V,--version}'[Print the version]' \
+    '(-v --version)'{-v,--version}'[Print the version]' \
     '1:command:->command' \
     '*::arg:->args'
 
@@ -153,14 +147,14 @@ _hookd() {
           _arguments \
             '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
             '(-h --help)'{-h,--help}'[Show help]' \
-            '--host[Bind address]:host:' \
-            '--port[Bind port]:port:' \
-            '--path[Webhook route path]:path:' \
-            '--provider[Webhook provider]:provider:(auto github gitea gitlab bitbucket generic)' \
-            '--secret[Webhook secret]:secret:' \
-            '--secret-env[Secret environment variable]:variable:'
+            '(-H --host)'{-H,--host}'[Bind address]:host:' \
+            '(-P --port)'{-P,--port}'[Bind port]:port:' \
+            '(-w --path)'{-w,--path}'[Webhook route path]:path:' \
+            '(-o --provider)'{-o,--provider}'[Webhook provider]:provider:(auto github gitea gitlab bitbucket generic)' \
+            '(-s --secret)'{-s,--secret}'[Webhook secret]:secret:' \
+            '(-S --secret-env)'{-S,--secret-env}'[Secret environment variable]:variable:'
           ;;
-        test|simulate|trigger)
+        test)
           _arguments \
             '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
             '(-h --help)'{-h,--help}'[Show help]' \
@@ -168,23 +162,23 @@ _hookd() {
             '(-a --action)'{-a,--action}'[Event action override]:action:(opened closed published created edited deleted completed)' \
             '(-r --repository)'{-r,--repository}'[Repository scope]:repository:' \
             '(-p --payload)'{-p,--payload}'[JSON payload file or - for stdin]:payload file:_files' \
-            '--delivery[Delivery id]:delivery id:' \
-            '--dry-run[Show matching commands without running them]'
+            '(-d --delivery)'{-d,--delivery}'[Delivery id]:delivery id:' \
+            '(-n --dry-run)'{-n,--dry-run}'[Show matching commands without running them]'
           ;;
         replay)
           _arguments \
             '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
             '(-h --help)'{-h,--help}'[Show help]' \
-            '--delivery[Captured provider delivery id or numeric capture id]:delivery id:' \
-            '--dry-run[Show matching commands without running them]'
+            '(-d --delivery)'{-d,--delivery}'[Captured provider delivery id or numeric capture id]:delivery id:' \
+            '(-n --dry-run)'{-n,--dry-run}'[Show matching commands without running them]'
           ;;
         deliveries)
           _arguments \
             '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
             '(-h --help)'{-h,--help}'[Show help]' \
-            '--status[Filter by delivery status]:status:(all pending running success failed skipped duplicate)'
+            '(-t --status)'{-t,--status}'[Filter by delivery status]:status:(all pending running success failed skipped duplicate)'
           ;;
-        list|check|validate)
+        list|check)
           _arguments \
             '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
             '(-h --help)'{-h,--help}'[Show help]'
@@ -196,14 +190,10 @@ _hookd() {
             '(-f --force)'{-f,--force}'[Overwrite an existing file]' \
             '1:path:_files'
           ;;
-        completions|completion)
+        completions)
           _arguments \
             '(-h --help)'{-h,--help}'[Show help]' \
             '1:shell:(bash zsh fish)'
-          ;;
-        help|version)
-          _arguments \
-            '(-h --help)'{-h,--help}'[Show help]'
           ;;
       esac
       ;;
@@ -218,46 +208,40 @@ complete -c hookd -f
 
 complete -c hookd -n "__fish_use_subcommand" -a "serve" -d "Listen for provider webhooks and run matching commands"
 complete -c hookd -n "__fish_use_subcommand" -a "test" -d "Simulate an event locally and run matching commands"
-complete -c hookd -n "__fish_use_subcommand" -a "simulate" -d "Alias for test"
-complete -c hookd -n "__fish_use_subcommand" -a "trigger" -d "Alias for test"
 complete -c hookd -n "__fish_use_subcommand" -a "replay" -d "Replay a captured delivery from the delivery log"
 complete -c hookd -n "__fish_use_subcommand" -a "deliveries" -d "List captured deliveries"
 complete -c hookd -n "__fish_use_subcommand" -a "list" -d "List configured commands and event patterns"
 complete -c hookd -n "__fish_use_subcommand" -a "check" -d "Validate the configuration file"
-complete -c hookd -n "__fish_use_subcommand" -a "validate" -d "Alias for check"
 complete -c hookd -n "__fish_use_subcommand" -a "init" -d "Write a fully annotated example hookd.yaml"
 complete -c hookd -n "__fish_use_subcommand" -a "completions" -d "Print a shell completion script"
-complete -c hookd -n "__fish_use_subcommand" -a "completion" -d "Alias for completions"
-complete -c hookd -n "__fish_use_subcommand" -a "help" -d "Show help"
-complete -c hookd -n "__fish_use_subcommand" -a "version" -d "Print the version"
 
 complete -c hookd -s c -l config -r -F -d "Config file"
 complete -c hookd -s h -l help -d "Show help"
-complete -c hookd -s V -l version -d "Print the version"
+complete -c hookd -s v -l version -d "Print the version"
 
-complete -c hookd -n "__fish_seen_subcommand_from serve" -l host -r -d "Bind address"
-complete -c hookd -n "__fish_seen_subcommand_from serve" -l port -r -d "Bind port"
-complete -c hookd -n "__fish_seen_subcommand_from serve" -l path -r -d "Webhook route path"
-complete -c hookd -n "__fish_seen_subcommand_from serve" -l provider -x -a "auto github gitea gitlab bitbucket generic" -d "Webhook provider"
-complete -c hookd -n "__fish_seen_subcommand_from serve" -l secret -r -d "Webhook secret"
-complete -c hookd -n "__fish_seen_subcommand_from serve" -l secret-env -r -d "Secret environment variable"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -s H -l host -r -d "Bind address"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -s P -l port -r -d "Bind port"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -s w -l path -r -d "Webhook route path"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -s o -l provider -x -a "auto github gitea gitlab bitbucket generic" -d "Webhook provider"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -s s -l secret -r -d "Webhook secret"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -s S -l secret-env -r -d "Secret environment variable"
 
-complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s e -l event -x -a "push issues pull_request release create delete package registry_package workflow_run check_run discussion ping" -d "Event name or event.action"
-complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s a -l action -x -a "opened closed published created edited deleted completed" -d "Event action override"
-complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s r -l repository -r -d "Repository scope"
-complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s p -l payload -r -F -d "JSON payload file or - for stdin"
-complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -l delivery -r -d "Delivery id"
-complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -l dry-run -d "Show matching commands without running them"
+complete -c hookd -n "__fish_seen_subcommand_from test" -s e -l event -x -a "push issues pull_request release create delete package registry_package workflow_run check_run discussion ping" -d "Event name or event.action"
+complete -c hookd -n "__fish_seen_subcommand_from test" -s a -l action -x -a "opened closed published created edited deleted completed" -d "Event action override"
+complete -c hookd -n "__fish_seen_subcommand_from test" -s r -l repository -r -d "Repository scope"
+complete -c hookd -n "__fish_seen_subcommand_from test" -s p -l payload -r -F -d "JSON payload file or - for stdin"
+complete -c hookd -n "__fish_seen_subcommand_from test" -s d -l delivery -r -d "Delivery id"
+complete -c hookd -n "__fish_seen_subcommand_from test" -s n -l dry-run -d "Show matching commands without running them"
 
-complete -c hookd -n "__fish_seen_subcommand_from replay" -l delivery -r -d "Captured provider delivery id or numeric capture id"
-complete -c hookd -n "__fish_seen_subcommand_from replay" -l dry-run -d "Show matching commands without running them"
+complete -c hookd -n "__fish_seen_subcommand_from replay" -s d -l delivery -r -d "Captured provider delivery id or numeric capture id"
+complete -c hookd -n "__fish_seen_subcommand_from replay" -s n -l dry-run -d "Show matching commands without running them"
 
-complete -c hookd -n "__fish_seen_subcommand_from deliveries" -l status -x -a "all pending running success failed skipped duplicate" -d "Filter by delivery status"
+complete -c hookd -n "__fish_seen_subcommand_from deliveries" -s t -l status -x -a "all pending running success failed skipped duplicate" -d "Filter by delivery status"
 
 complete -c hookd -n "__fish_seen_subcommand_from init" -s f -l force -d "Overwrite an existing file"
 complete -c hookd -n "__fish_seen_subcommand_from init" -F
 
-complete -c hookd -n "__fish_seen_subcommand_from completions completion" -a "bash zsh fish" -d "Shell"
+complete -c hookd -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -d "Shell"
 "#
 
 /// Canonicalizes a completion shell name case-insensitively.

@@ -8,92 +8,69 @@ const OPTION_CANDIDATES: [str; 17] = [
     "--dry-run", "--force", "--help", "--version",
 ]
 
-const COMMAND_CANDIDATES: [str; 14] = [
-    "serve", "test", "simulate", "trigger", "list", "deliveries", "replay",
-    "check", "validate", "init", "completions", "completion", "help", "version",
+const COMMAND_CANDIDATES: [str; 8] = [
+    "serve", "test", "replay", "deliveries", "list", "check", "init", "completions",
 ]
 
-const HELP_BODY: str = r#" - run commands when GitHub webhook events arrive
+const HELP_BODY: str = r#" - run commands when webhook events arrive
 
 USAGE:
   hookd <command> [options]
+  hookd -h | --help
+  hookd -v | --version
 
 COMMANDS:
-  serve      Listen for GitHub webhooks and run matching commands
-  test       Simulate an event locally and run matching commands
-  replay     Replay a captured real delivery from the delivery log
-  deliveries List captured real deliveries (optionally filtered by status)
-  list       List configured commands and their event patterns
-  check      Validate the configuration file
-  init       Write an annotated example hookd.yaml
-  completions Print shell completion script for bash, zsh or fish
-  help       Show this help
-  version    Print the version
+  serve        Listen for provider webhooks and run matching commands
+  test         Simulate an event locally and run matching commands
+  replay       Replay a captured delivery from the delivery log
+  deliveries   List captured deliveries, optionally filtered by status
+  list         List configured commands and their event patterns
+  check        Validate the configuration file
+  init         Write an annotated example hookd.yaml
+  completions  Print a shell completion script for bash, zsh or fish
 
 GLOBAL OPTIONS:
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -h, --help          Show help
+  -v, --version       Print the version
+
+Run 'hookd <command> --help' for command-specific help.
+"#
+
+const SERVE_HELP: str = r#" - listen for webhook deliveries and run matching commands
+
+USAGE:
+  hookd serve [options]
+
+OPTIONS:
   -c, --config PATH     Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
-  -h, --help            Show help
-  -V, --version         Print the version
+  -H, --host HOST       Bind address: IPv4 or localhost (default 127.0.0.1)
+  -P, --port PORT       Bind port (default 8787)
+  -w, --path PATH       Webhook route path (default /; trailing slash optional)
+  -o, --provider NAME   Webhook provider: auto (default), github, gitea, gitlab, bitbucket or generic
+  -s, --secret SECRET   Webhook secret (overrides config)
+  -S, --secret-env VAR  Read the webhook secret from environment variable VAR
+  -h, --help            Show this help
 
-SERVE OPTIONS:
-  --host HOST           Bind address: IPv4 or localhost (default 127.0.0.1)
-  --port PORT           Bind port (default 8787)
-  --path PATH           Webhook route path (default /; trailing slash optional)
-  --provider NAME       Webhook provider: auto (default), github, gitea, gitlab, bitbucket or generic
-  --secret SECRET       Webhook secret (overrides config)
-  --secret-env VAR      Read the webhook secret from environment variable VAR
+SIGHUP reloads the config file without dropping the listener.
+Configured webhook secrets are redacted from logs and command output.
+Capture is controlled by server.capture.enabled and server.capture.retention.
+"#
 
-  SIGHUP reloads the config file without dropping the listener.
+const TEST_HELP: str = r#" - simulate an event locally and run matching commands
 
-TEST OPTIONS:
-  -e, --event EVENT     GitHub event name, e.g. push or issues.opened
-  -a, --action ACTION   Event action; overrides the payload's action field
-  -r, --repository REPO Repository scope, e.g. octocat/hello-world
-  -p, --payload PATH    GitHub JSON payload file, or - for stdin
-  --delivery ID         Delivery id (default local-test)
-  --dry-run             Show matching commands without running them
+USAGE:
+  hookd test [options]
 
-REPLAY OPTIONS:
-  --delivery ID         Captured provider delivery id or numeric capture id
-  --dry-run             Show matching commands without running them
-
-DELIVERIES OPTIONS:
-  --status STATUS       Filter by status: all (default), pending, running,
-                        success, failed, skipped or duplicate
-
-CAPTURE AND REPLAY:
-  Set server.capture.enabled: true to save accepted deliveries and their full
-  raw payloads in the delivery log. Old captures are pruned after
-  server.capture.retention (ISO 8601 duration, default P2W = two weeks).
-
-INIT OPTIONS:
-  -f, --force           Overwrite an existing config file
-
-  init writes a fully annotated hookd.yaml showcasing server settings,
-  shell commands, payload filters, concurrency, and Quadlet deployment.
-  Optional entries are included as comments to uncomment and edit.
-
-COMPLETIONS:
-  hookd completions <shell>   Print a completion script for bash, zsh or fish
-  (alias: hookd completion <shell>). Load it with:
-    source <(hookd completions bash)
-    source <(hookd completions zsh)
-    hookd completions fish | source
-
-CONFIGURATION:
-  hookd.yaml has `server:` plus one top-level key per repository, named by
-  its fully qualified repository name, each holding a list of commands:
-    octocat/hello-world:
-      - name: notify-push
-        event: push
-        sh: ./deploy.sh
-    my-org/sub/project:
-      - name: triage-issues
-        event: issues.opened
-        sh: ./triage.sh
-  Repository keys match the payload's repository.full_name case-insensitively;
-  `*` wildcards such as `my-org/*` are allowed. Commands only run for a
-  delivery whose repository matches their section.
+OPTIONS:
+  -c, --config PATH       Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -e, --event EVENT       Event name, e.g. push or issues.opened (required)
+  -a, --action ACTION     Event action; overrides the payload's action field
+  -r, --repository REPO   Repository scope, e.g. octocat/hello-world
+  -p, --payload PATH      JSON payload file, or - for stdin
+  -d, --delivery ID       Delivery id (default local-test)
+  -n, --dry-run           Show matching commands without running them
+  -h, --help              Show this help
 
 EVENT PATTERNS:
   *                     every event
@@ -101,85 +78,99 @@ EVENT PATTERNS:
   issues                every issues event, whatever its action
   issues.*              every issues event
   issues.opened         only the opened action of issues
-  pull_request.closed   only the closed action of pull_request
   *.opened              any event whose action is opened
 
-Any GitHub webhook event works: create/delete (branches and tags), release,
-package, registry_package, workflow_run, check_run, discussion, and so on.
-Each command under a repository key can list many patterns in `events`, so
-one command can run for one or many events.
-
-PAYLOAD FILTERS:
-  Add `when` to match values in the JSON payload. Keys in one mapping are
-  combined with AND; nest conditions with `and`, `or`, `xor` and `not`.
-  Values may be scalars, lists of alternatives, or `*` wildcards. A missing
-  payload field never matches a leaf condition.
-  Examples:
-    event: create            when: { ref_type: tag }
-    event: push              when: { ref: "refs/tags/*" }
-    event: release.created   when: { release.draft: true }
-    when:
-      or:
-        release.draft: false
-        release.prerelease: false
-      and:
-        x: xxx
-        y: yyy
-    events:
-      release.published:
-        when: { release.prerelease: false }
-      release.released:
-  Each entry in an `events:` mapping may have its own `when`; a top-level
-  `when` is ANDed with the matching event entry's condition.
-
-SHELL COMMANDS:
-  Each command sets exactly one of sh:, cmd:, ps: or quadlet:.
-    sh:  POSIX shell (/bin/sh on Linux/macOS; Git Bash sh.exe/bash.exe on Windows)
-    cmd: Windows CMD (cmd.exe), Windows only
-    ps:  Windows PowerShell (powershell.exe or pwsh.exe), Windows only
-  Using cmd:/ps: on non-Windows, or sh: on Windows without Git Bash, is rejected
-  by check/list/serve/test before anything runs.
-
-QUADLET COMMANDS:
-  Use `quadlet:` instead of sh:/cmd:/ps: to manage a Podman/Systemd Quadlet.
-  `file:` takes a Quadlet file of any type: the extension gives the type and
-  the filename stem gives the name. Inline type keys (container, pod, volume,
-  network, image, build, kube, artifact) take unit content and need `name`.
-    quadlet:
-      container: |
-        [Container]
-        Image=ghcr.io/example/demo:latest
-      name: demo               # required for inline content
-      action: restart          # start or restart (default: restart)
-      user: true               # optional; absent: root uses system, others --user
-    quadlet:
-      file: ./quadlets/api.pod # any type; extension gives type, stem gives name
-      service: api-pod         # optional generated-service name override
-  hookd writes <name>.<type> to the quadlet directory, runs
-  `systemctl [--user] daemon-reload`, then `systemctl [--user] start|restart <unit>`.
-  Quadlets require Linux with a running systemd manager; check/list/serve/test reject
-  them early on Windows/macOS or when systemd is absent, stopped or degraded.
-
-EVENT ENVIRONMENT:
-  Commands receive HOOKD_EVENT, HOOKD_EVENT_NAME, HOOKD_ACTION,
-  HOOKD_DELIVERY, HOOKD_REPOSITORY, HOOKD_SENDER, HOOKD_REF and
-  HOOKD_PAYLOAD_PATH (a private temporary file holding the raw JSON payload).
-
-DIAGNOSTICS:
-  Errors include a code such as [HOOKD-CLI003] or [HOOKD-CFG005],
-  the 1-based CLI argument position or config file:line:column plus
-  YAML key path, the problem, and (when applicable) a suggested fix.
-  See README.md "Diagnostics and error codes" for the full code table.
-
 EXAMPLES:
-  hookd init
-  hookd init -f
-  hookd check
-  hookd list
   hookd test --event issues.opened --repository octocat/hello-world --dry-run
   hookd test --event issues.opened --payload issue.json --dry-run
-  hookd serve --port 8787 --secret-env GITHUB_WEBHOOK_SECRET
-  hookd completions bash
+"#
+
+const REPLAY_HELP: str = r#" - replay a captured delivery from the delivery log
+
+USAGE:
+  hookd replay --delivery ID [options]
+
+OPTIONS:
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -d, --delivery ID   Captured provider delivery id or numeric capture id (required)
+  -n, --dry-run       Show matching commands without running them
+  -h, --help          Show this help
+
+Enable capture with server.capture.enabled: true.
+List captures with 'hookd deliveries'.
+"#
+
+const DELIVERIES_HELP: str = r#" - list captured deliveries from the delivery log
+
+USAGE:
+  hookd deliveries [options]
+
+OPTIONS:
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -t, --status STATUS Filter by status: all (default), pending, running,
+                      success, failed, skipped or duplicate
+  -h, --help          Show this help
+
+Enable capture with server.capture.enabled: true.
+"#
+
+const LIST_HELP: str = r#" - list configured commands and their event patterns
+
+USAGE:
+  hookd list [options]
+
+OPTIONS:
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -h, --help          Show this help
+
+Validates the configuration and host environment before printing server
+settings, the delivery log path, secret source, and configured commands.
+"#
+
+const CHECK_HELP: str = r#" - validate the configuration file
+
+USAGE:
+  hookd check [options]
+
+OPTIONS:
+  -c, --config PATH   Config file (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -h, --help          Show this help
+
+Parses and validates the configuration file, including host support for
+shells and Quadlet/systemd. Errors include a code such as [HOOKD-CFG005],
+the file:line:column and YAML key path, the problem, and a suggested fix.
+"#
+
+const INIT_HELP: str = r#" - write an annotated example hookd.yaml
+
+USAGE:
+  hookd init [PATH] [options]
+
+OPTIONS:
+  -c, --config PATH   Config file path (default: $HOOKD_CONFIG or ./hookd.yaml)
+  -f, --force         Overwrite an existing config file
+  -h, --help          Show this help
+
+Writes a fully annotated config showcasing server settings, shell commands,
+payload filters, concurrency, capture/replay, and Quadlet deployment.
+Optional entries are included as comments to uncomment and edit.
+"#
+
+const COMPLETIONS_HELP: str = r#" - print a shell completion script
+
+USAGE:
+  hookd completions <shell>
+
+SHELLS:
+  bash, zsh, fish
+
+OPTIONS:
+  -h, --help          Show this help
+
+EXAMPLES:
+  source <(hookd completions bash)
+  hookd completions zsh > "${fpath[1]}/_hookd"
+  hookd completions fish | source
 "#
 
 /// One occurrence on the command line, recorded so later validation can point at it.
@@ -305,6 +296,24 @@ pub fn print_help() needs { std.sys.Stdio } {
     say(HELP_BODY)
 }
 
+/// Prints help for a subcommand, returning false when `command` has no help page.
+pub fn print_command_help(command: str) -> bool needs { std.sys.Stdio } {
+    let body: str = match command {
+        "serve" => SERVE_HELP,
+        "test" => TEST_HELP,
+        "replay" => REPLAY_HELP,
+        "deliveries" => DELIVERIES_HELP,
+        "list" => LIST_HELP,
+        "check" => CHECK_HELP,
+        "init" => INIT_HELP,
+        "completions" => COMPLETIONS_HELP,
+        _ => return false,
+    }
+    say("hookd $VERSION")
+    say(body)
+    true
+}
+
 /// Splits `--name=value` into (`--name`, Some(`value`)); other arguments have no inline value.
 priv fn split_inline(arg: str) -> (str, Option<str>) {
     let bytes: [u8] = arg
@@ -422,12 +431,12 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--help", position })
                 1u64
             },
-            "-V" | "--version" => {
+            "-v" | "--version" => {
                 opts.version = true
                 opts.arg_uses.push(ArgUse { name: "--version", position })
                 1u64
             },
-            "--dry-run" => {
+            "-n" | "--dry-run" => {
                 opts.dry_run = true
                 opts.arg_uses.push(ArgUse { name: "--dry-run", position })
                 1u64
@@ -445,7 +454,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--config", value: clean, position })
                 used
             },
-            "--host" => {
+            "-H" | "--host" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "host", value_pos, label)?
@@ -462,7 +471,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--host", value: clean, position })
                 used
             },
-            "--port" => {
+            "-P" | "--port" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let parsed: u16 = parse_port(value, value_pos, label)?
@@ -470,7 +479,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--port", value: "$parsed", position })
                 used
             },
-            "--path" => {
+            "-w" | "--path" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "path", value_pos, label)?
@@ -484,7 +493,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--path", value: clean, position })
                 used
             },
-            "--provider" => {
+            "-o" | "--provider" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "provider name", value_pos, label)?
@@ -499,13 +508,13 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--provider", value: canonical, position })
                 used
             },
-            "--secret" => {
+            "-s" | "--secret" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 opts.secret = Option.Some(value.clone())
                 opts.arg_uses.push(ArgUse { name: "--secret", value, position })
                 used
             },
-            "--secret-env" => {
+            "-S" | "--secret-env" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "variable name", value_pos, label)?
@@ -546,7 +555,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--payload", value, position })
                 used
             },
-            "--delivery" => {
+            "-d" | "--delivery" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "id", value_pos, label)?
@@ -554,7 +563,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--delivery", value: clean, position })
                 used
             },
-            "--status" => {
+            "-t" | "--status" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let clean: str = non_empty_value(value, flag, "status", value_pos, label)?
@@ -577,7 +586,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                             .None => "valid options: ${candidate_list(OPTION_CANDIDATES)}; run 'hookd --help' for usage",
                         }
                     } else {
-                        "run 'hookd --help' for usage; short options are -c, -f, -h, -V, -e, -a, -r and -p"
+                        "run 'hookd --help' for usage; short options are -c, -H, -P, -w, -o, -s, -S, -e, -a, -r, -p, -d, -t, -n, -f, -h and -v"
                     }
                     fail cli_error_at(position,  arg, issue(ErrorCode.CliUnknownOption, "unknown option '$arg' (try 'hookd --help')", hint))
                 }
@@ -613,28 +622,27 @@ pub fn run_cli(args: Vec<str>, default_user_mode: bool) -> u8 needs { std.sys.Ho
             return 2u8
         },
     }
-    if opts.help || opts.command == "help" {
-        print_help()
-        return 0u8
-    }
-    if opts.version || opts.command == "version" {
+    if opts.version {
         say("hookd $VERSION\n")
         return 0u8
     }
     let command: str = opts.command.clone()
+    if command.len() == 0u64 {
+        print_help()
+        return 0u8
+    }
+    if opts.help && print_command_help(command) {
+        return 0u8
+    }
     match command {
-        "" => {
-            print_help()
-            0u8
-        },
         "serve" => cmd_serve(opts, default_user_mode),
-        "test" | "simulate" | "trigger" => cmd_test(opts, default_user_mode),
+        "test" => cmd_test(opts, default_user_mode),
         "replay" => cmd_replay(opts, default_user_mode),
         "deliveries" => cmd_deliveries(opts),
         "list" => cmd_list(opts, default_user_mode),
-        "check" | "validate" => cmd_check(opts, default_user_mode),
+        "check" => cmd_check(opts, default_user_mode),
         "init" => cmd_init(opts),
-        "completions" | "completion" => cmd_completions(opts),
+        "completions" => cmd_completions(opts),
         other => {
             let err: ConfigError = match arg_use_by_name(opts, "command") {
                 .Some(use) => cli_error_from_use(

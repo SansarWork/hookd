@@ -258,8 +258,8 @@ Commands within one delivery still run sequentially. The HTTP acceptance pool us
 durable SQLite pending spool regardless of `queue_depth`. Setting `workers` above the host's
 worker limit makes `serve` exit with an error naming the limit.
 
-CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
-`--provider`, `--secret`, `--secret-env`.
+CLI flags override the matching `server` settings: `-H`/`--host`, `-P`/`--port`,
+`-w`/`--path`, `-o`/`--provider`, `-s`/`--secret`, `-S`/`--secret-env`.
 
 ### Command fields
 
@@ -680,20 +680,24 @@ hookd <command> [options]
 | Command | What it does |
 | --- | --- |
 | `serve` | Starts the webhook listener and runs matching commands as deliveries arrive. Reloads config on `SIGHUP`; stops cleanly on `SIGINT`/`SIGTERM`. |
-| `test` (aliases: `simulate`, `trigger`) | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
+| `test` | Runs commands matching a simulated event and repository locally, without the HTTP server or signature check. |
 | `deliveries` | Lists captured deliveries from the SQLite delivery log, newest first; `--status` filters by `pending`, `running`, `success`, `failed`, `skipped`, `duplicate`, or `all` (default). |
 | `replay` | Replays a captured delivery synchronously from the delivery log (`--delivery ID`); it does not claim dedup or require a valid signature. |
 | `list` | Validates the config and host environment, then prints the server settings, delivery log path, secret source (never the secret itself), and repository sections with their commands. |
-| `check` (alias: `validate`) | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
+| `check` | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
 | `init [PATH]` | Writes a fully annotated example config (default `hookd.yaml`) showcasing all capabilities with optional entries commented out; `-f`/`--force` overwrites. |
-| `completions <shell>` (alias: `completion`) | Prints a completion script for `bash`, `zsh`, or `fish`. |
-| `help`, `version` | Print help or the version. |
+| `completions <shell>` | Prints a completion script for `bash`, `zsh`, or `fish`. |
 
-Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
+Global options: `-c, --config PATH`, `-h, --help`, `-v, --version`.
+
+`hookd -h`/`--help` prints a short summary of the subcommands, and
+`hookd <command> -h`/`--help` prints that command's own help. There are no aliases or
+separate `help`/`version` subcommands: use `-h`/`--help` and `-v`/`--version` directly.
 
 ### `serve` options
 
-`--host HOST`, `--port PORT`, `--path PATH`, `--provider NAME`, `--secret SECRET`, `--secret-env VAR`.
+`-H, --host HOST`, `-P, --port PORT`, `-w, --path PATH`, `-o, --provider NAME`,
+`-s, --secret SECRET`, `-S, --secret-env VAR`.
 `--provider` accepts `auto` (default), `github`, `gitea`, `gitlab`, `bitbucket`, or `generic`.
 
 Startup logs list every loaded command with its repository scope and event patterns, and log
@@ -721,8 +725,8 @@ cat issue.json | ./hookd test --event issues --payload -
   is supplied.
 - `-p, --payload PATH`: JSON payload file, or `-` for stdin. Optional; without it the payload is
   empty and fields like repository/sender are blank unless `--repository` is given.
-- `--delivery ID`: sets `HOOKD_DELIVERY` (default `local-test`).
-- `--dry-run`: prints matching commands and their effective settings without running them.
+- `-d, --delivery ID`: sets `HOOKD_DELIVERY` (default `local-test`).
+- `-n, --dry-run`: prints matching commands and their effective settings without running them.
 
 `test` exits `0` when every matched command succeeded (or nothing matched), `1` when a command
 failed, and `2` for usage or configuration errors (which print a `HOOKD-*` diagnostic to stderr).
@@ -748,11 +752,13 @@ Then inspect and replay:
 ```
 
 - `deliveries` prints each captured record's numeric capture id, status, event, delivery id,
-  repository (recomputed from the stored payload), timestamps, and status detail.
-- `replay` looks up `--delivery ID` by provider delivery id (preferring non-duplicate captures),
-  or by numeric capture id when no delivery id matches. It loads the saved full payload,
+  repository (recomputed from the stored payload), timestamps, and status detail; use
+  `-t`/`--status` to filter.
+- `replay` looks up `-d`/`--delivery ID` by provider delivery id (preferring non-duplicate
+  captures), or by numeric capture id when no delivery id matches. It loads the saved full payload,
   recomputes event fields/repository/sender/ref from that payload, prints the event summary, and
-  runs matching commands synchronously with the current config (or prints them with `--dry-run`).
+  runs matching commands synchronously with the current config (or prints them with
+  `-n`/`--dry-run`).
   Replay exits `0` when every matched command succeeded (or nothing matched), `1` when a command
   failed, and `2` for usage/config/lookup errors. Replay does not alter the capture's recorded
   status.
@@ -774,9 +780,8 @@ to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` 
 
 ### Shell completions
 
-`hookd completions <shell>` (alias `hookd completion`) prints a completion script to standard
-output for `bash`, `zsh`, or `fish`. It completes subcommands, options, file paths, provider and
-status values, and event names.
+`hookd completions <shell>` prints a completion script to standard output for `bash`, `zsh`, or
+`fish`. It completes subcommands, options, file paths, provider and status values, and event names.
 
 ```sh
 # bash: current shell or install for future shells
@@ -916,9 +921,9 @@ Capture status moves through `pending`, `running`, and a terminal state:
   two weeks) are deleted from the database at startup and on each accepted delivery. Years and
   months use fixed 365-day and 30-day lengths; fractional units are not accepted. The config
   generated by `hookd init` emits `capture: { enabled: false, retention: P2W }`.
-- `hookd deliveries [--status STATUS]` lists captures newest first; filter by `pending`,
+- `hookd deliveries [-t STATUS]` lists captures newest first; filter by `pending`,
   `running`, `success`, `failed`, `skipped`, `duplicate`, or `all` (default).
-- `hookd replay --delivery ID [--dry-run]` loads a capture by provider delivery id (preferring
+- `hookd replay -d ID [-n]` loads a capture by provider delivery id (preferring
   an accepted capture over a duplicate) or numeric capture id, recomputes the event fields from
   the saved payload, and runs matching commands synchronously with the current config. Replay
   bypasses HTTP signature checks and deduplication and leaves the original capture status
