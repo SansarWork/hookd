@@ -12,6 +12,7 @@ server:
   host: 127.0.0.1          # "0.0.0.0" to listen on every interface
   port: 8787
   path: /                  # root path; a trailing slash is optional
+  # provider: github       # github (default), gitea, gitlab or generic
   secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: "..." directly
   cwd: .                   # default working directory for commands
   timeout_secs: 60         # default per-command timeout (0 = no limit)
@@ -39,7 +40,7 @@ server:
 #   HOOKD_EVENT          e.g. issues.opened (or push when there is no action)
 #   HOOKD_EVENT_NAME     e.g. issues
 #   HOOKD_ACTION         e.g. opened (empty for push)
-#   HOOKD_DELIVERY       X-GitHub-Delivery id
+#   HOOKD_DELIVERY       delivery id (X-GitHub-Delivery, X-Gitea-Delivery, ...)
 #   HOOKD_REPOSITORY     e.g. octocat/hello-world
 #   HOOKD_SENDER         e.g. octocat
 #   HOOKD_REF            e.g. refs/heads/main (push events)
@@ -198,11 +199,12 @@ priv fn reject_disallowed(cmd: str, opts: Options, allowed: [str]) fails { Confi
 
 priv fn has_serve_options(opts: Options) -> bool {
     opts.host.len() > 0u64 || opts.port is .Some(_) || opts.path.len() > 0u64
+        || opts.provider.len() > 0u64
         || opts.secret is .Some(_) || opts.secret_env.len() > 0u64
 }
 
 priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
-    reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--secret", "--secret-env"])?
+    reject_disallowed("serve", opts, ["--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env"])?
     let cfg: Config = load_config_for(opts, default_user_mode)?
     if opts.host.len() > 0u64 {
         let host: str = opts.host.trim()
@@ -231,6 +233,10 @@ priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config n
             fail err
         }
         cfg.server.path = normalize_route_path(path)
+    }
+    if opts.provider.len() > 0u64 {
+        let parsed: Provider = provider_from_name(opts.provider) ?? Provider.GitHub
+        cfg.server.provider = provider_name(parsed)
     }
     if opts.secret is .Some(_) && opts.secret_env.len() > 0u64 {
         let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
@@ -317,6 +323,9 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
         say("config: $path\n")
         say("delivery log: ${delivery_log_path(path)}\n")
         say("server: $addr\n")
+        if cfg.server.provider != DEFAULT_PROVIDER {
+            say("provider: ${cfg.server.provider}\n")
+        }
         if cfg.server.secret_env.len() > 0u64 {
             say("secret: from environment variable ${cfg.server.secret_env}\n")
         } else if cfg.server.secret.len() > 0u64 {
@@ -557,7 +566,7 @@ pub fn cmd_test(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
 priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Host, Runner, Telemetry } {
     defer Telemetry.flush()
     try {
-        reject_disallowed("test", opts, ["--config", "--event", "--action", "--repository", "--payload", "--delivery", "--dry-run"])?
+        reject_disallowed("test", opts, ["--config", "--provider", "--event", "--action", "--repository", "--payload", "--delivery", "--dry-run"])?
         if opts.event.len() == 0u64 {
             let err: ConfigError = cli_error_for_command(
                 opts, 
@@ -566,6 +575,10 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             fail err
         }
         let cfg: Config = load_config_for(opts, default_user_mode)?
+        if opts.provider.len() > 0u64 {
+            let parsed: Provider = provider_from_name(opts.provider) ?? Provider.GitHub
+            cfg.server.provider = provider_name(parsed)
+        }
         let (event_name, explicit_action) = parse_test_event(opts.event, opts.action, opts)?
         if opts.repository.len() > 0u64 && !valid_repository_name(opts.repository.trim()) {
             let err: ConfigError = cli_error_for_option(
@@ -575,7 +588,8 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             fail err
         }
         let payload: str = read_test_payload(opts.payload)?
-        let fields: PayloadFields = parse_payload(payload)
+        let provider: Provider = provider_from_config(cfg.server)
+        let fields: PayloadFields = parse_payload_for(provider, payload)
         let action: str = match explicit_action {
             .Some(a) => a,
             .None => fields.action.clone(),

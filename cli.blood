@@ -2,8 +2,8 @@ namespace hookd
 
 const VERSION: str = "0.1.0"
 
-const OPTION_CANDIDATES: [str; 15] = [
-    "--config", "--host", "--port", "--path", "--secret", "--secret-env",
+const OPTION_CANDIDATES: [str; 16] = [
+    "--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env",
     "--event", "--action", "--repository", "--payload", "--delivery",
     "--dry-run", "--force", "--help", "--version",
 ]
@@ -35,6 +35,7 @@ SERVE OPTIONS:
   --host HOST           Bind address: IPv4 or localhost (default 127.0.0.1)
   --port PORT           Bind port (default 8787)
   --path PATH           Webhook route path (default /; trailing slash optional)
+  --provider NAME       Webhook provider: github (default), gitea, gitlab or generic
   --secret SECRET       Webhook secret (overrides config)
   --secret-env VAR      Read the webhook secret from environment variable VAR
 
@@ -164,6 +165,7 @@ pub struct Options {
     pub host: str = "",
     pub port: Option<u16> = Option.None,
     pub path: str = "",
+    pub provider: str = "",
     pub secret: Option<str> = Option.None,
     pub secret_env: str = "",
     pub event: str = "",
@@ -447,6 +449,22 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 }
                 opts.path = clean.clone()
                 opts.arg_uses.push(ArgUse { name: "--path", value: clean, position })
+                used
+            },
+            "--provider" => {
+                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+                let label: str = arg_label_at(args, value_pos, flag)
+                let clean: str = non_empty_value(value, flag, "provider name", value_pos, label)?
+                let parsed: Provider = match provider_from_name(clean) {
+                    .Some(p) => p,
+                    .None => fail cli_error_at(
+                        value_pos,
+                        label,
+                        issue(ErrorCode.CliInvalidValue, "invalid --provider '${clean}': expected github, gitea, gitlab or generic", "use one of: github, gitea, gitlab, generic")),
+                }
+                let canonical: str = provider_name(parsed)
+                opts.provider = canonical.clone()
+                opts.arg_uses.push(ArgUse { name: "--provider", value: canonical, position })
                 used
             },
             "--secret" => {

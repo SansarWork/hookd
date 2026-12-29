@@ -64,61 +64,16 @@ pub fn qualified_event(event_name: str, action: str) -> str {
     }
 }
 
-priv fn json_str(body: [u8], key: str) -> Option<str> {
-    try {
-        let cursor: std.json.Cursor = std.json.Cursor.new(body)
-        Option.Some(cursor.str_or(key, "")?)
-    } catch {
-        std.json.Bad { .. } => Option.None,
-    }
-}
-
-priv fn json_nested_str(body: [u8], outer: str, inner: str) -> Option<str> {
-    try {
-        let cursor: std.json.Cursor = std.json.Cursor.new(body)
-        let sub: std.json.Cursor = cursor.field(outer)?
-        Option.Some(sub.str_or(inner, "")?)
-    } catch {
-        std.json.Bad { .. } => Option.None,
-    }
-}
-
-/// Reads `action`, `repository.full_name`, `sender.login` and `ref` from a payload.
+/// Reads `action`, `repository.full_name`, `sender.login` and `ref` from a GitHub payload.
 /// Invalid or partial JSON yields empty fields; it never fails.
 pub fn parse_payload(body: [u8]) -> PayloadFields {
-    PayloadFields {
-        action: json_str(body, "action") ?? "",
-        repository: json_nested_str(body, "repository", "full_name") ?? "",
-        sender: json_nested_str(body, "sender", "login") ?? "",
-        ref: json_str(body, "ref") ?? "",
-    }
+    parse_payload_for(Provider.GitHub, body)
 }
 
 /// Verifies GitHub's `X-Hub-Signature-256` header (`sha256=<hex>`) over the raw body.
 /// An empty secret accepts every request.
 pub fn verify_signature(secret: str, body: [u8], header: str) -> bool {
-    if secret.len() == 0 {
-        return true
-    }
-    let prefix: str = "sha256="
-    if !header.starts_with(prefix) {
-        return false
-    }
-    let digest: view str = header[prefix.len()..]
-    if digest.len() != 64u64 {
-        return false
-    }
-    let tag: [u8; 32] = [0u8; 32]
-    let decoded: u64 = try {
-        std.enc.hex_decode(digest, mut tag)?
-    } catch {
-        std.Malformed { .. } => return false,
-    }
-    if decoded != 32u64 {
-        return false
-    }
-    let key: [u8] = secret
-    std.crypto.hmac_sha256_verify(key, body, tag)
+    verify_provider_signature(Provider.GitHub, secret, body, header)
 }
 
 priv fn secs_to_ns(secs: u64) -> u64 {

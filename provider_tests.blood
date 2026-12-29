@@ -1,0 +1,209 @@
+namespace hookd
+
+priv fn provider_test_config(provider: str, secret: str) -> Config {
+    Config {
+        server: ServerConfig { provider: provider.clone(), secret: secret.clone(), cwd: "/tmp", timeout_secs: 5 },
+        repositories: [
+            RepositoryConfig {
+                name: "ada/demo"
+                commands: [
+                    CommandConfig {
+                        name: "ok"
+                        events: [EventRule.new("push")]
+                        shell: Option.Some(ShellKind.Sh)
+                        script: "true"
+                    },
+                ]
+            },
+        ],
+    }
+}
+
+test "provider names parse and config validates provider" {
+    assert provider_from_name("github") is .Some(Provider.GitHub)
+    assert provider_from_name(" GITEA ") is .Some(Provider.Gitea)
+    assert provider_from_name("gitlab") is .Some(Provider.GitLab)
+    assert provider_from_name("generic") is .Some(Provider.Generic)
+    assert provider_from_name("bitbucket") is .None
+    assert provider_name(Provider.GitLab) == "gitlab"
+
+    let cfg = parse_config(r#"
+server:
+  provider: GITLAB
+
+ada/demo:
+  - name: ok
+    event: push
+    sh: "true"
+"#)?
+    assert cfg.server.provider == "gitlab"
+    let default_cfg = parse_config(r#"
+ada/demo:
+  - name: ok
+    event: push
+    sh: "true"
+"#)?
+    assert default_cfg.server.provider == "github"
+    assert config_error_of("server:\n  provider: bitbucket\nada/demo:\n  - sh: x\n    events: [push]\n").contains("'provider' in server must be")
+    assert config_error_of("server:\n  provider: ''\nada/demo:\n  - sh: x\n    events: [push]\n").contains("'provider' in server must not be empty")
+}
+
+test "provider payload extraction handles gitea, gitlab and generic payloads" {
+    let gitea = parse_payload_for(Provider.Gitea, r#"{"action":"opened","repository":{"full_name":"acme/app"},"sender":{"login":"alice"},"ref":"refs/heads/main"}"#)
+    assert gitea.action == "opened"
+    assert gitea.repository == "acme/app"
+    assert gitea.sender == "alice"
+    assert gitea.ref == "refs/heads/main"
+    let gitea_fallback = parse_payload_for(Provider.Gitea, r#"{"repository":{"owner":{"username":"acme"},"name":"app"},"sender":{"username":"Bob"}}"#)
+    assert gitea_fallback.repository == "acme/app"
+    assert gitea_fallback.sender == "Bob"
+
+    let gitlab = parse_payload_for(Provider.GitLab, r#"{"object_kind":"issue","object_attributes":{"action":"open"},"project":{"path_with_namespace":"group/sub/app"},"user":{"username":"grace"},"ref":"refs/heads/main"}"#)
+    assert gitlab.action == "open"
+    assert gitlab.repository == "group/sub/app"
+    assert gitlab.sender == "grace"
+    assert gitlab.ref == "refs/heads/main"
+    let gitlab_push = parse_payload_for(Provider.GitLab, r#"{"object_kind":"push","user_username":"linus","project":{"path_with_namespace":"team/repo"},"ref":"refs/heads/dev"}"#)
+    assert gitlab_push.sender == "linus"
+    assert gitlab_push.repository == "team/repo"
+
+    let generic = parse_payload_for(Provider.Generic, r#"{"action":"closed","repo":"org/tools","actor":"bob","ref":"refs/tags/v1"}"#)
+    assert generic.action == "closed"
+    assert generic.repository == "org/tools"
+    assert generic.sender == "bob"
+    assert generic.ref == "refs/tags/v1"
+
+    assert normalize_event_name("Merge Request Hook") == "merge_request"
+    assert normalize_event_name("Tag Push Hook") == "tag_push"
+    assert event_name_for(Provider.GitLab, "Push Hook", "{}") == "push"
+    assert event_name_for(Provider.GitLab, "Issue Hook", r#"{"object_kind":"issue"}"#) == "issue"
+    assert event_name_for(Provider.Generic, "", r#"{"event":"deploy"}"#) == "deploy"
+}
+
+test "gitea provider verifies bare and GitHub-compatible signatures" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = provider_test_config("gitea", "sekret")
+        provide { HookApp(move cfg) } {
+            let body = r#"{"action":"opened","repository":{"full_name":"ada/demo"},"sender":{"login":"alice"},"ref":"refs/heads/main"}"#
+            let key: [u8] = "sekret"
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
+            let sig: str = std.enc.hex_str(tag)
+            let raw_headers = "X-Gitea-Event: issues\r\nX-Gitea-Delivery: gitea-1\r\nX-Gitea-Signature: $sig"
+            let raw = http.call(http.Method.Post, "/", raw_headers, body)
+            assert raw.status == 202u16
+            match raw.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"issues.opened\"")
+                    assert text.contains("\"delivery\":\"gitea-1\"")
+                },
+                _ => assert false,
+            }
+
+            let compat_headers = "X-Gitea-Event: push\r\nX-Gitea-Delivery: gitea-2\r\nX-Hub-Signature-256: sha256=$sig"
+            let compat = http.call(http.Method.Post, "/", compat_headers, body)
+            assert compat.status == 202u16
+
+            let bad = http.call(http.Method.Post, "/", "X-Gitea-Event: issues\r\nX-Gitea-Signature: deadbeef", body)
+            assert bad.status == 401u16
+            let missing = http.call(http.Method.Post, "/", "X-Gitea-Signature: $sig", body)
+            assert missing.status == 400u16
+        }
+    }
+}
+
+test "gitlab provider authenticates with token and normalizes payload fields" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = provider_test_config("gitlab", "gitlab-token")
+        provide { HookApp(move cfg) } {
+            let body = r#"{"object_kind":"issue","object_attributes":{"action":"open"},"project":{"path_with_namespace":"group/sub/app"},"user":{"username":"grace"},"ref":"refs/heads/main"}"#
+            let headers = "X-Gitlab-Event: Issue Hook\r\nX-Gitlab-Webhook-UUID: gl-1\r\nX-Gitlab-Token: gitlab-token"
+            let res = http.call(http.Method.Post, "/", headers, body)
+            assert res.status == 202u16
+            match res.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"issue.open\"")
+                    assert text.contains("\"delivery\":\"gl-1\"")
+                },
+                _ => assert false,
+            }
+
+            let bad = http.call(http.Method.Post, "/", "X-Gitlab-Event: Issue Hook\r\nX-Gitlab-Token: wrong", body)
+            assert bad.status == 401u16
+
+            let event_id_headers = "X-Gitlab-Event: Push Hook\r\nX-Gitlab-Event-UUID: evt-2\r\nX-Gitlab-Token: gitlab-token"
+            let push = http.call(http.Method.Post, "/", event_id_headers, r#"{"ref":"refs/heads/main","project":{"path_with_namespace":"group/app"},"user_username":"linus"}"#)
+            assert push.status == 202u16
+            match push.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"push\"")
+                    assert text.contains("\"delivery\":\"evt-2\"")
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "generic provider accepts HMAC header aliases and payload extraction fallbacks" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let cfg = provider_test_config("generic", "secret")
+        provide { HookApp(move cfg) } {
+            let body = r#"{"action":"done","repo":"org/app","actor":"bob","ref":"refs/tags/v1"}"#
+            let key: [u8] = "secret"
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
+            let sig: str = std.enc.hex_str(tag)
+            let headers = "X-Webhook-Event: release\r\nX-Webhook-Delivery: gen-1\r\nX-Webhook-Signature: sha256=$sig"
+            let res = http.call(http.Method.Post, "/", headers, body)
+            assert res.status == 202u16
+            match res.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"release.done\"")
+                    assert text.contains("\"delivery\":\"gen-1\"")
+                },
+                _ => assert false,
+            }
+
+            let fallback_headers = "X-Hook-Event: deploy\r\nX-Hook-Delivery: gen-2\r\nX-Hub-Signature-256: sha256=$sig"
+            let fallback = http.call(http.Method.Post, "/", fallback_headers, body)
+            assert fallback.status == 202u16
+            match fallback.body {
+                http.Body.Text(text) => {
+                    assert text.contains("\"event\":\"deploy.done\"")
+                    assert text.contains("\"delivery\":\"gen-2\"")
+                },
+                _ => assert false,
+            }
+
+            let bad = http.call(http.Method.Post, "/", "X-Webhook-Event: release\r\nX-Webhook-Signature: sha256=bad", body)
+            assert bad.status == 401u16
+        }
+    }
+}
+
+test "gitlab standard-webhooks signing token verifies HMAC over id, timestamp and body" {
+    provide { std.sys.Host, Telemetry.Disabled, DeliveryLog.Disabled, DeliveryExecutor.Queue } {
+        let key: [u8; 32] = [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+            25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+        ]
+        let key_b64: str = std.enc.base64_str(key, std.enc.Base64.Standard)
+        let secret: str = "whsec_$key_b64"
+        let cfg = provider_test_config("gitlab", secret)
+        provide { HookApp(move cfg) } {
+            let body = r#"{"object_kind":"push","project":{"path_with_namespace":"ada/demo"},"ref":"refs/heads/main"}"#
+            let id: str = "webhook-msg-1"
+            let timestamp: str = "1700000000"
+            let signed: str = "$id.$timestamp.$body"
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, signed)
+            let sig: str = std.enc.base64_str(tag, std.enc.Base64.Standard)
+            let headers = "X-Gitlab-Event: Push Hook\r\nwebhook-id: $id\r\nwebhook-timestamp: $timestamp\r\nwebhook-signature: v1,$sig"
+            let res = http.call(http.Method.Post, "/", headers, body)
+            assert res.status == 202u16
+
+            let bad = http.call(http.Method.Post, "/", "X-Gitlab-Event: Push Hook\r\nwebhook-id: $id\r\nwebhook-timestamp: $timestamp\r\nwebhook-signature: v1,AAAA", body)
+            assert bad.status == 401u16
+        }
+    }
+}

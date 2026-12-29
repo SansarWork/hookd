@@ -64,27 +64,22 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         traceparent,
         tracestate,
     })
-    let event_name: str = match req.header("X-GitHub-Event") {
-        .Some(v) => v.trim(),
-        .None => "",
+    let provider: Provider = provider_from_config(cfg.server)
+    let header_event: str = Provider.event_header_value(provider, req)
+    if header_event.len() == 0u64 && !Provider.accepts_payload_event(provider) {
+        let header_name: str = Provider.event_header(provider)
+        let message: str = "missing $header_name header"
+        Telemetry.finish(mut trace, 400u16, message)
+        return error_reply(400u16, message)
     }
-    if event_name.len() == 0u64 {
-        Telemetry.finish(mut trace, 400u16, "missing X-GitHub-Event header")
-        return error_reply(400u16, "missing X-GitHub-Event header")
-    }
-    let delivery: str = match req.header("X-GitHub-Delivery") {
-        .Some(v) => v.trim(),
-        .None => "",
-    }
-    let signature: str = match req.header("X-Hub-Signature-256") {
-        .Some(v) => v,
-        .None => "",
-    }
+    let delivery: str = Provider.delivery_header_value(provider, req)
     let raw: [u8] = req.body_bytes()
-    if cfg.server.secret.len() > 0u64 && !verify_signature(cfg.server.secret, raw, signature) {
-        std.sys.Stdio.eprintln("hookd: rejected delivery (invalid signature) event=$event_name delivery=$delivery")
-        Telemetry.finish(mut trace, 401u16, "invalid or missing X-Hub-Signature-256")
-        return error_reply(401u16, "invalid or missing X-Hub-Signature-256")
+    if cfg.server.secret.len() > 0u64 && !verify_request_signature(provider, cfg.server.secret, raw, req) {
+        std.sys.Stdio.eprintln("hookd: rejected delivery (invalid signature) event=$header_event delivery=$delivery")
+        let header_name: str = Provider.signature_header(provider)
+        let message: str = "invalid or missing $header_name"
+        Telemetry.finish(mut trace, 401u16, message)
+        return error_reply(401u16, message)
     }
     let payload: str = try {
         std.bytes.to_str(raw)?
@@ -94,7 +89,14 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
             return error_reply(400u16, "request body is not valid UTF-8")
         },
     }
-    let fields: PayloadFields = parse_payload(payload)
+    let event_name: str = event_name_for(provider, header_event, payload)
+    if event_name.len() == 0u64 {
+        let header_name: str = Provider.event_header(provider)
+        let message: str = "missing $header_name header"
+        Telemetry.finish(mut trace, 400u16, message)
+        return error_reply(400u16, message)
+    }
+    let fields: PayloadFields = parse_payload_for(provider, payload)
     let action: str = fields.action
     let vars: EventVars = EventVars {
         event: qualified_event(event_name, action),

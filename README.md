@@ -1,13 +1,18 @@
 # hookd
 
 `hookd` is a small CLI daemon written in Blood that listens for
-GitHub webhook deliveries and runs shell commands you configure for one or many events.
+GitHub, Gitea, GitLab, and generic HMAC webhook deliveries and runs shell commands you configure
+for one or many events.
 
-- Receives GitHub webhooks over HTTP (`POST /` by default; a trailing slash is optional).
-- Verifies `X-Hub-Signature-256` (HMAC-SHA-256, constant-time) when a secret is configured.
+- Receives webhooks over HTTP (`POST /` by default; a trailing slash is optional).
+- Supports `server.provider` values `github` (default), `gitea`, `gitlab`, and `generic` (HMAC).
+- Verifies provider signatures/tokens in constant time when a secret is configured:
+  GitHub `X-Hub-Signature-256` (`sha256=<hex>`), Gitea `X-Gitea-Signature` (bare hex),
+  GitLab `X-Gitlab-Token` or standard-webhooks `webhook-signature`, and generic HMAC headers.
 - Accepts verified, non-duplicate deliveries immediately with `202 Accepted` and executes
   commands/Quadlets asynchronously from a durable SQLite pending spool next to the config file.
-- Deduplicates deliveries by `X-GitHub-Delivery` in the same SQLite database.
+- Deduplicates deliveries by the provider delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`,
+  `X-Gitlab-Webhook-UUID`/`X-Gitlab-Event-UUID`, or generic delivery headers) in the same SQLite database.
 - Recovers accepted-but-unexecuted deliveries on start: logs them and applies a local command
   or global server `pending_strategy` (`skip` default, or `run`).
 - Serializes commands that share a `concurrency` group across concurrent deliveries.
@@ -83,6 +88,7 @@ server:
   host: 127.0.0.1          # IPv4 address or localhost; use 0.0.0.0 to listen everywhere
   port: 8787
   path: /                  # root by default; trailing slash is optional
+  provider: github         # github (default), gitea, gitlab or generic
   secret_env: GITHUB_WEBHOOK_SECRET  # or: secret: "literal-secret"
   cwd: .                   # default working directory for commands (default: current directory)
   timeout_secs: 60         # default timeout per command; 0 = no limit (default: 0)
@@ -201,6 +207,7 @@ repository key maps to a list of commands and matches the delivery's
 | `host` | `127.0.0.1` | IPv4 address or `localhost` to bind. |
 | `port` | `8787` | TCP port (`1..65535`). |
 | `path` | `/` | HTTP route that accepts `POST` deliveries. `/hooks` and `/hooks/` are treated as the same route; the root `/` accepts both `http://host:port` and `http://host:port/`. |
+| `provider` | `github` | Webhook provider profile: `github`, `gitea`, `gitlab`, or `generic` (HMAC). Selects header names, signature/token verification, and payload field extraction (`repository`, `sender`, `action`, `ref`). |
 | `secret` | empty | Literal webhook secret; empty disables signature checks. |
 | `secret_env` | empty | Environment variable holding the secret. Mutually exclusive with `secret`. A missing or empty variable makes `serve` fail at startup. |
 | `cwd` | empty | Default working directory for commands; empty stays in the directory `hookd` was started from. |
@@ -221,7 +228,7 @@ durable SQLite pending spool regardless of `queue_depth`. Setting `workers` abov
 worker limit makes `serve` exit with an error naming the limit.
 
 CLI flags override the matching `server` settings: `--host`, `--port`, `--path`,
-`--secret`, `--secret-env`.
+`--provider`, `--secret`, `--secret-env`.
 
 ### Command fields
 
@@ -293,9 +300,10 @@ before the crash; the default `skip` avoids repeating side effects.
 
 ### Event patterns
 
-An incoming delivery has an event name (`X-GitHub-Event`, e.g. `issues`) and usually an
-`action` field in the JSON payload (e.g. `opened`). Its qualified name is `issues.opened` when
-an action is present, otherwise just `issues`.
+An incoming delivery has an event name (`X-GitHub-Event` for GitHub, `X-Gitea-Event` for Gitea,
+normalized `X-Gitlab-Event`/`object_kind` for GitLab, or a generic event header/payload field)
+and usually an `action` field in the JSON payload (e.g. `opened`). Its qualified name is
+`issues.opened` when an action is present, otherwise just `issues`.
 
 | Pattern | Matches |
 | --- | --- |
@@ -609,11 +617,11 @@ Commands inherit the server's environment plus these overrides:
 | Variable | Example | Meaning |
 | --- | --- | --- |
 | `HOOKD_EVENT` | `issues.opened` | Qualified event name (`push` when there is no action). |
-| `HOOKD_EVENT_NAME` | `issues` | The `X-GitHub-Event` header value. |
-| `HOOKD_ACTION` | `opened` | Payload `action`, or empty. |
-| `HOOKD_DELIVERY` | `72d3162e-...` | `X-GitHub-Delivery` id, or empty. |
-| `HOOKD_REPOSITORY` | `octocat/hello-world` | `repository.full_name` from the payload, or empty. |
-| `HOOKD_SENDER` | `octocat` | `sender.login` from the payload, or empty. |
+| `HOOKD_EVENT_NAME` | `issues` | Provider event name (for example `X-GitHub-Event` / `X-Gitea-Event`, or normalized GitLab event). |
+| `HOOKD_ACTION` | `opened` | Payload `action` (or GitLab `object_attributes.action`), or empty. |
+| `HOOKD_DELIVERY` | `72d3162e-...` | Provider delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`, GitLab UUID, ...), or empty. |
+| `HOOKD_REPOSITORY` | `octocat/hello-world` | Extracted repository (`repository.full_name` on GitHub/Gitea, `project.path_with_namespace` on GitLab), or empty. |
+| `HOOKD_SENDER` | `octocat` | Extracted sender (`sender.login` on GitHub/Gitea, `user.username` or `user_username` on GitLab), or empty. |
 | `HOOKD_REF` | `refs/heads/main` | Top-level `ref` from the payload (push events), or empty. |
 | `HOOKD_PAYLOAD_PATH` | `/tmp/hookd-1234-1735392000000.json` | Temporary file with the raw JSON body; removed after all matching commands finish. |
 
@@ -648,7 +656,7 @@ Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
 
 ### `serve` options
 
-`--host HOST`, `--port PORT`, `--path PATH`, `--secret SECRET`, `--secret-env VAR`.
+`--host HOST`, `--port PORT`, `--path PATH`, `--provider NAME`, `--secret SECRET`, `--secret-env VAR`.
 
 Startup logs list every loaded command with its repository scope and event patterns, and log
 any pending accepted deliveries found from a previous run with their strategy decisions. Each
@@ -804,8 +812,8 @@ GitHub redeliveries and manual retries do not run the same delivery's commands t
 | --- | --- |
 | Valid `POST` on `server.path` | `202` with JSON summary: `ok`, `accepted: true`, `event`, `delivery`, `duplicate: false`. Commands execute asynchronously afterward. |
 | Repeated `X-GitHub-Delivery` id | `200` with `ok: true`, `accepted: false`, `duplicate: true`, and no commands queued. |
-| Missing `X-GitHub-Event` | `400` with a JSON error. |
-| Invalid or missing `X-Hub-Signature-256` when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
+| Missing provider event header (e.g. `X-GitHub-Event`, `X-Gitea-Event`, `X-Gitlab-Event`) | `400` with a JSON error. |
+| Invalid or missing provider signature/token when a secret is set | `401` with a JSON error. The body is not parsed and no command runs. |
 | Non-`POST` on `server.path` | `405` with `Allow: POST`. |
 | Any other path | `404`. |
 | Body over `max_body_bytes` | `413` from the HTTP layer. |
@@ -899,7 +907,9 @@ tracing without stopping the server.
 - `shells.blood` — `ShellKind` (`sh`, `cmd`, `ps`), Windows Git Bash/PowerShell discovery, and shell command construction.
 - `diagnostics.blood` — diagnostic struct, rendering, error code suggestions and typo matching.
 - `yaml_source.blood` — maps YAML nodes to source line/column and key-path traces.
-- `webhook.blood` — signature verification, payload extraction, environment snapshot helpers,
+- `provider.blood` — provider abstraction for GitHub, Gitea, GitLab, and generic HMAC webhooks:
+  header names, signature/token verification, event normalization, and payload extraction.
+- `webhook.blood` — provider-compatible signature verification/payload wrappers, environment snapshot helpers,
   `Runner` service and shell layer, and temp payload file handling.
 - `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
   system `curl` program, keeping the HTTP/TLS client stack out of the executable.
@@ -911,7 +921,7 @@ tracing without stopping the server.
   recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` / `Disabled`
   layers).
 - `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
-  `webhook_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
+  `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
   `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood` — tests covering
   CLI parsing, config validation, diagnostics and source locations, matching, signatures,
   payload parsing, shell execution, telemetry environment settings, Quadlet naming/execution,
@@ -920,7 +930,10 @@ tracing without stopping the server.
 
 ## Notes and limits
 
-- Signature verification uses `X-Hub-Signature-256` only (legacy SHA-1 signatures are refused).
+- Signature verification is provider-specific: GitHub uses `X-Hub-Signature-256` only (legacy
+  SHA-1 signatures are refused), Gitea uses `X-Gitea-Signature` (bare hex) or its GitHub-compatible
+  header, GitLab uses `X-Gitlab-Token` or `webhook-signature`, and the generic provider accepts
+  common HMAC-SHA256 signature headers.
 - Execution is asynchronous: `serve` answers `202` after verification, dedup claim, and durable
   pending-spool insert; commands/Quadlets run in the background. `hookd test` remains
   synchronous.
