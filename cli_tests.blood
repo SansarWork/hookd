@@ -117,6 +117,20 @@ test "cli collects positionals and boolean flags" {
     assert init.positionals[0] == "custom.yaml"
     assert init.force
 
+    let init_short = parse_args(["init", "-f", "custom.yaml"])?
+    assert init_short.command == "init"
+    assert init_short.positionals.len() == 1
+    assert init_short.positionals[0] == "custom.yaml"
+    assert init_short.force
+    let force_use = arg_use_by_name(init_short, "--force") ?? ArgUse { name: "" }
+    assert force_use.position == 2u64
+    assert force_use.name == "--force"
+
+    let completion = parse_args(["completions", "zsh"])?
+    assert completion.command == "completions"
+    assert completion.positionals.len() == 1
+    assert completion.positionals[0] == "zsh"
+
     let help = parse_args(["--help"])?
     assert help.help
     assert help.command == ""
@@ -147,6 +161,7 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["--secret-env", " "]).contains("option '--secret-env' requires a non-empty variable name")
     assert cli_error(["deliveries", "--status", "bogus"]).contains("invalid --status 'bogus'")
     assert cli_error(["deliveries", "--status", " "]).contains("option '--status' requires a non-empty status")
+    assert cli_error(["init", "--template", "quadlet"]).contains("unknown option '--template'")
 }
 
 test "cli validates port numbers" {
@@ -155,4 +170,62 @@ test "cli validates port numbers" {
     assert cli_error(["serve", "--port", "http"]).contains("invalid --port value 'http'")
     assert cli_error(["serve", "--port", "-1"]).contains("invalid --port value '-1'")
     assert cli_error(["serve", "--port=abc"]).contains("invalid --port value 'abc'")
+}
+
+test "init config showcases full capabilities with commented optional entries" {
+    let cfg: Config = parse_config(EXAMPLE_CONFIG)?
+    assert cfg.server.host == "127.0.0.1"
+    assert cfg.server.port == 8787u16
+    assert cfg.server.secret_env == "GITHUB_WEBHOOK_SECRET"
+    assert !cfg.server.capture.enabled
+    assert cfg.server.capture.retention == "P2W"
+    assert cfg.repositories.len() == 1u64
+    assert cfg.repositories[0].commands.len() == 2u64
+    assert EXAMPLE_CONFIG.contains("# provider: auto")
+    assert EXAMPLE_CONFIG.contains("# metrics:")
+    assert EXAMPLE_CONFIG.contains("# workers:")
+    assert EXAMPLE_CONFIG.contains("# queue_depth:")
+    assert EXAMPLE_CONFIG.contains("# retry_after_secs:")
+    assert EXAMPLE_CONFIG.contains("# drain_secs:")
+    assert EXAMPLE_CONFIG.contains("# pending_strategy:")
+    assert EXAMPLE_CONFIG.contains("concurrency:")
+    assert EXAMPLE_CONFIG.contains("package.package_type: [container, docker]")
+    assert EXAMPLE_CONFIG.contains("cmd:")
+    assert EXAMPLE_CONFIG.contains("ps:")
+    assert EXAMPLE_CONFIG.contains("quadlet:")
+    assert EXAMPLE_CONFIG.contains("HOOKD_PAYLOAD_PATH")
+}
+
+test "cmd_init writes the full config and refuses overwrite without -f or --force" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.r#test.TempDir.with_prefix("hookd-init")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let target: str = std.r#test.TempDir.join(tmp, "hookd.yaml")?
+
+            let opts = parse_args(["init", target.clone()])?
+            assert cmd_init(opts) == 0u8
+            let written: str = std.sys.Fs.read_text(target)?
+            assert written == EXAMPLE_CONFIG
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("wrote $target")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.write_text(target.clone(), "stale: true\n")?
+            let again = parse_args(["init", target.clone()])?
+            assert cmd_init(again) == 1u8
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("already exists")
+            assert err.contains("HOOKD-IO003")
+            assert std.sys.Fs.read_text(target.clone())? == "stale: true\n"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let forced = parse_args(["init", "-f", target.clone()])?
+            assert cmd_init(forced) == 0u8
+            let replaced: str = std.sys.Fs.read_text(target)?
+            assert replaced == EXAMPLE_CONFIG
+        }
+    }
 }

@@ -5,6 +5,7 @@ const EXAMPLE_CONFIG: str = r#"# hookd.yaml - commands to run when GitHub webhoo
 # Point a GitHub repository or organization webhook at:
 #   http://<host>:<port><path>   (Content type: application/json)
 # Set the same secret in GitHub and in GITHUB_WEBHOOK_SECRET (or server.secret).
+# Send SIGHUP to reload this file without dropping the listener; invalid reloads keep the old config.
 # Test locally without GitHub:
 #   hookd test --event issues --repository octocat/hello-world --action opened --dry-run
 
@@ -386,8 +387,8 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
         }
         let exists: bool = std.sys.Fs.exists(target) ?? false
         if exists && !opts.force {
-            let message: str = "'$target' already exists (use --force to overwrite)"
-            let hint: str = "pass --force to overwrite it or choose another path"
+            let message: str = "'$target' already exists (use --force or -f to overwrite)"
+            let hint: str = "pass --force (or -f) to overwrite it or choose another path"
             let err: ConfigError = if positionals.len() == 1u64 {
                 cli_error_from_use(positionals[0].clone(), issue(ErrorCode.IoAlreadyExists, message, hint))
             } else {
@@ -415,6 +416,47 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
             1u8
+        },
+    }
+}
+
+/// Runs the `completions` subcommand: prints a completion script for bash, zsh or fish.
+pub fn cmd_completions(opts: Options) -> u8 needs { std.sys.Host } {
+    try {
+        reject_disallowed("completions", opts, ["positional"])?
+        let positionals: Vec<ArgUse> = positional_uses(opts)
+        if positionals.len() == 0u64 {
+            let err: ConfigError = cli_error_for_command(
+                opts,
+                "completions",
+                issue(ErrorCode.CliMissingRequired, "'completions' requires a shell name (bash, zsh or fish)", "pass bash, zsh or fish, for example 'hookd completions bash'"))
+            fail err
+        }
+        if positionals.len() > 1u64 {
+            let extra: ArgUse = positionals[1].clone()
+            fail cli_error_from_use(
+                extra,
+                issue(ErrorCode.CliPositional, "'completions' takes exactly one shell (got '${extra.value}')", "pass one of: bash, zsh, fish"))
+        }
+        let requested: ArgUse = positionals[0].clone()
+        let shell: str = match canonical_completion_shell(requested.value) {
+            .Some(name) => name,
+            .None => fail cli_error_from_use(
+                requested,
+                issue(ErrorCode.CliInvalidValue, "invalid completion shell '${requested.value}': expected bash, zsh or fish", "use one of: bash, zsh, fish")),
+        }
+        let script: str = match completion_script(shell) {
+            .Some(text) => text,
+            .None => fail cli_error_from_use(
+                requested,
+                issue(ErrorCode.CliInvalidValue, "no completion script for '$shell'", "use one of: bash, zsh, fish")),
+        }
+        say(script)
+        0u8
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            2u8
         },
     }
 }

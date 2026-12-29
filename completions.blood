@@ -1,0 +1,296 @@
+namespace hookd
+
+/// Shells supported by `hookd completions`.
+pub const COMPLETION_SHELLS: [str; 3] = ["bash", "zsh", "fish"]
+
+const BASH_COMPLETION: str = r#"# bash completion for hookd
+_hookd_complete() {
+    local cur prev word cmd i opts
+    local commands="serve test simulate trigger replay deliveries list check validate init completions completion help version"
+
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev=""
+    if [ "$COMP_CWORD" -gt 0 ]; then
+        prev="${COMP_WORDS[$((COMP_CWORD - 1))]}"
+    fi
+
+    cmd=""
+    i=1
+    while [ "$i" -lt "$COMP_CWORD" ]; do
+        word="${COMP_WORDS[$i]}"
+        case "$word" in
+            -c|--config|--host|--port|--path|--provider|--secret|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|--delivery|--status)
+                i=$((i + 2))
+                continue
+                ;;
+            -*)
+                ;;
+            *)
+                if [ -z "$cmd" ]; then
+                    cmd="$word"
+                fi
+                ;;
+        esac
+        i=$((i + 1))
+    done
+
+    case "$prev" in
+        -c|--config|-p|--payload)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        --provider)
+            COMPREPLY=( $(compgen -W "auto github gitea gitlab bitbucket generic" -- "$cur") )
+            return 0
+            ;;
+        --status)
+            COMPREPLY=( $(compgen -W "all pending running success failed skipped duplicate" -- "$cur") )
+            return 0
+            ;;
+        -e|--event)
+            COMPREPLY=( $(compgen -W "push issues pull_request release create delete package registry_package workflow_run check_run discussion ping" -- "$cur") )
+            return 0
+            ;;
+        -a|--action)
+            COMPREPLY=( $(compgen -W "opened closed published created edited deleted completed" -- "$cur") )
+            return 0
+            ;;
+        --host|--port|--path|--secret|--secret-env|-r|--repository|--delivery)
+            return 0
+            ;;
+    esac
+
+    if [ -z "$cmd" ]; then
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "-c --config -h --help -V --version" -- "$cur") )
+        else
+            COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        fi
+        return 0
+    fi
+
+    case "$cmd" in
+        serve)
+            opts="-c --config -h --help --host --port --path --provider --secret --secret-env"
+            ;;
+        test|simulate|trigger)
+            opts="-c --config -h --help -e --event -a --action -r --repository -p --payload --delivery --dry-run"
+            ;;
+        replay)
+            opts="-c --config -h --help --delivery --dry-run"
+            ;;
+        deliveries)
+            opts="-c --config -h --help --status"
+            ;;
+        list|check|validate)
+            opts="-c --config -h --help"
+            ;;
+        init)
+            opts="-c --config -h --help -f --force"
+            ;;
+        completions|completion)
+            opts="-h --help"
+            ;;
+        *)
+            opts="-h --help"
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+        return 0
+    fi
+
+    case "$cmd" in
+        init)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            ;;
+        completions|completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            ;;
+    esac
+    return 0
+}
+complete -F _hookd_complete hookd
+"#
+
+const ZSH_COMPLETION: str = r#"#compdef hookd
+
+_hookd() {
+  local line state
+  local -a commands
+  commands=(
+    'serve:Listen for provider webhooks and run matching commands'
+    'test:Simulate an event locally and run matching commands'
+    'simulate:Alias for test'
+    'trigger:Alias for test'
+    'replay:Replay a captured delivery from the delivery log'
+    'deliveries:List captured deliveries, optionally filtered by status'
+    'list:List configured commands and their event patterns'
+    'check:Validate the configuration file'
+    'validate:Alias for check'
+    'init:Write a fully annotated example hookd.yaml'
+    'completions:Print a shell completion script'
+    'completion:Alias for completions'
+    'help:Show help'
+    'version:Print the version'
+  )
+
+  _arguments -C \
+    '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+    '(-h --help)'{-h,--help}'[Show help]' \
+    '(-V --version)'{-V,--version}'[Print the version]' \
+    '1:command:->command' \
+    '*::arg:->args'
+
+  case "$state" in
+    command)
+      _describe 'command' commands
+      ;;
+    args)
+      case "$line[1]" in
+        serve)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '--host[Bind address]:host:' \
+            '--port[Bind port]:port:' \
+            '--path[Webhook route path]:path:' \
+            '--provider[Webhook provider]:provider:(auto github gitea gitlab bitbucket generic)' \
+            '--secret[Webhook secret]:secret:' \
+            '--secret-env[Secret environment variable]:variable:'
+          ;;
+        test|simulate|trigger)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '(-e --event)'{-e,--event}'[Event name or event.action]:event:(push issues pull_request release create delete package registry_package workflow_run check_run discussion ping)' \
+            '(-a --action)'{-a,--action}'[Event action override]:action:(opened closed published created edited deleted completed)' \
+            '(-r --repository)'{-r,--repository}'[Repository scope]:repository:' \
+            '(-p --payload)'{-p,--payload}'[JSON payload file or - for stdin]:payload file:_files' \
+            '--delivery[Delivery id]:delivery id:' \
+            '--dry-run[Show matching commands without running them]'
+          ;;
+        replay)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '--delivery[Captured provider delivery id or numeric capture id]:delivery id:' \
+            '--dry-run[Show matching commands without running them]'
+          ;;
+        deliveries)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '--status[Filter by delivery status]:status:(all pending running success failed skipped duplicate)'
+          ;;
+        list|check|validate)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+            '(-h --help)'{-h,--help}'[Show help]'
+          ;;
+        init)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '(-f --force)'{-f,--force}'[Overwrite an existing file]' \
+            '1:path:_files'
+          ;;
+        completions|completion)
+          _arguments \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '1:shell:(bash zsh fish)'
+          ;;
+        help|version)
+          _arguments \
+            '(-h --help)'{-h,--help}'[Show help]'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+compdef _hookd hookd
+"#
+
+const FISH_COMPLETION: str = r#"# fish completion for hookd
+complete -c hookd -f
+
+complete -c hookd -n "__fish_use_subcommand" -a "serve" -d "Listen for provider webhooks and run matching commands"
+complete -c hookd -n "__fish_use_subcommand" -a "test" -d "Simulate an event locally and run matching commands"
+complete -c hookd -n "__fish_use_subcommand" -a "simulate" -d "Alias for test"
+complete -c hookd -n "__fish_use_subcommand" -a "trigger" -d "Alias for test"
+complete -c hookd -n "__fish_use_subcommand" -a "replay" -d "Replay a captured delivery from the delivery log"
+complete -c hookd -n "__fish_use_subcommand" -a "deliveries" -d "List captured deliveries"
+complete -c hookd -n "__fish_use_subcommand" -a "list" -d "List configured commands and event patterns"
+complete -c hookd -n "__fish_use_subcommand" -a "check" -d "Validate the configuration file"
+complete -c hookd -n "__fish_use_subcommand" -a "validate" -d "Alias for check"
+complete -c hookd -n "__fish_use_subcommand" -a "init" -d "Write a fully annotated example hookd.yaml"
+complete -c hookd -n "__fish_use_subcommand" -a "completions" -d "Print a shell completion script"
+complete -c hookd -n "__fish_use_subcommand" -a "completion" -d "Alias for completions"
+complete -c hookd -n "__fish_use_subcommand" -a "help" -d "Show help"
+complete -c hookd -n "__fish_use_subcommand" -a "version" -d "Print the version"
+
+complete -c hookd -s c -l config -r -F -d "Config file"
+complete -c hookd -s h -l help -d "Show help"
+complete -c hookd -s V -l version -d "Print the version"
+
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l host -r -d "Bind address"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l port -r -d "Bind port"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l path -r -d "Webhook route path"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l provider -x -a "auto github gitea gitlab bitbucket generic" -d "Webhook provider"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l secret -r -d "Webhook secret"
+complete -c hookd -n "__fish_seen_subcommand_from serve" -l secret-env -r -d "Secret environment variable"
+
+complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s e -l event -x -a "push issues pull_request release create delete package registry_package workflow_run check_run discussion ping" -d "Event name or event.action"
+complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s a -l action -x -a "opened closed published created edited deleted completed" -d "Event action override"
+complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s r -l repository -r -d "Repository scope"
+complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -s p -l payload -r -F -d "JSON payload file or - for stdin"
+complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -l delivery -r -d "Delivery id"
+complete -c hookd -n "__fish_seen_subcommand_from test simulate trigger" -l dry-run -d "Show matching commands without running them"
+
+complete -c hookd -n "__fish_seen_subcommand_from replay" -l delivery -r -d "Captured provider delivery id or numeric capture id"
+complete -c hookd -n "__fish_seen_subcommand_from replay" -l dry-run -d "Show matching commands without running them"
+
+complete -c hookd -n "__fish_seen_subcommand_from deliveries" -l status -x -a "all pending running success failed skipped duplicate" -d "Filter by delivery status"
+
+complete -c hookd -n "__fish_seen_subcommand_from init" -s f -l force -d "Overwrite an existing file"
+complete -c hookd -n "__fish_seen_subcommand_from init" -F
+
+complete -c hookd -n "__fish_seen_subcommand_from completions completion" -a "bash zsh fish" -d "Shell"
+"#
+
+/// Canonicalizes a completion shell name case-insensitively.
+pub fn canonical_completion_shell(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim()
+    let bytes: [u8] = trimmed
+    let lower: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            lower.push_byte(b + 32u8)
+        } else {
+            lower.push_byte(b)
+        }
+    }
+    let name: str = try {
+        lower.to_str()?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    match name {
+        "bash" => Option.Some("bash"),
+        "zsh" => Option.Some("zsh"),
+        "fish" => Option.Some("fish"),
+        _ => Option.None,
+    }
+}
+
+/// Completion script for a canonical shell name (`bash`, `zsh` or `fish`).
+pub fn completion_script(shell: str) -> Option<str> {
+    match shell {
+        "bash" => Option.Some(BASH_COMPLETION.clone()),
+        "zsh" => Option.Some(ZSH_COMPLETION.clone()),
+        "fish" => Option.Some(FISH_COMPLETION.clone()),
+        _ => Option.None,
+    }
+}

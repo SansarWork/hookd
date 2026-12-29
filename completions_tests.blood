@@ -1,0 +1,76 @@
+namespace hookd
+
+test "completion shell names canonicalize case-insensitively" {
+    assert canonical_completion_shell("bash") == Option.Some("bash")
+    assert canonical_completion_shell(" ZSH ") == Option.Some("zsh")
+    assert canonical_completion_shell("Fish") == Option.Some("fish")
+    assert canonical_completion_shell("powershell") is .None
+    assert canonical_completion_shell("") is .None
+    assert completion_script("bash") is .Some(_)
+    assert completion_script("zsh") is .Some(_)
+    assert completion_script("fish") is .Some(_)
+    assert completion_script("bogus") is .None
+}
+
+test "completion scripts mention commands, options and shells" {
+    for shell in COMPLETION_SHELLS {
+        let script: str = completion_script(shell) ?? ""
+        assert script.len() > 200u64
+        assert script.contains("hookd")
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions", "help", "version"] {
+            assert script.contains(command)
+        }
+        assert script.contains("force")
+        assert !script.contains("--template")
+        assert !script.contains("list-templates")
+        assert script.contains("bash")
+        assert script.contains("zsh")
+        assert script.contains("fish")
+    }
+}
+
+test "cmd_completions prints scripts and validates the shell argument" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let bash_opts = parse_args(["completions", "bash"])?
+            assert cmd_completions(bash_opts) == 0u8
+            let bash_script: str = std.sys.Stdio.Capture.stdout_text()?
+            assert bash_script.starts_with("# bash completion for hookd")
+            assert bash_script.contains("complete -F _hookd_complete hookd")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let alias_opts = parse_args(["completion", "FISH"])?
+            assert cmd_completions(alias_opts) == 0u8
+            let fish_script: str = std.sys.Stdio.Capture.stdout_text()?
+            assert fish_script.starts_with("# fish completion for hookd")
+            assert fish_script.contains("complete -c hookd")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let missing_opts = parse_args(["completions"])?
+            assert cmd_completions(missing_opts) == 2u8
+            let missing_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert missing_err.contains("requires a shell name")
+            assert missing_err.contains("HOOKD-CLI009")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let invalid_opts = parse_args(["completions", "powershell"])?
+            assert cmd_completions(invalid_opts) == 2u8
+            let invalid_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert invalid_err.contains("invalid completion shell 'powershell'")
+            assert invalid_err.contains("HOOKD-CLI003")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let extra_opts = parse_args(["completions", "bash", "zsh"])?
+            assert cmd_completions(extra_opts) == 2u8
+            let extra_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert extra_err.contains("takes exactly one shell")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let rejected_opts = parse_args(["completions", "--force", "bash"])?
+            assert cmd_completions(rejected_opts) == 2u8
+            let rejected_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert rejected_err.contains("does not accept --force")
+        }
+    }
+}

@@ -44,7 +44,7 @@ server:
 #   HOOKD_EVENT          e.g. issues.opened (or push when there is no action)
 #   HOOKD_EVENT_NAME     e.g. issues
 #   HOOKD_ACTION         e.g. opened (empty for push)
-#   HOOKD_DELIVERY       X-GitHub-Delivery id
+#   HOOKD_DELIVERY       delivery id (X-GitHub-Delivery, X-Gitea-Delivery, ...)
 #   HOOKD_REPOSITORY     e.g. octocat/hello-world
 #   HOOKD_SENDER         e.g. octocat
 #   HOOKD_REF            e.g. refs/heads/main (push events)

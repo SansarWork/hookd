@@ -8,9 +8,9 @@ const OPTION_CANDIDATES: [str; 17] = [
     "--dry-run", "--force", "--help", "--version",
 ]
 
-const COMMAND_CANDIDATES: [str; 12] = [
+const COMMAND_CANDIDATES: [str; 14] = [
     "serve", "test", "simulate", "trigger", "list", "deliveries", "replay",
-    "check", "validate", "init", "help", "version",
+    "check", "validate", "init", "completions", "completion", "help", "version",
 ]
 
 const HELP_BODY: str = r#" - run commands when GitHub webhook events arrive
@@ -25,7 +25,8 @@ COMMANDS:
   deliveries List captured real deliveries (optionally filtered by status)
   list       List configured commands and their event patterns
   check      Validate the configuration file
-  init       Write an example hookd.yaml
+  init       Write an annotated example hookd.yaml
+  completions Print shell completion script for bash, zsh or fish
   help       Show this help
   version    Print the version
 
@@ -66,7 +67,18 @@ CAPTURE AND REPLAY:
   server.capture.retention (ISO 8601 duration, default P2W = two weeks).
 
 INIT OPTIONS:
-  --force               Overwrite an existing config file
+  -f, --force           Overwrite an existing config file
+
+  init writes a fully annotated hookd.yaml showcasing server settings,
+  shell commands, payload filters, concurrency, and Quadlet deployment.
+  Optional entries are included as comments to uncomment and edit.
+
+COMPLETIONS:
+  hookd completions <shell>   Print a completion script for bash, zsh or fish
+  (alias: hookd completion <shell>). Load it with:
+    source <(hookd completions bash)
+    source <(hookd completions zsh)
+    hookd completions fish | source
 
 CONFIGURATION:
   hookd.yaml has `server:` plus one top-level key per repository, named by
@@ -161,11 +173,13 @@ DIAGNOSTICS:
 
 EXAMPLES:
   hookd init
+  hookd init -f
   hookd check
   hookd list
   hookd test --event issues.opened --repository octocat/hello-world --dry-run
   hookd test --event issues.opened --payload issue.json --dry-run
   hookd serve --port 8787 --secret-env GITHUB_WEBHOOK_SECRET
+  hookd completions bash
 "#
 
 /// One occurrence on the command line, recorded so later validation can point at it.
@@ -418,7 +432,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--dry-run", position })
                 1u64
             },
-            "--force" => {
+            "-f" | "--force" => {
                 opts.force = true
                 opts.arg_uses.push(ArgUse { name: "--force", position })
                 1u64
@@ -563,7 +577,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                             .None => "valid options: ${candidate_list(OPTION_CANDIDATES)}; run 'hookd --help' for usage",
                         }
                     } else {
-                        "run 'hookd --help' for usage; short options are -c, -h, -V, -e, -a, -r and -p"
+                        "run 'hookd --help' for usage; short options are -c, -f, -h, -V, -e, -a, -r and -p"
                     }
                     fail cli_error_at(position,  arg, issue(ErrorCode.CliUnknownOption, "unknown option '$arg' (try 'hookd --help')", hint))
                 }
@@ -620,6 +634,7 @@ pub fn run_cli(args: Vec<str>, default_user_mode: bool) -> u8 needs { std.sys.Ho
         "list" => cmd_list(opts, default_user_mode),
         "check" | "validate" => cmd_check(opts, default_user_mode),
         "init" => cmd_init(opts),
+        "completions" | "completion" => cmd_completions(opts),
         other => {
             let err: ConfigError = match arg_use_by_name(opts, "command") {
                 .Some(use) => cli_error_from_use(

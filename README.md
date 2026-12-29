@@ -36,6 +36,8 @@ you configure for one or many events.
 - Passes event metadata to commands through `HOOKD_*` environment variables and writes the
   raw JSON payload to a temporary file named by `HOOKD_PAYLOAD_PATH`.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
+- Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
+  optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
 - Configured with YAML in `hookd.yaml` (or `hookd.yml`).
 - Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
 - Checks environment-specific config up front: Quadlet requires Linux with a healthy systemd manager, and
@@ -65,7 +67,7 @@ The package depends on `http`, `yaml`, `otel`, and `bsqlite` (see `package.blood
 
 ```sh
 ./hookd init
-# edit hookd.yaml: set your repositories, commands and server options
+# edit hookd.yaml: uncomment and set your repositories, commands and server options
 export GITHUB_WEBHOOK_SECRET="the-same-secret-you-enter-in-github"
 ./hookd check
 ./hookd list
@@ -681,7 +683,8 @@ hookd <command> [options]
 | `replay` | Replays a captured delivery synchronously from the delivery log (`--delivery ID`); it does not claim dedup or require a valid signature. |
 | `list` | Validates the config and host environment, then prints the server settings, delivery log path, secret source (never the secret itself), and repository sections with their commands. |
 | `check` (alias: `validate`) | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
-| `init [PATH]` | Writes the starter config (default `hookd.yaml`); `--force` overwrites. |
+| `init [PATH]` | Writes a fully annotated example config (default `hookd.yaml`) showcasing all capabilities with optional entries commented out; `-f`/`--force` overwrites. |
+| `completions <shell>` (alias: `completion`) | Prints a completion script for `bash`, `zsh`, or `fish`. |
 | `help`, `version` | Print help or the version. |
 
 Global options: `-c, --config PATH`, `-h, --help`, `-V, --version`.
@@ -750,6 +753,42 @@ Then inspect and replay:
   failed, and `2` for usage/config/lookup errors. Replay does not alter the capture's recorded
   status.
 
+### `init`
+
+`hookd init [PATH]` writes `hookd.yaml` (or the path given by `--config`/the positional argument)
+with a working starter config and a survey of hookd's full feature set: server tuning and
+metrics, capture/replay, shell commands (`sh`, `cmd`, `ps`), payload `when` filters, multi-event
+mappings, concurrency and pending strategies, container package filtering, and inline/file
+Podman/Systemd Quadlet deployment. Optional server and command entries are included as comments
+to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` is given.
+
+```sh
+./hookd init
+./hookd init deploy.yaml
+./hookd init -f
+```
+
+### Shell completions
+
+`hookd completions <shell>` (alias `hookd completion`) prints a completion script to standard
+output for `bash`, `zsh`, or `fish`. It completes subcommands, options, file paths, provider and
+status values, and event names.
+
+```sh
+# bash: current shell or install for future shells
+source <(./hookd completions bash)
+./hookd completions bash > ~/.local/share/bash-completion/completions/hookd
+
+# zsh: add to a directory on $fpath, then restart zsh
+./hookd completions zsh > "${fpath[1]}/_hookd"
+
+# fish
+./hookd completions fish | source
+./hookd completions fish > ~/.config/fish/completions/hookd.fish
+```
+
+An invalid or missing shell argument prints a `HOOKD-CLI*` diagnostic and exits non-zero.
+
 ## Diagnostics and error codes
 
 Config and command-line validation errors are printed to standard error in a consistent
@@ -811,13 +850,13 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | --- | --- |
 | `HOOKD-CLI001` | Option requires a value (for example `--port` at the end of the command line). |
 | `HOOKD-CLI002` | Option requires a non-empty value. |
-| `HOOKD-CLI003` | Invalid option value: port number, host, route path, concrete event, action or repository name. |
+| `HOOKD-CLI003` | Invalid option value: port number, host, route path, concrete event, action, repository name, or completion shell. |
 | `HOOKD-CLI004` | Unknown option; the hint suggests the nearest valid option when close enough. |
 | `HOOKD-CLI005` | Unknown command; suggests a close command name when applicable. |
 | `HOOKD-CLI006` | Option is not accepted by the selected subcommand; the hint lists valid options for it. |
 | `HOOKD-CLI007` | Positional argument error: extra path or positional argument given where none is accepted. |
 | `HOOKD-CLI008` | Conflicting options, such as `--secret` together with `--secret-env`. |
-| `HOOKD-CLI009` | Missing required option, such as `--event` for `hookd test`. |
+| `HOOKD-CLI009` | Missing required option or argument, such as `--event` for `hookd test` or a shell name for `hookd completions`. |
 | `HOOKD-CLI010` | Unexpected empty command-line argument. |
 
 ## Delivery deduplication
@@ -871,8 +910,8 @@ Capture status moves through `pending`, `running`, and a terminal state:
 
 - Captured rows older than `server.capture.retention` (an ISO 8601 duration, default `P2W` =
   two weeks) are deleted from the database at startup and on each accepted delivery. Years and
-  months use fixed 365-day and 30-day lengths; fractional units are not accepted. The `init`
-  template emits `capture: { enabled: false, retention: P2W }`.
+  months use fixed 365-day and 30-day lengths; fractional units are not accepted. The config
+  generated by `hookd init` emits `capture: { enabled: false, retention: P2W }`.
 - `hookd deliveries [--status STATUS]` lists captures newest first; filter by `pending`,
   `running`, `success`, `failed`, `skipped`, `duplicate`, or `all` (default).
 - `hookd replay --delivery ID [--dry-run]` loads a capture by provider delivery id (preferring
@@ -1080,7 +1119,8 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 - `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
-- `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, and `init` subcommand implementations.
+- `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, `init`, and `completions` subcommand implementations, including the annotated `init` config.
+- `completions.blood` — bash, zsh, and fish completion script generation (`hookd completions`).
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.
 - `environment.blood` — OS/shell/systemd capability detection and environment-specific validation.
@@ -1104,15 +1144,16 @@ traces (and renders them as Prometheus text at `GET /metrics`):
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*`, per-delivery trace sessions, span
   and metric recording, OTLP flushing, and the shareable `Telemetry` service (`FromSettings` /
   `Disabled` layers).
-- `cli_tests.blood`, `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
+- `cli_tests.blood`, `completions_tests.blood`,
+  `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
   `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood`,
-  `capture_tests.blood` — tests covering CLI parsing, config validation, diagnostics and source
-  locations, matching, signatures, payload parsing, shell execution, telemetry environment
-  settings, Quadlet naming/execution, delivery deduplication, background execution, pending
-  recovery strategies, capture storage/retention/status tracking, replay, concurrency groups,
-  graceful shutdown tracking/signals, config hot reload, and the HTTP handler through in-memory
-  calls.
+  `capture_tests.blood` — tests covering CLI parsing, `init` output, bash/zsh/fish completion
+  scripts, config validation, diagnostics and source locations, matching, signatures, payload
+  parsing, shell execution, telemetry environment settings, Quadlet naming/execution, delivery
+  deduplication, background execution, pending recovery strategies, capture
+  storage/retention/status tracking, replay, concurrency groups, graceful shutdown
+  tracking/signals, config hot reload, and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 
