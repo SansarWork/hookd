@@ -69,6 +69,34 @@ release build time substantially. `make build` runs the same command.
 The package depends on `http`, `yaml`, `otel`, `otel.http`, and `bsqlite` (see `package.blood`
 and `package.lock`).
 
+## Releases
+
+Pushes to `main` run `blood check`, `blood test`, and a Linux x64 build, then publish a GitHub
+release tagged `v<version>` from `package.blood` unless that release already exists. Release assets
+use fixed `<prefix>-<platform>-<cpu>[-<libc>][.exe]` names:
+
+| Asset | Platform | CPU |
+|---|---|---|
+| `hookd-linux-x64` | Linux (glibc) | x86_64 |
+| `hookd-linux-x64-musl` | Linux (musl, static) | x86_64 |
+| `hookd-linux-arm64` | Linux (glibc) | arm64 |
+| `hookd-linux-arm64-musl` | Linux (musl, static) | arm64 |
+| `hookd-macos-arm64` | macOS 15+ | arm64 (Apple silicon) |
+| `hookd-windows-x64.exe` | Windows | x86_64 |
+| `hookd-windows-arm64.exe` | Windows | arm64 |
+
+Download an asset from
+`https://github.com/<owner>/<repo>/releases/latest/download/<asset>`. Every asset has a matching
+`<asset>.sha256` file, and `SHA256SUMS.txt` lists all asset hashes.
+
+There is no prebuilt `hookd-macos-x64` asset: GitHub no longer provides Intel macOS runners, and
+Apple has discontinued Intel Macs. To build one yourself on an Apple Silicon Mac with macOS 15+,
+Xcode Command Line Tools, and Blood 0.0.26 installed, clone the repository and cross-compile:
+
+```sh
+blood build hookd.main --target macos-x64 --release --opt z --strip-blame -o hookd-macos-x64
+```
+
 ## Quick start
 
 ```sh
