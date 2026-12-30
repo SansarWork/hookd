@@ -88,6 +88,7 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
     let cmd: std.sys.Command = std.sys.command("curl")
     std.sys.arg(mut cmd, "--silent")
     std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--http1.1")
     std.sys.arg(mut cmd, "--include")
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=http,https")

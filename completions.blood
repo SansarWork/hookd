@@ -6,7 +6,7 @@ pub const COMPLETION_SHELLS: [str; 3] = ["bash", "zsh", "fish"]
 const BASH_COMPLETION: str = r#"# bash completion for hookd
 _hookd_complete() {
     local cur prev word cmd i opts
-    local commands="serve test replay deliveries list check init completions"
+    local commands="serve test replay deliveries list check init completions upgrade"
 
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev=""
@@ -92,7 +92,7 @@ _hookd_complete() {
         init)
             opts="-c --config -h --help -f --force"
             ;;
-        completions)
+        completions|upgrade)
             opts="-h --help"
             ;;
         *)
@@ -132,6 +132,7 @@ _hookd() {
     'check:Validate the configuration file'
     'init:Write a fully annotated example hookd.yaml'
     'completions:Print a shell completion script'
+    'upgrade:Upgrade hookd in place to the latest GitHub release'
   )
 
   _arguments -C \
@@ -200,6 +201,10 @@ _hookd() {
             '(-h --help)'{-h,--help}'[Show help]' \
             '1:shell:(bash zsh fish)'
           ;;
+        upgrade)
+          _arguments \
+            '(-h --help)'{-h,--help}'[Show help]'
+          ;;
       esac
       ;;
   esac
@@ -219,6 +224,7 @@ complete -c hookd -n "__fish_use_subcommand" -a "list" -d "List configured comma
 complete -c hookd -n "__fish_use_subcommand" -a "check" -d "Validate the configuration file"
 complete -c hookd -n "__fish_use_subcommand" -a "init" -d "Write a fully annotated example hookd.yaml"
 complete -c hookd -n "__fish_use_subcommand" -a "completions" -d "Print a shell completion script"
+complete -c hookd -n "__fish_use_subcommand" -a "upgrade" -d "Upgrade hookd in place to the latest GitHub release"
 
 complete -c hookd -s c -l config -r -F -d "Config file"
 complete -c hookd -s h -l help -d "Show help"

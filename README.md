@@ -41,6 +41,9 @@ you configure for one or many events.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
   optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
+- Upgrades itself in place with `hookd upgrade`: compares the running executable's SHA-256 with
+  the latest GitHub release asset, verifies downloads, and atomically replaces the real
+  executable path while preserving symlinks and executable permissions.
 - Configured with YAML in `./hookd.yaml`, `$HOME/.config/hookd.yaml`, or `/etc/hookd/hookd.yaml`
   (or an explicit `--config`/`$HOOKD_CONFIG` path).
 - Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
@@ -734,6 +737,7 @@ hookd <command> [options]
 | `check` | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
 | `init [PATH]` | Writes a fully annotated example config (default `hookd.yaml`) showcasing all capabilities with optional entries commented out; `-f`/`--force` overwrites. |
 | `completions <shell>` | Prints a completion script for `bash`, `zsh`, or `fish`. |
+| `upgrade` | Downloads the latest GitHub release asset for the current platform, verifies its SHA-256 checksum, and atomically replaces the running executable's real path. |
 
 Global options: `-c, --config PATH`, `-h, --help`, `-v, --version`.
 
@@ -850,6 +854,29 @@ to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` 
 ./hookd init -f
 ```
 
+### `upgrade`
+
+`hookd upgrade` updates the running executable in place from the public
+`https://github.com/SansarWork/hookd` GitHub release:
+
+```sh
+./hookd upgrade
+```
+
+- Selects the release asset for the current platform: `hookd-linux-x64` or
+  `hookd-linux-x64-musl` (glibc vs static musl is detected from the executable's ELF
+  interpreter), `hookd-linux-arm64` / `hookd-linux-arm64-musl`, `hookd-macos-arm64`,
+  `hookd-windows-x64.exe`, or `hookd-windows-arm64.exe`.
+- Downloads `<asset>.sha256` from the latest release and compares it with the SHA-256 of the
+  running executable's resolved real path. If they match, it prints that hookd is already up to
+  date and exits `0` without downloading the binary. Downloads use hookd's existing
+  `http.Client` transport (the system `curl` program, as OTLP export does).
+- Otherwise downloads the latest asset, verifies its SHA-256 matches the published checksum,
+  and atomically replaces the real executable path. Symbolic links to hookd are preserved (the
+  link's target is replaced, not the link itself), and the existing executable permission bits
+  are retained. A failed download or checksum mismatch leaves the current executable untouched.
+- No arguments are accepted. Failures print a `HOOKD-UPG*` diagnostic and exit non-zero.
+
 ### Shell completions
 
 `hookd completions <shell>` prints a completion script to standard output for `bash`, `zsh`, or
@@ -939,6 +966,15 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | `HOOKD-CLI008` | Conflicting options, such as `--secret` together with `--secret-env`. |
 | `HOOKD-CLI009` | Missing required option or argument, such as `--event` for `hookd test` or a shell name for `hookd completions`. |
 | `HOOKD-CLI010` | Unexpected empty command-line argument. |
+
+#### Upgrade
+
+| Code | Meaning |
+| --- | --- |
+| `HOOKD-UPG001` | No hookd release asset is available for the current OS/CPU platform. |
+| `HOOKD-UPG002` | Cannot download the latest release checksum or asset from GitHub, or the response failed. |
+| `HOOKD-UPG003` | The release checksum file is malformed or the downloaded asset failed SHA-256 verification. |
+| `HOOKD-UPG004` | Cannot locate, read, or atomically replace the running executable. |
 
 ## Delivery deduplication
 
@@ -1226,7 +1262,8 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
 - `concurrency.blood` — named concurrency-group locks (`ConcurrencyGate` service) and group collection.
 - `cli.blood` — `Options` (with field defaults), argument parsing, help text, and command
   dispatch.
-- `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, `init`, and `completions` subcommand implementations, including the annotated `init` config.
+- `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, `init`, `completions`, and `upgrade` subcommand implementations, including the annotated `init` config.
+- `upgrade.blood` — self-update asset selection, release SHA-256 verification, and atomic real-path executable replacement.
 - `completions.blood` — bash, zsh, and fish completion script generation (`hookd completions`).
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.
@@ -1243,8 +1280,8 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   `Runner` service and shell layer, and temp payload file handling.
 - `logs.blood` — text/JSON log format selection, structured delivery/command-result/server records,
   and JSON-safe diagnostic emission.
-- `curl_client.blood` — the `http.Client` transport for OpenTelemetry export backed by the
-  system `curl` program, keeping the HTTP/TLS client stack out of the executable.
+- `curl_client.blood` — the `http.Client` transport for OpenTelemetry export and self-upgrade
+  backed by the system `curl` program, keeping the HTTP/TLS client stack out of the executable.
 - `quadlet.blood` — Quadlet naming, target directory resolution, `systemctl` invocation, and
   writing/starting/restarting generated units.
 - `server.blood` — webhook acceptance handler (`202`), configurable loopback-safe health and
@@ -1253,17 +1290,17 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*` via `otel.http.Config.from_env`,
   per-delivery trace sessions, span and metric recording, OTLP flushing, and the shareable
   `Telemetry` service (`FromSettings` / `Disabled` layers).
-- `cli_tests.blood`, `completions_tests.blood`,
+- `cli_tests.blood`, `completions_tests.blood`, `upgrade_tests.blood`,
   `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
   `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood`,
   `capture_tests.blood`, `logs_tests.blood` — tests covering CLI parsing, `init` output, bash/zsh/fish completion
-  scripts, config validation, diagnostics and source locations, matching, signatures, payload
-  parsing, shell execution, telemetry environment settings, Quadlet naming/execution, delivery
-  deduplication, background execution, pending recovery strategies, capture
-  storage/retention/status tracking, replay, concurrency groups, graceful shutdown
-  tracking/signals, config hot reload, structured JSON logs, and the HTTP handler through
-  in-memory calls.
+  scripts, self-upgrade platform selection/checksum verification/symlink-safe replacement, config validation,
+  diagnostics and source locations, matching, signatures, payload parsing, shell execution,
+  telemetry environment settings, Quadlet naming/execution, delivery deduplication, background
+  execution, pending recovery strategies, capture storage/retention/status tracking, replay,
+  concurrency groups, graceful shutdown tracking/signals, config hot reload, structured JSON
+  logs, and the HTTP handler through in-memory calls.
 
 ## Notes and limits
 

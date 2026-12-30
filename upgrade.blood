@@ -1,0 +1,267 @@
+namespace hookd
+
+/// Public GitHub repository whose latest release provides hookd builds.
+pub const UPGRADE_REPOSITORY: str = "SansarWork/hookd"
+/// Base URL for assets attached to the latest GitHub release.
+pub const UPGRADE_RELEASE_BASE: str = "https://github.com/SansarWork/hookd/releases/latest/download"
+
+const UPGRADE_CHECKSUM_MAX_BYTES: u64 = 65_536u64
+const UPGRADE_ASSET_MAX_BYTES: u64 = 268_435_456u64
+const UPGRADE_MAX_REDIRECTS: u32 = 10u32
+
+/// Result of comparing the running executable with the latest release asset.
+@derive(std.Eq, std.Show)
+pub enum UpgradeOutcome {
+    UpToDate { checksum: str }
+    Updated { path: str, checksum: str }
+}
+
+/// Maps a platform to its release asset name. Linux release builds are static musl binaries
+/// or dynamically linked glibc binaries; `linux_musl` selects between those two flavors.
+pub fn upgrade_asset_name(os: std.os.Os, arch: std.os.CpuArch, linux_musl: bool) -> Option<str> {
+    match os {
+        .Linux => match arch {
+            .X86_64 => if linux_musl {
+                Option.Some("hookd-linux-x64-musl")
+            } else {
+                Option.Some("hookd-linux-x64")
+            },
+            .Aarch64 => if linux_musl {
+                Option.Some("hookd-linux-arm64-musl")
+            } else {
+                Option.Some("hookd-linux-arm64")
+            },
+        },
+        .MacOs => match arch {
+            .Aarch64 => Option.Some("hookd-macos-arm64"),
+            .X86_64 => Option.None,
+        },
+        .Windows => match arch {
+            .X86_64 => Option.Some("hookd-windows-x64.exe"),
+            .Aarch64 => Option.Some("hookd-windows-arm64.exe"),
+        },
+        .Wasm => Option.None,
+    }
+}
+
+/// Parses the first token of a `sha256sum`-style checksum file as a canonical lowercase hex
+/// SHA-256 digest. Accepts one or more trailing whitespace-separated columns (file names).
+pub fn parse_sha256_checksum(text: str) -> Option<str> {
+    let trimmed: str = text.trim()
+    if trimmed.len() < 64u64 {
+        return Option.None
+    }
+    let bytes: [u8] = trimmed
+    for i in 0u64..64u64 {
+        match std.enc.hex_nibble(bytes[i]) {
+            .Some(_) => {},
+            .None => return Option.None,
+        }
+    }
+    if bytes.len() > 64u64 {
+        let sep: u8 = bytes[64u64]
+        if sep != ' ' && sep != '\t' && sep != '\r' && sep != '\n' {
+            return Option.None
+        }
+    }
+    let token: str = trimmed[0u64..64u64].clone()
+    let decoded: Vec<u8> = try {
+        std.enc.hex_decode_vec(token)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some(std.enc.hex_str(decoded.view_of()))
+}
+
+/// Whether an ELF64 little-endian executable contains a `PT_INTERP` program header. Dynamic
+/// glibc builds have one; static musl release builds do not.
+pub fn elf_has_pt_interp(bytes: [u8]) -> bool {
+    if bytes.len() < 64u64 {
+        return false
+    }
+    if bytes[0] != 0x7Fu8 || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F' {
+        return false
+    }
+    if bytes[4] != 2u8 || bytes[5] != 1u8 {
+        return false
+    }
+    let phoff: u64 = std.bytes.load_u64_le(bytes, 32u64)
+    let phentsize: u64 = std.bytes.load_u16_le(bytes, 54u64).to_u64()
+    let phnum: u64 = std.bytes.load_u16_le(bytes, 56u64).to_u64()
+    if phentsize < 4u64 || phoff > bytes.len() {
+        return false
+    }
+    for i in 0u64..phnum {
+        let off: u64 = phoff.saturating_add(i.saturating_mul(phentsize))
+        if off.saturating_add(4u64) > bytes.len() {
+            break
+        }
+        if std.bytes.load_u32_le(bytes, off) == 3u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+priv fn arch_label(arch: std.os.CpuArch) -> str {
+    match arch {
+        .X86_64 => "x86_64",
+        .Aarch64 => "arm64",
+    }
+}
+
+priv fn upgrade_fetch(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { ConfigError } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000u64,
+            headers_ms: 60_000u64,
+            total_ms: 180_000u64,
+            idle_ms: 60_000u64,
+        })
+        .with_max_response_bytes(max_bytes)
+    let response: http.ClientResponse = try {
+        http.execute_with_redirects(req, http.RedirectConfig { max_redirects: UPGRADE_MAX_REDIRECTS })?
+    } catch {
+        err => fail cfg_error(
+            ErrorCode.UpgradeFetch,
+            "cannot download '$url': ${std.text.show(err)}",
+            "check network connectivity, then retry 'hookd upgrade'",
+        ),
+    }
+    if response.status != 200u16 {
+        fail cfg_error(
+            ErrorCode.UpgradeFetch,
+            "download '$url' failed with HTTP ${response.status}",
+            "check that the latest GitHub release publishes this asset, then retry 'hookd upgrade'",
+        )
+    }
+    response.body
+}
+
+priv fn resolve_upgrade_target(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        std.path.resolve(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail cfg_error(
+            ErrorCode.UpgradeInstall,
+            "cannot resolve the current executable '$path': ${std.sys.IoKind.message(kind)}: $p",
+            "check that the hookd executable still exists and is accessible",
+        ),
+    }
+}
+
+priv fn upgrade_with_asset(
+    target_path: str,
+    current_bytes: [u8],
+    asset: str,
+    release_base: str,
+) -> UpgradeOutcome needs { std.sys.Fs, http.Client } fails { ConfigError } {
+    let checksum_url: str = "$release_base/$asset.sha256"
+    let checksum_bytes: Vec<u8> = upgrade_fetch(checksum_url, UPGRADE_CHECKSUM_MAX_BYTES)?
+    let checksum_text: str = try {
+        std.bytes.to_str(checksum_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail cfg_error(
+            ErrorCode.UpgradeChecksum,
+            "release checksum file '$checksum_url' is not valid UTF-8",
+            "retry 'hookd upgrade' or check that the latest GitHub release has valid checksum files",
+        ),
+    }
+    let expected: str = match parse_sha256_checksum(checksum_text) {
+        .Some(hash) => hash,
+        .None => fail cfg_error(
+            ErrorCode.UpgradeChecksum,
+            "release checksum file '$checksum_url' does not contain a valid SHA-256 digest",
+            "retry 'hookd upgrade' or check that the latest GitHub release has valid checksum files",
+        ),
+    }
+    let current_hash: str = sha256_hex(current_bytes)
+    if current_hash == expected {
+        return UpgradeOutcome.UpToDate { checksum: expected }
+    }
+    let asset_url: str = "$release_base/$asset"
+    let downloaded: Vec<u8> = upgrade_fetch(asset_url, UPGRADE_ASSET_MAX_BYTES)?
+    if downloaded.len() == 0u64 {
+        fail cfg_error(
+            ErrorCode.UpgradeFetch,
+            "downloaded release asset '$asset' is empty",
+            "check that the latest GitHub release published a valid asset, then retry 'hookd upgrade'",
+        )
+    }
+    let downloaded_hash: str = sha256_hex(downloaded.view_of())
+    if downloaded_hash != expected {
+        fail cfg_error(
+            ErrorCode.UpgradeChecksum,
+            "checksum mismatch for downloaded '$asset': expected $expected, got $downloaded_hash",
+            "the download may be corrupted or the release checksum is stale; retry 'hookd upgrade'",
+        )
+    }
+    try {
+        std.sys.Fs.write(target_path, downloaded)?
+    } catch {
+        std.sys.IoError { kind, path } => fail cfg_error(
+            ErrorCode.UpgradeInstall,
+            "cannot replace '$target_path': ${std.sys.IoKind.message(kind)}: $path",
+            "check that '$target_path' is writable by the current user, then retry 'hookd upgrade'",
+        ),
+    }
+    UpgradeOutcome.Updated { path: target_path.clone(), checksum: expected }
+}
+
+/// Resolves `executable_path`, compares its SHA-256 checksum with the latest release asset for
+/// the supplied platform, and atomically replaces the real file only when it differs.
+pub fn upgrade_path(
+    executable_path: str,
+    os: std.os.Os,
+    arch: std.os.CpuArch,
+    release_base: str,
+) -> UpgradeOutcome needs { std.sys.Fs, http.Client } fails { ConfigError } {
+    let real_path: str = resolve_upgrade_target(executable_path)?
+    let current: Vec<u8> = try {
+        std.sys.Fs.read(real_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail cfg_error(
+            ErrorCode.UpgradeInstall,
+            "cannot read the current executable '$real_path': ${std.sys.IoKind.message(kind)}: $path",
+            "check that the hookd executable is readable by the current user",
+        ),
+    }
+    let linux_musl: bool = os is .Linux && !elf_has_pt_interp(current.view_of())
+    let asset: str = match upgrade_asset_name(os, arch, linux_musl) {
+        .Some(name) => name,
+        .None => fail cfg_error(
+            ErrorCode.UpgradeUnsupported,
+            "no hookd release asset is available for ${std.text.show(os)} ${arch_label(arch)}",
+            "install hookd manually from https://github.com/$UPGRADE_REPOSITORY/releases/latest",
+        ),
+    }
+    upgrade_with_asset(real_path, current.view_of(), asset, release_base)?
+}
+
+/// Upgrades the currently running hookd executable in place from the latest GitHub release.
+pub fn upgrade_current_executable() -> UpgradeOutcome needs { std.sys.Host, http.Client } fails { ConfigError } {
+    let self_path: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, path } => fail cfg_error(
+            ErrorCode.UpgradeInstall,
+            "cannot locate the running hookd executable: ${std.sys.IoKind.message(kind)}: $path",
+            "run 'hookd upgrade' from an installed hookd binary",
+        ),
+    }
+    let os: std.os.Os = std.os.target()
+    let arch: std.os.CpuArch = match std.os.host_arch_raw() {
+        .Some(a) => a,
+        .None => fail cfg_error(
+            ErrorCode.UpgradeUnsupported,
+            "cannot determine this host's CPU architecture for a hookd release download",
+            "install hookd manually from https://github.com/$UPGRADE_REPOSITORY/releases/latest",
+        ),
+    }
+    upgrade_path(self_path, os, arch, UPGRADE_RELEASE_BASE)?
+}

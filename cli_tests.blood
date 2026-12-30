@@ -191,6 +191,10 @@ test "cli collects positionals and boolean flags" {
     assert completion.positionals.len() == 1
     assert completion.positionals[0] == "zsh"
 
+    let upgrade = parse_args(["upgrade"])?
+    assert upgrade.command == "upgrade"
+    assert upgrade.positionals.len() == 0
+
     let help = parse_args(["--help"])?
     assert help.help
     assert help.command == ""
@@ -233,6 +237,7 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["deliveries", "--status", "bogus"]).contains("invalid --status 'bogus'")
     assert cli_error(["deliveries", "--status", " "]).contains("option '--status' requires a non-empty status")
     assert cli_error(["init", "--template", "quadlet"]).contains("unknown option '--template'")
+    assert cli_error(["upgrade", "--dag"]).contains("unknown option '--dag'")
 }
 
 test "cli validates port numbers" {
@@ -250,7 +255,7 @@ test "help prints a short command summary and per-command help" {
         let top: str = std.sys.Stdio.Capture.stdout_text()?
         assert top.contains("USAGE:")
         assert top.contains("COMMANDS:")
-        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions"] {
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions", "upgrade"] {
             assert top.contains(command)
         }
         assert top.contains("-h, --help")
@@ -259,7 +264,7 @@ test "help prints a short command summary and per-command help" {
         assert !top.contains("--dry-run")
         assert !top.contains("SERVE OPTIONS")
 
-        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions"] {
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions", "upgrade"] {
             std.sys.Stdio.Capture.clear_stdout()
             assert print_command_help(command)
             let page: str = std.sys.Stdio.Capture.stdout_text()?
@@ -321,6 +326,13 @@ test "help prints a short command summary and per-command help" {
         assert print_command_help("completions")
         let completions_page: str = std.sys.Stdio.Capture.stdout_text()?
         assert completions_page.contains("bash, zsh, fish")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert print_command_help("upgrade")
+        let upgrade_page: str = std.sys.Stdio.Capture.stdout_text()?
+        assert upgrade_page.contains("hookd upgrade")
+        assert upgrade_page.contains("SHA-256")
+        assert upgrade_page.contains("symbolic links")
 
         std.sys.Stdio.Capture.clear_stdout()
         assert !print_command_help("simulate")

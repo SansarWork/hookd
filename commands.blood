@@ -478,6 +478,37 @@ pub fn cmd_completions(opts: Options) -> u8 needs { std.sys.Host } {
     }
 }
 
+/// Runs the `upgrade` subcommand: atomically replace the real running executable with the
+/// latest GitHub release asset after verifying its SHA-256 checksum.
+pub fn cmd_upgrade(opts: Options) -> u8 needs { std.sys.Host, http.Client } {
+    try {
+        reject_disallowed("upgrade", opts, [])?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            return 2u8
+        },
+    }
+    let outcome: UpgradeOutcome = try {
+        upgrade_current_executable()?
+    } catch {
+        ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
+            say_diagnostic(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            return 1u8
+        },
+    }
+    match outcome {
+        .UpToDate { checksum } => {
+            say("hookd $VERSION is already up to date (sha256 $checksum)\n")
+            0u8
+        },
+        .Updated { path, checksum } => {
+            say("upgraded hookd at $path (sha256 $checksum)\n")
+            0u8
+        },
+    }
+}
+
 priv fn read_test_payload(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
     if path.len() == 0u64 {
         return ""

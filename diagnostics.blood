@@ -36,6 +36,10 @@ pub enum ErrorCode {
     CliConflict,
     CliMissingRequired,
     CliUnexpectedArgument,
+    UpgradeUnsupported,
+    UpgradeFetch,
+    UpgradeChecksum,
+    UpgradeInstall,
 }
 
 /// Stable `HOOKD-*` code string for an [[ErrorCode]].
@@ -74,6 +78,10 @@ pub fn ErrorCode.label(code: ErrorCode) -> str {
         .CliConflict => "HOOKD-CLI008",
         .CliMissingRequired => "HOOKD-CLI009",
         .CliUnexpectedArgument => "HOOKD-CLI010",
+        .UpgradeUnsupported => "HOOKD-UPG001",
+        .UpgradeFetch => "HOOKD-UPG002",
+        .UpgradeChecksum => "HOOKD-UPG003",
+        .UpgradeInstall => "HOOKD-UPG004",
     }
 }
 

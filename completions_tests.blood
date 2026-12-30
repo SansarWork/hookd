@@ -17,7 +17,7 @@ test "completion scripts mention commands, options and shells" {
         let script: str = completion_script(shell) ?? ""
         assert script.len() > 200u64
         assert script.contains("hookd")
-        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions"] {
+        for command in ["serve", "test", "replay", "deliveries", "list", "check", "init", "completions", "upgrade"] {
             assert script.contains(command)
         }
         for alias in ["simulate", "trigger", "validate"] {

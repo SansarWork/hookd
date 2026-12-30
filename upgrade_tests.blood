@@ -1,0 +1,225 @@
+namespace hookd
+
+priv fn test_hash_bytes(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+priv fn test_elf(with_interp: bool) -> Vec<u8> {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(128u64)
+    bytes.set(0u64, 0x7Fu8)
+    bytes.set(1u64, 'E')
+    bytes.set(2u64, 'L')
+    bytes.set(3u64, 'F')
+    bytes.set(4u64, 2u8)
+    bytes.set(5u64, 1u8)
+    bytes.put_u64_le(32u64, 64u64)
+    bytes.put_u16_le(54u64, 56u16)
+    bytes.put_u16_le(56u64, 1u16)
+    if with_interp {
+        bytes.put_u32_le(64u64, 3u32)
+    } else {
+        bytes.put_u32_le(64u64, 1u32)
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "upgrade selects release assets for supported platforms" {
+    assert upgrade_asset_name(.Linux, .X86_64, false) == Option.Some("hookd-linux-x64")
+    assert upgrade_asset_name(.Linux, .X86_64, true) == Option.Some("hookd-linux-x64-musl")
+    assert upgrade_asset_name(.Linux, .Aarch64, false) == Option.Some("hookd-linux-arm64")
+    assert upgrade_asset_name(.Linux, .Aarch64, true) == Option.Some("hookd-linux-arm64-musl")
+    assert upgrade_asset_name(.MacOs, .Aarch64, false) == Option.Some("hookd-macos-arm64")
+    assert upgrade_asset_name(.MacOs, .X86_64, false) is .None
+    assert upgrade_asset_name(.Windows, .X86_64, false) == Option.Some("hookd-windows-x64.exe")
+    assert upgrade_asset_name(.Windows, .Aarch64, false) == Option.Some("hookd-windows-arm64.exe")
+    assert upgrade_asset_name(.Wasm, .X86_64, false) is .None
+}
+
+test "upgrade parses sha256sum checksum files strictly" {
+    let digest: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert parse_sha256_checksum("$digest  hookd-linux-x64\n") == Option.Some(digest.clone())
+    assert parse_sha256_checksum("  $digest\n") == Option.Some(digest.clone())
+    assert parse_sha256_checksum("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\tasset.exe\n") == Option.Some(digest.clone())
+    assert parse_sha256_checksum("$digest\n$digest  other\n") == Option.Some(digest.clone())
+    assert parse_sha256_checksum("") is .None
+    assert parse_sha256_checksum("abc") is .None
+    assert parse_sha256_checksum("${digest}zzz") is .None
+    assert parse_sha256_checksum("za7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") is .None
+}
+
+test "upgrade detects ELF interpreter presence for Linux release flavor" {
+    let dynamic: Vec<u8> = test_elf(true)
+    assert elf_has_pt_interp(dynamic.view_of())
+    let static_bin: Vec<u8> = test_elf(false)
+    assert !elf_has_pt_interp(static_bin.view_of())
+    let not_elf: Vec<u8> = std.bytes.of_str("not an ELF binary")
+    assert !elf_has_pt_interp(not_elf.view_of())
+}
+
+test "upgrade skips download when the executable checksum matches latest" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-current")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd")?
+        let current_text: str = "already current executable"
+        let current_bytes: Vec<u8> = std.bytes.of_str(current_text)
+        std.sys.Fs.write(target.clone(), current_bytes.clone())?
+        let current_hash: str = test_hash_bytes(current_bytes.view_of())
+        let asset: str = "hookd-macos-arm64"
+        let base: str = "https://upgrade.test/releases/latest/download"
+        let asset_path: str = "/releases/latest/download/$asset"
+        http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$current_hash  $asset\n")
+        let outcome: UpgradeOutcome = upgrade_path(target.clone(), .MacOs, .Aarch64, base)?
+        match outcome {
+            .UpToDate { checksum } => assert checksum == current_hash,
+            .Updated { .. } => assert false,
+        }
+        assert std.sys.Fs.read_text(target.clone())? == current_text
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0].url == "$base/$asset.sha256"
+    }
+}
+
+test "upgrade downloads, verifies and replaces the real executable path" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-install")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd-bin")?
+        let old_text: str = "old executable bytes"
+        std.sys.Fs.write(target.clone(), std.bytes.of_str(old_text))?
+        let posix: bool = std.os.target() is .Linux || std.os.target() is .MacOs
+        if posix {
+            let fd = std.sys.Fs.open(target.clone(), std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 493u32)?
+        }
+        let link_path: str = std.r#test.TempDir.join(tmp, "hookd-link")?
+        let linked: bool = std.test.try_make_file_link(link_path.clone(), target.clone())?
+        let invoked_path: str = if linked { link_path.clone() } else { target.clone() }
+        let real_target: str = std.path.resolve(target.clone())?
+        let new_text: str = "new executable bytes from release"
+        let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
+        let new_hash: str = test_hash_bytes(new_bytes.view_of())
+        let asset: str = "hookd-macos-arm64"
+        let base: str = "https://upgrade.test/releases/latest/download"
+        let asset_path: str = "/releases/latest/download/$asset"
+        http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path.clone() }, 200u16, new_bytes.clone())
+        let outcome: UpgradeOutcome = upgrade_path(invoked_path, .MacOs, .Aarch64, base)?
+        match outcome {
+            .Updated { path, checksum } => {
+                assert path == real_target
+                assert checksum == new_hash
+            },
+            .UpToDate { .. } => assert false,
+        }
+        assert std.sys.Fs.read_text(target.clone())? == new_text
+        if linked {
+            assert std.sys.Fs.lstat(link_path.clone())?.kind == std.sys.FileKind.Symlink
+            assert std.path.resolve(link_path.clone())? == real_target
+            assert std.sys.Fs.read_text(link_path)? == new_text
+        }
+        if posix {
+            let st = std.sys.Fs.stat(target)?
+            assert (st.mode & 511u16) == 493u16
+        }
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 2u64
+        assert requests[0].url == "$base/$asset.sha256"
+        assert requests[1].url == "$base/$asset"
+    }
+}
+
+test "upgrade detects Linux musl vs glibc from the executable ELF headers" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-linux")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd-linux")?
+        let dynamic: Vec<u8> = test_elf(true)
+        std.sys.Fs.write(target.clone(), dynamic.clone())?
+        let current_hash: str = test_hash_bytes(dynamic.view_of())
+        let base: str = "https://upgrade.test/releases/latest/download"
+        http.ClientStubCtrl.on_get("/releases/latest/download/hookd-linux-x64.sha256", 200u16, "$current_hash  hookd-linux-x64\n")
+        let outcome = upgrade_path(target, .Linux, .X86_64, base)?
+        match outcome {
+            .UpToDate { checksum } => assert checksum == current_hash,
+            .Updated { .. } => assert false,
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0].url == "$base/hookd-linux-x64.sha256"
+    }
+}
+
+test "upgrade rejects checksum mismatch without touching the executable" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-mismatch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd")?
+        let old_text: str = "old executable"
+        std.sys.Fs.write(target.clone(), std.bytes.of_str(old_text))?
+        let new_text: str = "expected release bytes"
+        let expected_hash: str = test_hash_bytes(std.bytes.of_str(new_text).view_of())
+        let tampered: Vec<u8> = std.bytes.of_str("tampered release bytes")
+        let asset: str = "hookd-macos-arm64"
+        let base: str = "https://upgrade.test/releases/latest/download"
+        let asset_path: str = "/releases/latest/download/$asset"
+        http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$expected_hash  $asset\n")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, tampered)
+        try {
+            let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .MacOs, .Aarch64, base)?
+            assert false
+        } catch {
+            ConfigError { code, message, .. } => {
+                assert code == ErrorCode.UpgradeChecksum
+                assert message.contains("checksum mismatch")
+            },
+        }
+        assert std.sys.Fs.read_text(target)? == old_text
+    }
+}
+
+test "upgrade reports download failures with an upgrade diagnostic" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-fetch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd")?
+        std.sys.Fs.write(target.clone(), std.bytes.of_str("old"))?
+        let base: str = "https://upgrade.test/releases/latest/download"
+        http.ClientStubCtrl.on_get("/releases/latest/download/hookd-macos-arm64.sha256", 404u16, "not found\n")
+        try {
+            let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .MacOs, .Aarch64, base)?
+            assert false
+        } catch {
+            ConfigError { code, message, .. } => {
+                assert code == ErrorCode.UpgradeFetch
+                assert message.contains("HTTP 404")
+            },
+        }
+        assert std.sys.Fs.read_text(target)? == "old"
+    }
+}
+
+test "cmd_upgrade rejects options and positional arguments before network access" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Stdio.Capture } {
+            let with_option = parse_args(["upgrade", "--force"])?
+            assert cmd_upgrade(with_option) == 2u8
+            let option_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert option_err.contains("does not accept --force")
+            assert option_err.contains("HOOKD-CLI006")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let with_positional = parse_args(["upgrade", "extra"])?
+            assert cmd_upgrade(with_positional) == 2u8
+            let positional_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert positional_err.contains("does not take positional arguments")
+            assert positional_err.contains("HOOKD-CLI007")
+
+            let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert requests.len() == 0u64
+        }
+    }
+}
