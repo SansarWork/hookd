@@ -227,6 +227,7 @@ test "OTLP JSON traces and Protobuf metrics export through the exporter" {
         let saw_traces: bool = false
         let saw_metrics: bool = false
         for i in 0..sent.len() {
+            assert sent[i].headers.get("user-agent") == Option.Some(otel.USER_AGENT)
             if sent[i].url.ends_with("/v1/traces") {
                 saw_traces = true
                 assert sent[i].headers.get("Content-Type") == Option.Some("application/json")

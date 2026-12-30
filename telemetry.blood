@@ -246,20 +246,23 @@ priv fn sampler_from_env() -> otel.Sampler needs { std.sys.Env, std.sys.Stdio } 
     default_sampler
 }
 
+/// OpenTelemetry resource from `OTEL_*`, keeping the SDK defaults from `resource_from_env`
+/// and replacing only its `"unknown_service"` fallback with hookd's service name.
 priv fn telemetry_resource() -> otel.Resource needs { std.sys.Env } {
     let resource: otel.Resource = otel.resource_from_env()
     let has_service_name: bool = false
     for attr in resource.attributes {
         if attr.key == "service.name" {
-            if attr.value is .Str(value) && value.len() > 0u64 {
+            if attr.value is .Str(value) && value.len() > 0u64 && value != "unknown_service" {
                 has_service_name = true
             }
         }
     }
-    if !has_service_name {
-        resource.attributes.push(otel.Attribute.str("service.name", TELEMETRY_SERVICE_NAME))
+    if has_service_name {
+        resource
+    } else {
+        resource.merge(otel.Resource.with_service_name(TELEMETRY_SERVICE_NAME))
     }
-    resource
 }
 
 priv fn metrics_settings_from_env() -> MetricsSettings needs { std.sys.Env } fails { otel.Error, otel.http.Error } {

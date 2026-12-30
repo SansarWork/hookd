@@ -74,12 +74,17 @@ test "telemetry defaults service name and endpoint, and honours traces endpoint"
             assert settings.exporter.protocol == otel.http.Protocol.Protobuf
             assert settings.exporter.compression == otel.Compression.Identity
             let saw_service: bool = false
+            let saw_sdk: bool = false
             for attr in settings.resource.attributes {
                 if attr.key == "service.name" && attr.value is .Str(value) && value == "hookd" {
                     saw_service = true
                 }
+                if attr.key == "telemetry.sdk.name" && attr.value is .Str(value) && value == "blood-otel" {
+                    saw_sdk = true
+                }
             }
             assert saw_service
+            assert saw_sdk
         },
         .None => assert false,
     }
@@ -91,6 +96,42 @@ test "telemetry defaults service name and endpoint, and honours traces endpoint"
     ])
     match traces_endpoint {
         .Some(settings) => assert settings.exporter.url(.Traces) == "http://traces:4318/custom/traces",
+        .None => assert false,
+    }
+}
+
+test "telemetry resource honours OTEL_RESOURCE_ATTRIBUTES service.name" {
+    let from_attributes: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "service.name=attribute-hookd"),
+    ])
+    match from_attributes {
+        .Some(settings) => {
+            let saw_service: bool = false
+            for attr in settings.resource.attributes {
+                if attr.key == "service.name" && attr.value is .Str(value) && value == "attribute-hookd" {
+                    saw_service = true
+                }
+            }
+            assert saw_service
+        },
+        .None => assert false,
+    }
+
+    let blank_service_name: Option<TelemetrySettings> = telemetry_with_env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ("OTEL_SERVICE_NAME", " \t "),
+    ])
+    match blank_service_name {
+        .Some(settings) => {
+            let saw_service: bool = false
+            for attr in settings.resource.attributes {
+                if attr.key == "service.name" && attr.value is .Str(value) && value == "hookd" {
+                    saw_service = true
+                }
+            }
+            assert saw_service
+        },
         .None => assert false,
     }
 }

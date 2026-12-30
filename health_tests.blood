@@ -83,7 +83,7 @@ test "readyz returns 503 while draining and healthz stays 200" {
 }
 
 test "HookExchange serves health endpoints inline without offloading" {
-    provide { DeliveryExecutor.Queue, HookExchange("/hooks".clone()) } {
+    provide { DeliveryExecutor.Queue, HookExchange("/hooks") } {
         let srv = http.TestServer.new()?
         let health = http.TestServer.get(srv, "/healthz")
         assert health.status == 200u16

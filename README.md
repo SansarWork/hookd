@@ -91,7 +91,7 @@ Download an asset from
 
 There is no prebuilt `hookd-macos-x64` asset: GitHub no longer provides Intel macOS runners, and
 Apple has discontinued Intel Macs. To build one yourself on an Apple Silicon Mac with macOS 15+,
-Xcode Command Line Tools, and Blood 0.0.26 installed, clone the repository and cross-compile:
+Xcode Command Line Tools, and Blood 0.0.28 installed, clone the repository and cross-compile:
 
 ```sh
 blood build hookd.main --target macos-x64 --release --opt z --strip-blame -o hookd-macos-x64
@@ -1144,9 +1144,9 @@ Recognized environment variables:
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` (default) or `http/json`; `http/json` is accepted for traces only, while metrics require `http/protobuf`. |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` / `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` / `OTEL_EXPORTER_OTLP_COMPRESSION` | `gzip` or `none`. |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS` / `OTEL_EXPORTER_OTLP_METRICS_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS` | Comma-separated `key=value` request headers (values may be percent-encoded). |
-| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | Per-export timeout in milliseconds. |
-| `OTEL_SERVICE_NAME` | `service.name` resource attribute (defaults to `hookd`). |
-| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes (`key=value,key=value`). |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` / `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` / `OTEL_EXPORTER_OTLP_TIMEOUT` | Total per-export timeout in milliseconds across attempts and retry backoff sleeps. |
+| `OTEL_SERVICE_NAME` | `service.name` resource attribute (defaults to `hookd`; blank or whitespace-only is treated as unset). |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes (`key=value,key=value`); a `service.name` here overrides the `hookd` default unless `OTEL_SERVICE_NAME` is set. |
 | `OTEL_TRACES_SAMPLER` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on` (default), `parentbased_always_off`, `parentbased_traceidratio`. |
 | `OTEL_TRACES_SAMPLER_ARG` | Ratio (`0..1`) for the `traceidratio` samplers (default `1.0`). |
 | `OTEL_TRACES_EXPORTER` | `otlp` (default when configured) or `none` to disable tracing. |
@@ -1160,6 +1160,12 @@ default trace endpoint is `http://127.0.0.1:4318/v1/traces` and the default metr
 `otel.http.Config.from_env`. An invalid value prints a warning to stderr and disables the affected
 signal without stopping the server; for example, `http/json` disables OTLP metrics while JSON
 trace export continues. If neither signal remains valid, OTLP telemetry stays off.
+
+Telemetry resources include the OpenTelemetry SDK defaults (`telemetry.sdk.name`,
+`telemetry.sdk.language`, and `telemetry.sdk.version`) in addition to `service.name` and
+`OTEL_RESOURCE_ATTRIBUTES`. OTLP/HTTP exports send
+`User-Agent: OTel-OTLP-Exporter-blood/<version>` unless a `User-Agent` header is configured, and
+retry backoff uses full jitter by default.
 
 ### What is traced
 

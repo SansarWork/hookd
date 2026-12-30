@@ -396,7 +396,7 @@ test "deliveries lists filtered captures and replay re-runs the saved payload" {
         assert prepare_delivery_log(log_path.clone()) is .None
         let payload: str = r#"{"ref":"refs/heads/main","repository":{"full_name":"octocat/demo"}}"#
         provide { DeliveryLog.Sqlite(log_path.clone()) } {
-            match DeliveryLog.accept_captured("d-fail", "push", "", "github", payload.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-fail", "push", "", "github", payload, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { capture_id, .. } => {
                     match DeliveryLog.finish_capture(capture_id, CAPTURE_STATUS_FAILED, "simulated failure") {
                         .Done => {},
@@ -409,7 +409,7 @@ test "deliveries lists filtered captures and replay re-runs the saved payload" {
         provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.Capture.clear_stdout()
             let list_opts = Options {
-                command: "deliveries".clone(),
+                command: "deliveries",
                 config: cfg_path.clone(),
                 status: CAPTURE_STATUS_FAILED.clone(),
             }
@@ -421,9 +421,9 @@ test "deliveries lists filtered captures and replay re-runs the saved payload" {
 
             std.sys.Stdio.Capture.clear_stdout()
             let replay_opts = Options {
-                command: "replay".clone(),
+                command: "replay",
                 config: cfg_path.clone(),
-                delivery: "d-fail".clone(),
+                delivery: "d-fail",
             }
             assert cmd_replay(replay_opts, true) == 0u8
             assert std.sys.Fs.exists(marker.clone()) ?? false
