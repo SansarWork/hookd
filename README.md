@@ -84,7 +84,6 @@ use fixed `<prefix>-<platform>-<cpu>[-<libc>][.exe]` names:
 | `hookd-linux-x64-musl` | Linux (musl, static) | x86_64 |
 | `hookd-linux-arm64` | Linux (glibc) | arm64 |
 | `hookd-linux-arm64-musl` | Linux (musl, static) | arm64 |
-| `hookd-macos-arm64` | macOS 15+ | arm64 (Apple silicon) |
 | `hookd-windows-x64.exe` | Windows | x86_64 |
 | `hookd-windows-arm64.exe` | Windows | arm64 |
 
@@ -92,13 +91,8 @@ Download an asset from
 `https://github.com/<owner>/<repo>/releases/latest/download/<asset>`. Every asset has a matching
 `<asset>.sha256` file, and `SHA256SUMS.txt` lists all asset hashes.
 
-There is no prebuilt `hookd-macos-x64` asset: GitHub no longer provides Intel macOS runners, and
-Apple has discontinued Intel Macs. To build one yourself on an Apple Silicon Mac with macOS 15+,
-Xcode Command Line Tools, and Blood 0.0.28 installed, clone the repository and cross-compile:
-
-```sh
-blood build hookd.main --target macos-x64 --release --opt z --strip-blame -o hookd-macos-x64
-```
+CI does not build macOS release assets because GitHub-hosted macOS runners are limited. On macOS,
+build hookd locally with Blood and the platform's developer tools if needed.
 
 ## Quick start
 
@@ -865,8 +859,9 @@ to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` 
 
 - Selects the release asset for the current platform: `hookd-linux-x64` or
   `hookd-linux-x64-musl` (glibc vs static musl is detected from the executable's ELF
-  interpreter), `hookd-linux-arm64` / `hookd-linux-arm64-musl`, `hookd-macos-arm64`,
-  `hookd-windows-x64.exe`, or `hookd-windows-arm64.exe`.
+  interpreter), `hookd-linux-arm64` / `hookd-linux-arm64-musl`,
+  `hookd-windows-x64.exe`, or `hookd-windows-arm64.exe`. macOS has no release asset, so
+  `hookd upgrade` reports `HOOKD-UPG001` there.
 - Downloads `<asset>.sha256` from the latest release and compares it with the SHA-256 of the
   running executable's resolved real path. If they match, it prints that hookd is already up to
   date and exits `0` without downloading the binary. Downloads use hookd's existing

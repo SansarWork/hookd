@@ -32,10 +32,7 @@ pub fn upgrade_asset_name(os: std.os.Os, arch: std.os.CpuArch, linux_musl: bool)
                 Option.Some("hookd-linux-arm64")
             },
         },
-        .MacOs => match arch {
-            .Aarch64 => Option.Some("hookd-macos-arm64"),
-            .X86_64 => Option.None,
-        },
+        .MacOs => Option.None,
         .Windows => match arch {
             .X86_64 => Option.Some("hookd-windows-x64.exe"),
             .Aarch64 => Option.Some("hookd-windows-arm64.exe"),

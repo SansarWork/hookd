@@ -29,7 +29,7 @@ test "upgrade selects release assets for supported platforms" {
     assert upgrade_asset_name(.Linux, .X86_64, true) == Option.Some("hookd-linux-x64-musl")
     assert upgrade_asset_name(.Linux, .Aarch64, false) == Option.Some("hookd-linux-arm64")
     assert upgrade_asset_name(.Linux, .Aarch64, true) == Option.Some("hookd-linux-arm64-musl")
-    assert upgrade_asset_name(.MacOs, .Aarch64, false) == Option.Some("hookd-macos-arm64")
+    assert upgrade_asset_name(.MacOs, .Aarch64, false) is .None
     assert upgrade_asset_name(.MacOs, .X86_64, false) is .None
     assert upgrade_asset_name(.Windows, .X86_64, false) == Option.Some("hookd-windows-x64.exe")
     assert upgrade_asset_name(.Windows, .Aarch64, false) == Option.Some("hookd-windows-arm64.exe")
@@ -66,11 +66,11 @@ test "upgrade skips download when the executable checksum matches latest" {
         let current_bytes: Vec<u8> = std.bytes.of_str(current_text)
         std.sys.Fs.write(target.clone(), current_bytes.clone())?
         let current_hash: str = test_hash_bytes(current_bytes.view_of())
-        let asset: str = "hookd-macos-arm64"
+        let asset: str = "hookd-windows-x64.exe"
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$current_hash  $asset\n")
-        let outcome: UpgradeOutcome = upgrade_path(target.clone(), .MacOs, .Aarch64, base)?
+        let outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
         match outcome {
             .UpToDate { checksum } => assert checksum == current_hash,
             .Updated { .. } => assert false,
@@ -102,12 +102,12 @@ test "upgrade downloads, verifies and replaces the real executable path" {
         let new_text: str = "new executable bytes from release"
         let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
         let new_hash: str = test_hash_bytes(new_bytes.view_of())
-        let asset: str = "hookd-macos-arm64"
+        let asset: str = "hookd-windows-x64.exe"
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
         http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path.clone() }, 200u16, new_bytes.clone())
-        let outcome: UpgradeOutcome = upgrade_path(invoked_path, .MacOs, .Aarch64, base)?
+        let outcome: UpgradeOutcome = upgrade_path(invoked_path, .Windows, .X86_64, base)?
         match outcome {
             .Updated { path, checksum } => {
                 assert path == real_target
@@ -163,13 +163,13 @@ test "upgrade rejects checksum mismatch without touching the executable" {
         let new_text: str = "expected release bytes"
         let expected_hash: str = test_hash_bytes(std.bytes.of_str(new_text).view_of())
         let tampered: Vec<u8> = std.bytes.of_str("tampered release bytes")
-        let asset: str = "hookd-macos-arm64"
+        let asset: str = "hookd-windows-x64.exe"
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$expected_hash  $asset\n")
         http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, tampered)
         try {
-            let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .MacOs, .Aarch64, base)?
+            let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
             assert false
         } catch {
             ConfigError { code, message, .. } => {
@@ -188,9 +188,9 @@ test "upgrade reports download failures with an upgrade diagnostic" {
         let target: str = std.r#test.TempDir.join(tmp, "hookd")?
         std.sys.Fs.write(target.clone(), std.bytes.of_str("old"))?
         let base: str = "https://upgrade.test/releases/latest/download"
-        http.ClientStubCtrl.on_get("/releases/latest/download/hookd-macos-arm64.sha256", 404u16, "not found\n")
+        http.ClientStubCtrl.on_get("/releases/latest/download/hookd-windows-x64.exe.sha256", 404u16, "not found\n")
         try {
-            let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .MacOs, .Aarch64, base)?
+            let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
             assert false
         } catch {
             ConfigError { code, message, .. } => {
