@@ -1291,3 +1291,7 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   `hookd` stops stay pending in SQLite for the next start.
 - `server.cwd` and command `cwd` are passed to the child process as given; relative paths
   depend on where `hookd` was started.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for the full text.
