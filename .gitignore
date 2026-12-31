@@ -7,5 +7,6 @@
 *.o
 *.obj
 /hookd
+/version.blood
 /hookd.yaml
 /hookd.deliveries.sqlite3

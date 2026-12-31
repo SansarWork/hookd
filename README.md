@@ -61,14 +61,16 @@ you configure for one or many events.
 ## Build
 
 ```sh
-blood check
-blood test
-blood build hookd.main -o hookd --release --opt z --strip-blame
+make check
+make test
+make build
 ```
 
-`--opt z` optimizes for code size and `--strip-blame` drops the source-location
-and blame tables from the release executable; together they cut the binary and
-release build time substantially. `make build` runs the same command.
+The Makefile and CI regenerate `version.blood` from `package.blood` before running
+Blood, so the generated file is not committed. `--opt z` optimizes for code size and
+`--strip-blame` drops the source-location and blame tables from the release executable;
+together they cut the binary and release build time substantially. If invoking Blood
+directly, run `sh scripts/sync-version.sh` first.
 The package depends on `http`, `yaml`, `otel`, `otel.http`, and `bsqlite` (see `package.blood`
 and `package.lock`).
 

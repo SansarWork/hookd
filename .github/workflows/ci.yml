@@ -98,20 +98,13 @@ jobs:
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$HOME/.blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Verify version.blood matches package.blood
-        shell: bash
-        run: |
-          set -euo pipefail
-          sh scripts/sync-version.sh
-          git diff --exit-code -- version.blood
-
       - name: Check
         shell: bash
-        run: blood check
+        run: make check
 
       - name: Test
         shell: bash
-        run: blood test
+        run: make test
 
       - name: Build Linux x64 release executable
         shell: bash
