@@ -2,7 +2,6 @@ namespace hookd
 
 const TELEMETRY_SERVICE_NAME: str = "hookd"
 const TELEMETRY_SCOPE_NAME: str = "hookd"
-const TELEMETRY_SCOPE_VERSION: str = "0.1.0"
 
 /// Standard OpenTelemetry tracing environment variables.
 const TRACE_ENV_VARS: [str; 15] = [
@@ -434,7 +433,7 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
     let sampler: otel.Sampler = sampler_from_env()
     let tracer: otel.Tracer = try {
         otel.Tracer.new(otel.TracerConfig {
-            scope: otel.Scope.new(TELEMETRY_SCOPE_NAME, TELEMETRY_SCOPE_VERSION),
+            scope: otel.Scope.new(TELEMETRY_SCOPE_NAME, VERSION),
             sampler,
         })?
     } catch {

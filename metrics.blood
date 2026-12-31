@@ -3,7 +3,6 @@ namespace hookd
 /// Fixed Prometheus scrape path served alongside the webhook and health routes.
 pub const METRICS_PATH: str = "/metrics"
 pub const METRICS_SCOPE_NAME: str = "hookd"
-pub const METRICS_SCOPE_VERSION: str = "0.1.0"
 
 pub const METRIC_DELIVERIES: str = "hookd_deliveries_total"
 pub const METRIC_MATCHED: str = "hookd_commands_matched_total"
@@ -284,7 +283,7 @@ pub fn metrics_otlp_request(
     ))
     let scope_metrics: Vec<otel.ScopeMetrics> = []
     scope_metrics.push(otel.ScopeMetrics {
-        scope: otel.Scope.new(METRICS_SCOPE_NAME, METRICS_SCOPE_VERSION),
+        scope: otel.Scope.new(METRICS_SCOPE_NAME, VERSION),
         metrics: move metrics,
     })
     let resource_metrics: Vec<otel.ResourceMetrics> = []

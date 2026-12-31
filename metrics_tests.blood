@@ -135,7 +135,7 @@ test "metrics store records counters, histograms and Prometheus text" {
     assert request.resource_metrics.len() == 1u64
     let scope = request.resource_metrics[0].scope_metrics[0]
     assert scope.scope.name == "hookd"
-    assert scope.scope.version == "0.1.0"
+    assert scope.scope.version == VERSION
     assert scope.metrics.len() == 6u64
     assert scope.metrics[0].name == METRIC_DELIVERIES
     assert scope.metrics[1].name == METRIC_MATCHED
