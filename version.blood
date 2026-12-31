@@ -1,4 +1,4 @@
 namespace hookd
 
 // Generated from package.blood by scripts/sync-version.sh. Do not edit by hand.
-pub const VERSION: str = "0.0.2"
+pub const VERSION: str = "0.0.3"
