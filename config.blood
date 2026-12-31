@@ -2074,7 +2074,7 @@ priv fn parse_config_inner(
 ) -> Config fails { ConfigError } {
     let options: yaml.Options = yaml.Options { allow_duplicate_keys: false }
     let doc: yaml.Doc = try {
-        yaml.parse_with(text, options)?
+        yaml.Doc.parse(text, options)?
     } catch {
         yaml.Error { kind, line, col, offset, msg } => {
             let parsed_err: yaml.Error = yaml.Error { kind, line, col, offset, msg }

@@ -9,7 +9,7 @@ priv fn point_or_zero(src: YamlSource, id: yaml.NodeId) -> SourcePoint {
 
 priv fn point_of_nodeAt(text: str, path: [str]) -> SourcePoint {
     let doc: yaml.Doc = try {
-        yaml.parse(text)?
+        yaml.Doc.parse(text)?
     } catch {
         yaml.Error { .. } => return SourcePoint { line: 0u64, col: 0u64 },
     }
@@ -80,7 +80,7 @@ octocat/demo:
     assert port.line == 4u64 && port.col == 9u64
 
     let doc: yaml.Doc = try {
-        yaml.parse(text)?
+        yaml.Doc.parse(text)?
     } catch {
         _ => { assert false; yaml.Doc.new() },
     }
