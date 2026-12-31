@@ -1,10 +1,13 @@
-.PHONY: check test build
+.PHONY: check test build version
 
-check:
+version:
+	sh scripts/sync-version.sh
+
+check: version
 	blood check
 
-test:
+test: version
 	blood test
 
-build:
+build: version
 	blood build hookd.main -o hookd --release --opt z --strip-blame

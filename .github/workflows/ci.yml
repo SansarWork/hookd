@@ -98,6 +98,13 @@ jobs:
           sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$HOME/.blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Verify version.blood matches package.blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/sync-version.sh
+          git diff --exit-code -- version.blood
+
       - name: Check
         shell: bash
         run: blood check
@@ -244,6 +251,10 @@ jobs:
           pwsh -NoProfile -File $installer -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate -SkipDoctor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Join-Path $root "bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Sync version from package.blood
+        shell: bash
+        run: sh scripts/sync-version.sh
 
       - name: Build release executable (Linux)
         if: runner.os == 'Linux'

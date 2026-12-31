@@ -1,7 +1,5 @@
 namespace hookd
 
-const VERSION: str = "0.1.0"
-
 const OPTION_CANDIDATES: [str; 18] = [
     "--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env",
     "--log-format", "--event", "--action", "--repository", "--payload", "--delivery",
