@@ -840,9 +840,12 @@ Then inspect and replay:
 with a working starter config and a survey of hookd's full feature set: server tuning, default
 health endpoint config, metrics, capture/replay, shell commands (`sh`, `cmd`, `ps`), payload
 `when` filters, multi-event
-mappings, concurrency and pending strategies, container package filtering, and inline/file
-Podman/Systemd Quadlet deployment. Optional server and command entries are included as comments
-to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` is given.
+mappings, concurrency and pending strategies, container package filtering, inline/file
+Podman/Systemd Quadlet deployment, and an active self-update scope for
+`[github]:SansarWork/hookd` that runs `hookd upgrade` on `release.published`. The self-update
+command uses `ps:` on Windows when PowerShell is available, `cmd:` on Windows otherwise, and
+`sh:` elsewhere. Optional server and command entries are included as comments to uncomment and
+edit. Existing files are not overwritten unless `-f`/`--force` is given.
 
 ```sh
 ./hookd init

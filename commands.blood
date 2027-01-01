@@ -58,6 +58,12 @@ server:
 #   HOOKD_REF            e.g. refs/heads/main (push events)
 #   HOOKD_PAYLOAD_PATH   path to a private temporary JSON file with the raw payload
 
+# Update hookd itself when one of its own GitHub releases is published:
+"[github]:SansarWork/hookd":
+  - name: self-upgrade
+    event: release.published
+    sh: hookd upgrade
+
 octocat/hello-world:
   - name: log-issue
     events:
@@ -172,6 +178,43 @@ octocat/hello-world:
 #     event: "*"
 #     sh: 'echo "$HOOKD_EVENT $HOOKD_REPOSITORY"'
 "#
+
+/// Selects the shell used by the self-upgrade command in the generated init example:
+/// PowerShell on Windows when available, Windows CMD otherwise, and POSIX `sh` elsewhere.
+pub fn init_example_shell(os: std.os.Os, ps_available: bool) -> ShellKind {
+    if os is std.os.Os.Windows {
+        if ps_available {
+            ShellKind.Ps
+        } else {
+            ShellKind.Cmd
+        }
+    } else {
+        ShellKind.Sh
+    }
+}
+
+/// Renders the init example config with the given shell for the self-upgrade command.
+pub fn init_example_config_for(shell: ShellKind) -> str {
+    match shell {
+        .Sh => EXAMPLE_CONFIG.clone(),
+        .Cmd => EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    cmd: hookd upgrade"),
+        .Ps => EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    ps: hookd upgrade"),
+    }
+}
+
+/// Renders the init example config adapted to the current host environment.
+pub fn init_example_config_for_host() -> str needs { std.sys.Env, std.sys.Fs } {
+    let shell: ShellKind = if std.os.target() is .Windows {
+        if find_powershell_for_windows() is .Some(_) {
+            init_example_shell(std.os.target(), true)
+        } else {
+            init_example_shell(std.os.target(), false)
+        }
+    } else {
+        init_example_shell(std.os.target(), false)
+    }
+    init_example_config_for(shell)
+}
 
 priv fn load_config_for(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {
     let path: str = config_path(opts.config)
@@ -414,7 +457,7 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
             fail err
         }
         try {
-            std.sys.write_text(target, EXAMPLE_CONFIG)?
+            std.sys.write_text(target, init_example_config_for_host())?
         } catch {
             std.sys.IoError { kind, path } => {
                 let err: ConfigError = ConfigError {
