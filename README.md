@@ -733,7 +733,7 @@ hookd <command> [options]
 | `check` | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
 | `init [PATH]` | Writes a fully annotated example config (default `hookd.yaml`) showcasing all capabilities with optional entries commented out; `-f`/`--force` overwrites. |
 | `completions <shell>` | Prints a completion script for `bash`, `zsh`, or `fish`. |
-| `upgrade` | Downloads the latest GitHub release asset for the current platform, verifies its SHA-256 checksum, and atomically replaces the running executable's real path. |
+| `upgrade` | Downloads the latest GitHub release asset for the current platform, verifies its SHA-256 checksum, and atomically replaces the running executable's real path while preserving its labels and metadata. |
 
 Global options: `-c, --config PATH`, `-h, --help`, `-v, --version`.
 
@@ -870,8 +870,12 @@ to uncomment and edit. Existing files are not overwritten unless `-f`/`--force` 
   `http.Client` transport (the system `curl` program, as OTLP export does).
 - Otherwise downloads the latest asset, verifies its SHA-256 matches the published checksum,
   and atomically replaces the real executable path. Symbolic links to hookd are preserved (the
-  link's target is replaced, not the link itself), and the existing executable permission bits
-  are retained. A failed download or checksum mismatch leaves the current executable untouched.
+  link's target is replaced, not the link itself), and the existing executable's permission bits,
+  ownership, timestamps, and extended attributes (including SELinux contexts and file
+  capabilities) are retained. If replacing the executable requires administrator privileges,
+  `hookd upgrade` requests privilege escalation via `sudo`, `doas`, or `pkexec` and retries the
+  install there; the verified download is staged first. A failed download or checksum mismatch
+  leaves the current executable untouched.
 - No arguments are accepted. Failures print a `HOOKD-UPG*` diagnostic and exit non-zero.
 
 ### Shell completions

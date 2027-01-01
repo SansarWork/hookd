@@ -184,9 +184,12 @@ OPTIONS:
 
 Downloads the latest hookd release asset for this platform from the public
 GitHub repository, verifies its SHA-256 checksum, and atomically replaces the
-running executable's real path (symbolic links are preserved). When the
-running executable's checksum already matches the latest release asset,
-nothing is downloaded or replaced.
+running executable's real path; symbolic links, permissions, ownership, and
+extended attributes/labels (including SELinux contexts) are preserved. If
+replacing the executable requires administrator privileges, privilege
+escalation is requested via sudo, doas, or pkexec. When the running
+executable's checksum already matches the latest release asset, nothing is
+downloaded or replaced.
 "#
 
 /// One occurrence on the command line, recorded so later validation can point at it.

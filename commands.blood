@@ -479,7 +479,8 @@ pub fn cmd_completions(opts: Options) -> u8 needs { std.sys.Host } {
 }
 
 /// Runs the `upgrade` subcommand: atomically replace the real running executable with the
-/// latest GitHub release asset after verifying its SHA-256 checksum.
+/// latest GitHub release asset after verifying its SHA-256 checksum, preserving labels and
+/// requesting privilege escalation when installation needs administrator rights.
 pub fn cmd_upgrade(opts: Options) -> u8 needs { std.sys.Host, http.Client } {
     try {
         reject_disallowed("upgrade", opts, [])?

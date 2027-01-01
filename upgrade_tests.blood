@@ -202,6 +202,137 @@ test "upgrade reports download failures with an upgrade diagnostic" {
     }
 }
 
+test "upgrade preserves extended attributes and permissions when replacing the executable" {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-labels")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd-labels")?
+        std.sys.Fs.write(target.clone(), std.bytes.of_str("old executable bytes"))?
+        let fd = std.sys.Fs.open(target.clone(), std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493u32)?
+        let set_cmd: std.sys.Command = std.sys.command("setfattr")
+        std.sys.arg(mut set_cmd, "-n")
+        std.sys.arg(mut set_cmd, "user.hookd_label")
+        std.sys.arg(mut set_cmd, "-v")
+        std.sys.arg(mut set_cmd, "preserved")
+        std.sys.arg(mut set_cmd, target.clone())
+        let set_out: Option<std.sys.Output> = try {
+            Option.Some(std.sys.Process.run_status(set_cmd)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        };
+        let set_ok: bool = match set_out {
+            .Some(out) => match out.status {
+                std.sys.Exit.Code { code } => code == 0u8,
+                _ => false,
+            },
+            .None => false,
+        };
+        if !set_ok {
+            return
+        }
+        let new_text: str = "new executable bytes from release"
+        let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
+        let new_hash: str = test_hash_bytes(new_bytes.view_of())
+        let asset: str = "hookd-windows-x64.exe"
+        let base: str = "https://upgrade.test/releases/latest/download"
+        let asset_path: str = "/releases/latest/download/$asset"
+        http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, new_bytes)
+        let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
+        assert std.sys.Fs.read_text(target.clone())? == new_text
+        let st = std.sys.Fs.stat(target.clone())?
+        assert (st.mode & 511u16) == 493u16
+        let get_cmd: std.sys.Command = std.sys.command("getfattr")
+        std.sys.arg(mut get_cmd, "--only-values")
+        std.sys.arg(mut get_cmd, "-n")
+        std.sys.arg(mut get_cmd, "user.hookd_label")
+        std.sys.arg(mut get_cmd, target)
+        let get_out: std.sys.Output = std.sys.Process.run(get_cmd)?
+        assert get_out.stdout == "preserved"
+    }
+}
+
+priv layer UpgradeDenyStageFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(
+        path: std.path.OsPath,
+        how: std.sys.OpenHow,
+        mode: u32,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        let shown: str = std.path.OsPath.display_safe(path)
+        if how is std.sys.OpenHow.CreateNew && shown.contains("hookd-escalate") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: shown }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// Simulates a privilege-escalation helper running the requested command without prompting.
+priv layer UpgradeEscalationProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "sudo" || cmd.program == "doas" || cmd.program == "pkexec" {
+            let inner: std.sys.Command = std.sys.command(cmd.args[0])
+            for i in 1u64..cmd.args.len() {
+                std.sys.arg(mut inner, cmd.args[i])
+            }
+            inner.stdout = std.sys.Stream.Inherit
+            inner.stderr = std.sys.Stream.Inherit
+            return provide { std.sys.SystemProcess } { std.sys.Process.run_status(inner)? }
+        }
+        provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    }
+    ..
+}
+
+test "upgrade requests privilege escalation and retries replacement when staging is denied" {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    match std.os.current_euid() {
+        .Some(uid) => if uid == 0u32 { return },
+        .None => return,
+    }
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-escalate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd-escalate")?
+        std.sys.Fs.write(target.clone(), std.bytes.of_str("old executable bytes"))?
+        let fd = std.sys.Fs.open(target.clone(), std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493u32)?;
+        let new_text: str = "elevated replacement bytes"
+        let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
+        let new_hash: str = test_hash_bytes(new_bytes.view_of())
+        let asset: str = "hookd-windows-x64.exe"
+        let base: str = "https://upgrade.test/releases/latest/download"
+        let asset_path: str = "/releases/latest/download/$asset"
+        http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, new_bytes)
+        provide { std.sys.Stdio.Capture } {
+            provide { UpgradeDenyStageFs, UpgradeEscalationProcess } {
+                let outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
+                match outcome {
+                    .Updated { checksum, .. } => assert checksum == new_hash,
+                    .UpToDate { .. } => assert false,
+                }
+            }
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("privilege escalation")
+            assert err.contains("sudo")
+        }
+        assert std.sys.Fs.read_text(target.clone())? == new_text
+        let st = std.sys.Fs.stat(target)?
+        assert (st.mode & 511u16) == 493u16
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 2u64
+    }
+}
+
 test "cmd_upgrade rejects options and positional arguments before network access" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         provide { std.sys.Stdio.Capture } {
