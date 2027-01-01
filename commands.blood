@@ -195,16 +195,25 @@ pub fn init_example_shell(os: std.os.Os, ps_available: bool) -> ShellKind {
 
 /// Renders the init example config with the given shell for the self-upgrade command.
 pub fn init_example_config_for(shell: ShellKind) -> str {
-    match shell {
-        .Sh => EXAMPLE_CONFIG.clone(),
-        .Cmd => EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    cmd: hookd upgrade"),
-        .Ps => EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    ps: hookd upgrade"),
-    }
+    init_example_config_for_service(shell, Option.None)
 }
 
-/// Renders the init example config adapted to the current host environment.
-pub fn init_example_config_for_host() -> str needs { std.sys.Env, std.sys.Fs } {
-    let shell: ShellKind = if std.os.target() is .Windows {
+/// Renders the init example config with the selected shell and optional detected host service
+/// to restart after a successful self-upgrade.
+pub fn init_example_config_for_service(shell: ShellKind, service: Option<HookdService>) -> str {
+    let key: str = shell.yaml_key()
+    let script: str = self_upgrade_script_for(service, shell)
+    let value: str = match service {
+        .Some(_) => "'${script.replace("'", "''")}'",
+        .None => script,
+    }
+    EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    $key: $value")
+}
+
+/// Selects the self-upgrade shell for the current host: PowerShell on Windows when available,
+/// Windows CMD otherwise, and POSIX `sh` elsewhere.
+pub fn init_example_shell_for_host() -> ShellKind needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
         if find_powershell_for_windows() is .Some(_) {
             init_example_shell(std.os.target(), true)
         } else {
@@ -213,7 +222,23 @@ pub fn init_example_config_for_host() -> str needs { std.sys.Env, std.sys.Fs } {
     } else {
         init_example_shell(std.os.target(), false)
     }
-    init_example_config_for(shell)
+}
+
+/// Renders the init example config adapted to the current host environment.
+pub fn init_example_config_for_host() -> str needs { std.sys.Env, std.sys.Fs } {
+    init_example_config_for(init_example_shell_for_host())
+}
+
+/// Renders the init example config for `config_path`, including a service restart after
+/// self-update when a host service runs hookd with that config path.
+pub fn init_example_config_for_host_at(config_path: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let shell: ShellKind = init_example_shell_for_host()
+    let service: Option<HookdService> = detect_hookd_service(config_path)
+    init_example_config_for_service(shell, service)
 }
 
 priv fn load_config_for(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {
@@ -457,7 +482,7 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
             fail err
         }
         try {
-            std.sys.write_text(target, init_example_config_for_host())?
+            std.sys.write_text(target, init_example_config_for_host_at(target.clone()))?
         } catch {
             std.sys.IoError { kind, path } => {
                 let err: ConfigError = ConfigError {

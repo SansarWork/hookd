@@ -1,0 +1,485 @@
+namespace hookd
+
+/// A host service manager entry that runs hookd with the matching configuration path.
+@derive(std.Eq, std.Show)
+pub enum HookdService {
+    Systemd { unit: str, user: bool }
+    Launchd { label: str, domain: str }
+    WindowsService { name: str }
+}
+
+priv fn is_service_path_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == '/' || b == '\\'
+}
+
+priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        Option.Some { value: std.text.find_from(text, needle, from)? }
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+/// Whether `text` mentions `config_path` as a complete path token. Windows comparisons are
+/// case-insensitive and treat `/` and `\` as equivalent separators.
+pub fn service_text_mentions_path(text: str, config_path: str, windows: bool) -> bool {
+    let trimmed: str = config_path.trim()
+    if trimmed.len() == 0u64 {
+        return false
+    }
+    let hay: str = if windows {
+        std.text.replace(std.text.lower(text), "/", "\\")
+    } else {
+        text.clone()
+    }
+    let needle: str = if windows {
+        std.text.replace(std.text.lower(trimmed), "/", "\\")
+    } else {
+        trimmed.clone()
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let bytes: [u8] = hay
+    let from: u64 = 0u64
+    while from + needle.len() <= bytes.len() {
+        let found: Option<u64> = find_text_from(hay, needle, from)
+        let .Some(pos) = found else {
+            return false
+        }
+        let prev_ok: bool = pos == 0u64 || !is_service_path_char(bytes[pos - 1u64])
+        let end: u64 = pos + needle.len()
+        let next_ok: bool = end >= bytes.len() || !is_service_path_char(bytes[end])
+        if prev_ok && next_ok {
+            return true
+        }
+        from = pos + 1u64
+    }
+    false
+}
+
+/// Candidate absolute paths for the init output path, including its resolved real path.
+pub fn service_config_path_candidates(config_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let trimmed: str = config_path.trim()
+    if trimmed.len() == 0u64 {
+        return out
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let normalized: str = std.path.normalize_in(flavor, trimmed)
+    if std.path.is_abs_in(flavor, normalized) {
+        out.push(normalized.clone())
+    }
+    let resolved: Option<str> = try {
+        Option.Some { value: std.path.resolve(trimmed)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match resolved {
+        .Some(real) => if !out.contains(real) {
+            out.push(real)
+        },
+        .None => {},
+    }
+    if out.len() == 0u64 {
+        out.push(trimmed.clone())
+    }
+    out
+}
+
+pub fn parse_systemd_service_for_config(
+    unit_name: str,
+    user: bool,
+    text: str,
+    config_path: str,
+) -> Option<HookdService> {
+    let pending: str = ""
+    let lines: Vec<str> = text.lines()
+    for raw_line in lines {
+        let trimmed: str = raw_line.trim()
+        if pending.len() == 0u64 && (trimmed.starts_with("#") || trimmed.starts_with(";")) {
+            continue
+        }
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let line: str = if pending.len() > 0u64 {
+            "$pending $trimmed"
+        } else {
+            trimmed.clone()
+        }
+        pending = ""
+        if line.ends_with("\\") {
+            pending = line[0u64..line.len() - 1u64].trim_end()
+            continue
+        }
+        if service_text_mentions_path(line, config_path, false) {
+            return Option.Some(HookdService.Systemd { unit: unit_name.clone(), user })
+        }
+    }
+    if pending.len() > 0u64 && service_text_mentions_path(pending, config_path, false) {
+        return Option.Some(HookdService.Systemd { unit: unit_name.clone(), user })
+    }
+    Option.None
+}
+
+fn systemd_dirs() -> Vec<(str, bool)> needs { std.sys.Env } {
+    let dirs: Vec<(str, bool)> = Vec.new()
+    match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(xdg) => dirs.push((std.path.join_in(.Posix, xdg, "systemd/user"), true)),
+        .None => {},
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => dirs.push((std.path.join_in(.Posix, home, ".config/systemd/user"), true)),
+        .None => {},
+    }
+    dirs.push(("/etc/systemd/user", true))
+    dirs.push(("/usr/lib/systemd/user", true))
+    dirs.push(("/lib/systemd/user", true))
+    dirs.push(("/etc/systemd/system", false))
+    dirs.push(("/run/systemd/system", false))
+    dirs.push(("/usr/lib/systemd/system", false))
+    dirs.push(("/lib/systemd/system", false))
+    dirs
+}
+
+priv fn list_dir_quiet(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new(),
+    }
+}
+
+priv fn read_text_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some { value: std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Finds a systemd service unit whose definition references `config_path`.
+pub fn detect_systemd_service(config_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = service_config_path_candidates(config_path)
+    if paths.len() == 0u64 {
+        return Option.None
+    }
+    let dirs: Vec<(str, bool)> = systemd_dirs()
+    for pair in dirs {
+        let (dir, user) = pair
+        let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir.clone())
+        for entry in entries {
+            if entry.kind is std.sys.FileKind.Dir {
+                continue
+            }
+            let name: str = entry.name.clone()
+            if !name.ends_with(".service") {
+                continue
+            }
+            let file_path: str = std.path.join(dir.clone(), name.clone())
+            let text_opt: Option<str> = read_text_quiet(file_path)
+            let .Some(text) = text_opt else {
+                continue
+            }
+            for i in 0..paths.len() {
+                match parse_systemd_service_for_config(name.clone(), user, text.clone(), paths[i].clone()) {
+                    .Some(service) => return Option.Some(service),
+                    .None => {},
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Extracts the first `<key>Label</key><string>...</string>` value from a launchd plist.
+pub fn launchd_plist_label(text: str) -> Option<str> {
+    let key: str = "<key>Label</key>"
+    let key_at: Option<u64> = find_text_from(text, key, 0u64)
+    let .Some(key_pos) = key_at else {
+        return Option.None
+    }
+    let after_key: str = text[key_pos + key.len()..]
+    let open: str = "<string>"
+    let open_at: Option<u64> = find_text_from(after_key, open, 0u64)
+    let .Some(open_pos) = open_at else {
+        return Option.None
+    }
+    let inner: str = after_key[open_pos + open.len()..]
+    let close: str = "</string>"
+    let close_at: Option<u64> = find_text_from(inner, close, 0u64)
+    let .Some(close_pos) = close_at else {
+        return Option.None
+    }
+    let label: str = inner[0u64..close_pos].trim()
+    if label.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some(label.clone())
+    }
+}
+
+pub fn parse_launchd_plist_for_config(
+    domain: str,
+    fallback_label: str,
+    text: str,
+    config_path: str,
+) -> Option<HookdService> {
+    if !service_text_mentions_path(text, config_path, false) {
+        return Option.None
+    }
+    let label: str = launchd_plist_label(text) ?? fallback_label.clone()
+    Option.Some(HookdService.Launchd { label, domain: domain.clone() })
+}
+
+/// Finds a launchd daemon or agent plist whose arguments reference `config_path`.
+pub fn detect_launchd_service(config_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = service_config_path_candidates(config_path)
+    if paths.len() == 0u64 {
+        return Option.None
+    }
+    let dirs: Vec<(str, str)> = Vec.new()
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => dirs.push((std.path.join_in(.Posix, home, "Library/LaunchAgents"), "gui")),
+        .None => {},
+    }
+    dirs.push(("/Library/LaunchAgents", "gui"))
+    dirs.push(("/Library/LaunchDaemons", "system"))
+    for pair in dirs {
+        let (dir, domain) = pair
+        let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir.clone())
+        for entry in entries {
+            if entry.kind is std.sys.FileKind.Dir {
+                continue
+            }
+            let name: str = entry.name.clone()
+            if !name.ends_with(".plist") {
+                continue
+            }
+            let fallback_label: str = name[0u64..name.len() - 6u64]
+            let file_path: str = std.path.join(dir.clone(), name.clone())
+            let text_opt: Option<str> = read_text_quiet(file_path)
+            let .Some(text) = text_opt else {
+                continue
+            }
+            for i in 0..paths.len() {
+                match parse_launchd_plist_for_config(domain.clone(), fallback_label.clone(), text.clone(), paths[i].clone()) {
+                    .Some(service) => return Option.Some(service),
+                    .None => {},
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Parses `Name<TAB>State<TAB>PathName` lines emitted by the Windows service query.
+pub fn parse_windows_service_list_for_config(output: str, config_path: str) -> Option<HookdService> {
+    let lines: Vec<str> = output.lines()
+    for raw_line in lines {
+        let line: str = raw_line.trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 3u64 {
+            continue
+        }
+        let name: str = parts[0].trim()
+        let state: str = parts[1].trim()
+        let path: str = parts[2].trim()
+        if name.len() == 0u64 || path.len() == 0u64 {
+            continue
+        }
+        if state.len() > 0u64 && !std.text.eq_ignore_ascii_case(state, "Running") {
+            continue
+        }
+        if service_text_mentions_path(path, config_path, true) {
+            return Option.Some(HookdService.WindowsService { name: name.clone() })
+        }
+    }
+    Option.None
+}
+
+/// Parses `reg.exe query ... /s /v ImagePath` output for a service whose ImagePath references
+/// `config_path`.
+pub fn parse_windows_service_registry_for_config(output: str, config_path: str) -> Option<HookdService> {
+    let current: str = ""
+    let lines: Vec<str> = output.lines()
+    for raw_line in lines {
+        let line: str = raw_line.trim()
+        let lower: str = std.text.lower(line)
+        if lower.starts_with("hkey_local_machine\\") {
+            let parts: Vec<str> = line.split("\\Services\\")
+            if parts.len() >= 2u64 {
+                let rest_parts: Vec<str> = parts[1].split("\\")
+                if rest_parts.len() >= 1u64 {
+                    current = rest_parts[0].trim()
+                } else {
+                    current = ""
+                }
+            } else {
+                current = ""
+            }
+        } else if current.len() > 0u64 && lower.contains("imagepath")
+            && service_text_mentions_path(line, config_path, true) {
+            return Option.Some(HookdService.WindowsService { name: current.clone() })
+        }
+    }
+    Option.None
+}
+
+priv fn run_output_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    try {
+        Option.Some { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+/// Finds a Windows service whose command line references `config_path`.
+pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let paths: Vec<str> = service_config_path_candidates(config_path)
+    if paths.len() == 0u64 {
+        return Option.None
+    }
+    match find_powershell_for_windows() {
+        .Some(exe) => {
+            let cmd: std.sys.Command = std.sys.command(exe)
+            std.sys.arg(mut cmd, "-NoLogo")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, r#"Get-CimInstance Win32_Service | ForEach-Object { $_.Name + [char]9 + $_.State + [char]9 + $_.PathName }"#)
+            match run_output_opt(cmd) {
+                .Some(out) => {
+                    for i in 0..paths.len() {
+                        match parse_windows_service_list_for_config(out.stdout.clone(), paths[i].clone()) {
+                            .Some(service) => return Option.Some(service),
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let reg: std.sys.Command = std.sys.command("reg.exe")
+    std.sys.arg(mut reg, "query")
+    std.sys.arg(mut reg, r#"HKLM\SYSTEM\CurrentControlSet\Services"#)
+    std.sys.arg(mut reg, "/s")
+    std.sys.arg(mut reg, "/v")
+    std.sys.arg(mut reg, "ImagePath")
+    match run_output_opt(reg) {
+        .Some(out) => {
+            for i in 0..paths.len() {
+                match parse_windows_service_registry_for_config(out.stdout.clone(), paths[i].clone()) {
+                    .Some(service) => return Option.Some(service),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    Option.None
+}
+
+/// Detects a host service that runs hookd with `config_path` on the current platform.
+pub fn detect_hookd_service(config_path: str) -> Option<HookdService> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    match std.os.target() {
+        .Linux => detect_systemd_service(config_path),
+        .MacOs => detect_launchd_service(config_path),
+        .Windows => detect_windows_service(config_path),
+        .Wasm => Option.None,
+    }
+}
+
+/// Wraps a POSIX shell restart command so it escalates only when needed: root and already
+/// running user services run directly, passwordless sudo is used without prompting, a direct
+/// service manager call is tried next, and otherwise explains why elevation is needed before
+/// requesting it.
+priv fn sh_restart_with_elevation(base: str, macos: bool, subject: str) -> str {
+    let ask: str = if macos {
+        "sudo $base || doas $base || osascript -e \"do shell script \\\"$base\\\" with administrator privileges\""
+    } else {
+        "sudo $base || doas $base || pkexec $base"
+    }
+    let notice: str = "echo \"hookd: restarting $subject after upgrade requires administrator privileges\" >&2"
+    "if [ \"$$(id -u)\" -eq 0 ]; then $base; elif sudo -n true 2>/dev/null; then sudo -n $base; elif $base 2>/dev/null; then :; else $notice; $ask; fi"
+}
+
+/// Platform-specific command that restarts `service` using its existing definition, requesting
+/// privilege elevation only when that service needs it.
+pub fn service_restart_command(service: HookdService, shell: ShellKind) -> str {
+    match service {
+        .Systemd { unit, user } => {
+            let base: str = if user {
+                "systemctl --user restart $unit"
+            } else {
+                "systemctl restart $unit"
+            }
+            if user {
+                base
+            } else {
+                sh_restart_with_elevation(base, false, "system service $unit")
+            }
+        },
+        .Launchd { label, domain } => {
+            let base: str = if domain == "system" {
+                "launchctl kickstart -k system/$label"
+            } else {
+                "launchctl kickstart -k gui/$$(id -u)/$label"
+            }
+            if domain == "system" {
+                sh_restart_with_elevation(base, true, "system launchd daemon $label")
+            } else {
+                base
+            }
+        },
+        .WindowsService { name } => {
+            let inner_name: str = name.replace("'", "''")
+            match shell {
+                .Ps => {
+                    let direct: str = "Restart-Service -Name \"$name\" -ErrorAction Stop"
+                    let notice: str = "[Console]::Error.WriteLine(\"hookd: restarting Windows service '$inner_name' after upgrade requires administrator privileges\")"
+                    let elevated: str = "Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList \"-NoProfile -Command Restart-Service -Name '$inner_name'\""
+                    "try { $direct } catch { $notice; $$r = $elevated; if ($$r.ExitCode -ne 0) { exit $$r.ExitCode } }"
+                },
+                _ => {
+                    let direct: str = "net stop \"$name\" && net start \"$name\""
+                    let notice: str = "echo hookd: restarting Windows service $name after upgrade requires administrator privileges 1>&2"
+                    let elevated: str = "( $notice & powershell -NoLogo -NoProfile -NonInteractive -Command \"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile -Command Restart-Service -Name ''$inner_name'''\" )"
+                    "($direct || $elevated)"
+                },
+            }
+        },
+    }
+}
+
+/// Script for the init example's self-upgrade command: upgrade, then restart the detected
+/// service only after a successful upgrade so it continues with the same settings.
+pub fn self_upgrade_script_for(service: Option<HookdService>, shell: ShellKind) -> str {
+    match service {
+        .None => "hookd upgrade",
+        .Some(found) => {
+            let restart: str = service_restart_command(found, shell)
+            match shell {
+                .Ps => "hookd upgrade; if ($$LASTEXITCODE -eq 0) { $restart }",
+                .Cmd | .Sh => "hookd upgrade && $restart",
+            }
+        },
+    }
+}

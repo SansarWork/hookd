@@ -844,8 +844,15 @@ mappings, concurrency and pending strategies, container package filtering, inlin
 Podman/Systemd Quadlet deployment, and an active self-update scope for
 `[github]:SansarWork/hookd` that runs `hookd upgrade` on `release.published`. The self-update
 command uses `ps:` on Windows when PowerShell is available, `cmd:` on Windows otherwise, and
-`sh:` elsewhere. Optional server and command entries are included as comments to uncomment and
-edit. Existing files are not overwritten unless `-f`/`--force` is given.
+`sh:` elsewhere. If `hookd init` finds a host service running hookd with the target config path
+(systemd units on Linux, launchd plists on macOS, or Windows services), the generated command
+also restarts that service after a successful upgrade so it continues with the same settings.
+User-space services restart without elevation; system services run directly when already root,
+use passwordless `sudo -n` without prompting when available, and otherwise explain why
+administrator privileges are needed before requesting elevation through `sudo`, `doas`,
+`pkexec`, or macOS administrator authorization (and Windows UAC when needed). Optional server
+and command entries are included as comments to uncomment and edit.
+Existing files are not overwritten unless `-f`/`--force` is given.
 
 ```sh
 ./hookd init
@@ -1268,6 +1275,7 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   dispatch.
 - `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, `init`, `completions`, and `upgrade` subcommand implementations, including the annotated `init` config.
 - `upgrade.blood` — self-update asset selection, release SHA-256 verification, and atomic real-path executable replacement.
+- `service.blood` — host service detection for the config path being initialized (systemd, launchd, Windows services) and service restart scripts for self-update.
 - `completions.blood` — bash, zsh, and fish completion script generation (`hookd completions`).
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.
@@ -1294,7 +1302,7 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
 - `telemetry.blood` — OpenTelemetry settings from `OTEL_*` via `otel.http.Config.from_env`,
   per-delivery trace sessions, span and metric recording, OTLP flushing, and the shareable
   `Telemetry` service (`FromSettings` / `Disabled` layers).
-- `cli_tests.blood`, `completions_tests.blood`, `upgrade_tests.blood`,
+- `cli_tests.blood`, `completions_tests.blood`, `upgrade_tests.blood`, `service_tests.blood`,
   `config_tests.blood`, `diagnostics_tests.blood`, `yaml_source_tests.blood`,
   `webhook_tests.blood`, `provider_tests.blood`, `telemetry_tests.blood`, `quadlet_tests.blood`, `dedup_tests.blood`,
   `concurrency_tests.blood`, `shutdown_tests.blood`, `executor_tests.blood`, `reload_tests.blood`,
