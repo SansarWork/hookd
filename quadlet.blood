@@ -49,12 +49,12 @@ priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
         .Some(raw) => {
             let trimmed: str = raw.trim()
             if trimmed.len() > 0u64 {
-                Option.Some(trimmed)
+                .Some(trimmed)
             } else {
-                Option.None
+                .None
             }
         },
-        .None => Option.None,
+        .None => .None,
     }
 }
 
@@ -90,7 +90,7 @@ pub fn quadlet_target_dir(q: QuadletConfig, default_user_mode: bool) -> str need
             .None => {
                 let err: ConfigError = ConfigError {
                     message: "cannot determine the home directory for user quadlets; set quadlet 'dir' explicitly",
-                    code: ErrorCode.CfgMissingHome,
+                    code: .CfgMissingHome,
                     hint: "set XDG_CONFIG_HOME or HOME, or add 'dir: /path/to/quadlets' under quadlet:",
                     trace: "quadlet.dir",
                 }
@@ -126,13 +126,13 @@ priv fn make_systemctl(user_mode: bool, args: [str]) -> std.sys.Command {
     command
 }
 
-struct QuadletStep {
-    ok: bool,
-    status: str,
-    timed_out: bool,
-    stdout: str,
-    stderr: str,
-    message: str,
+pub struct QuadletStep {
+    pub ok: bool,
+    pub status: str,
+    pub timed_out: bool,
+    pub stdout: str,
+    pub stderr: str,
+    pub message: str,
 }
 
 priv fn run_quadlet_step(command: std.sys.Command, timeout_secs: u64) -> QuadletStep needs { std.sys.Process } {
@@ -143,14 +143,14 @@ priv fn run_quadlet_step(command: std.sys.Command, timeout_secs: u64) -> Quadlet
     try {
         let out: std.sys.Output = std.sys.Process.run_status(cmd)?
         let exit_code: i64 = match out.status {
-            std.sys.Exit.Code { code } => code.to_i64(),
-            std.sys.Exit.Signal { .. } => -1i64,
-            std.sys.Exit.Unknown => -1i64,
+            .Code { code } => code.to_i64(),
+            .Signal => -1i64,
+            .Unknown => -1i64,
         }
         let status_text: str = match out.status {
-            std.sys.Exit.Code { code } => "exit $code",
-            std.sys.Exit.Signal { number } => "signal $number",
-            std.sys.Exit.Unknown => "unknown",
+            .Code { code } => "exit $code",
+            .Signal { number } => "signal $number",
+            .Unknown => "unknown",
         }
         let ok: bool = exit_code == 0i64 && !out.timed_out
         QuadletStep {
@@ -163,7 +163,7 @@ priv fn run_quadlet_step(command: std.sys.Command, timeout_secs: u64) -> Quadlet
         }
     } catch {
         std.sys.IoError { kind, path } => {
-            let timed_out: bool = kind is std.sys.IoKind.TimedOut
+            let timed_out: bool = kind is .TimedOut
             QuadletStep {
                 ok: false,
                 status: if timed_out { "timeout" } else { "spawn error" },

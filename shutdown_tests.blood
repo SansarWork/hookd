@@ -1,12 +1,12 @@
 namespace hookd
 
 test "signal_name maps watched signals" {
-    assert signal_name(std.sys.Signal.Int) == "SIGINT"
-    assert signal_name(std.sys.Signal.Term) == "SIGTERM"
-    assert signal_name(std.sys.Signal.Hup) == "SIGHUP"
-    assert signal_name(std.sys.Signal.Quit) == "SIGQUIT"
-    assert signal_name(std.sys.Signal.Usr1) == "SIGUSR1"
-    assert signal_name(std.sys.Signal.Usr2) == "SIGUSR2"
+    assert signal_name(.Int) == "SIGINT"
+    assert signal_name(.Term) == "SIGTERM"
+    assert signal_name(.Hup) == "SIGHUP"
+    assert signal_name(.Quit) == "SIGQUIT"
+    assert signal_name(.Usr1) == "SIGUSR1"
+    assert signal_name(.Usr2) == "SIGUSR2"
 }
 
 test "shutdown tracker logs signal and drained/cancelled counts" {
@@ -39,12 +39,12 @@ test "shutdown tracker logs nothing when no signal was received" {
 
 test "drain watch layer logs and forwards SIGTERM" {
     provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
-        let sig = std.sys.Signals.open([std.sys.Signal.Term])?
+        let sig = std.sys.Signals.open([.Term])?
         defer { std.sys.Signals.close(move sig) ?? () }
         provide { ShutdownTracker.Live, DeliveryExecutor.Queue, Signals.DrainWatch(7u64) } {
-            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            std.sys.Signals.Test.inject(.Term)
             let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(sig)?
-            assert got is .Some { .. }
+            assert got is .Some
             let err: str = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("hookd: SIGTERM received; draining 0 in-flight delivery(ies) (timeout 7s)")
         }

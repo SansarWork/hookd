@@ -55,8 +55,8 @@ priv fn shutdown_signal_log(
         message: message.clone(),
         status: if repeated { "already_draining" } else { "draining" },
         signal: signal.clone(),
-        in_flight: Option.Some(in_flight),
-        drain_secs: Option.Some(drain_secs),
+        in_flight: .Some(in_flight),
+        drain_secs: .Some(drain_secs),
     }
     emit_message_log(format, record, "hookd: $message")
 }
@@ -82,8 +82,8 @@ priv fn shutdown_finish_log(
         level: "info",
         message: message.clone(),
         status: "drained",
-        drained: Option.Some(drained),
-        pending: Option.Some(pending),
+        drained: .Some(drained),
+        pending: .Some(pending),
     }
     emit_message_log(format, record, "hookd: $message")
 }

@@ -1,6 +1,6 @@
 namespace hookd
 
-const EXAMPLE_CONFIG: str = r#"# hookd.yaml - commands to run when GitHub webhook events arrive.
+pub const EXAMPLE_CONFIG: str = r#"# hookd.yaml - commands to run when GitHub webhook events arrive.
 #
 # Point a GitHub repository or organization webhook at:
 #   http://<host>:<port><path>   (Content type: application/json)
@@ -182,20 +182,15 @@ octocat/hello-world:
 /// Selects the shell used by the self-upgrade command in the generated init example:
 /// PowerShell on Windows when available, Windows CMD otherwise, and POSIX `sh` elsewhere.
 pub fn init_example_shell(os: std.os.Os, ps_available: bool) -> ShellKind {
-    if os is std.os.Os.Windows {
+    if os is .Windows {
         if ps_available {
-            ShellKind.Ps
+            .Ps
         } else {
-            ShellKind.Cmd
+            .Cmd
         }
     } else {
-        ShellKind.Sh
+        .Sh
     }
-}
-
-/// Renders the init example config with the given shell for the self-upgrade command.
-pub fn init_example_config_for(shell: ShellKind) -> str {
-    init_example_config_for_service(shell, Option.None)
 }
 
 /// Renders the init example config with the selected shell and optional detected host service
@@ -224,11 +219,6 @@ pub fn init_example_shell_for_host() -> ShellKind needs { std.sys.Env, std.sys.F
     }
 }
 
-/// Renders the init example config adapted to the current host environment.
-pub fn init_example_config_for_host() -> str needs { std.sys.Env, std.sys.Fs } {
-    init_example_config_for(init_example_shell_for_host())
-}
-
 /// Renders the init example config for `config_path`, including a service restart after
 /// self-update when a host service runs hookd with that config path.
 pub fn init_example_config_for_host_at(config_path: str) -> str needs {
@@ -246,16 +236,6 @@ priv fn load_config_for(opts: Options, default_user_mode: bool) -> Config needs 
     load_config_file_for_host(path, default_user_mode)?
 }
 
-priv fn no_positionals(cmd: str, opts: Options) fails { ConfigError } {
-    for use in opts.arg_uses {
-        if use.name == "positional" {
-            fail cli_error_from_use(
-                use, 
-                issue(ErrorCode.CliPositional, "'$cmd' does not take positional arguments (got '${use.value}')", "remove the extra argument or run 'hookd --help' for usage"))
-        }
-    }
-}
-
 priv fn reject_disallowed(cmd: str, opts: Options, allowed: [str]) fails { ConfigError } {
     match first_disallowed_arg(opts, allowed) {
         .Some(use) => {
@@ -265,7 +245,7 @@ priv fn reject_disallowed(cmd: str, opts: Options, allowed: [str]) fails { Confi
             } else {
                 "'$cmd' does not accept ${use.name}"
             }
-            let code: ErrorCode = if positional { ErrorCode.CliPositional } else { ErrorCode.CliDisallowedOption }
+            let code: ErrorCode = if positional { .CliPositional } else { .CliDisallowedOption }
             let hint: str = if positional {
                 "remove the extra argument or run 'hookd --help' for usage"
             } else {
@@ -275,12 +255,6 @@ priv fn reject_disallowed(cmd: str, opts: Options, allowed: [str]) fails { Confi
         },
         .None => {},
     }
-}
-
-priv fn has_serve_options(opts: Options) -> bool {
-    opts.host.len() > 0u64 || opts.port is .Some(_) || opts.path.len() > 0u64
-        || opts.provider.len() > 0u64
-        || opts.secret is .Some(_) || opts.secret_env.len() > 0u64
 }
 
 priv fn prepare_serve_config(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
@@ -306,7 +280,7 @@ pub fn cmd_serve(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.H
     if prepare_delivery_log_with_retention(log_path, capture_retention_ms) is .Some(message) {
         let err: ConfigError = ConfigError {
             message,
-            code: ErrorCode.IoFile,
+            code: .IoFile,
             hint: "check that the directory next to the config is writable, and that an existing delivery log is a valid SQLite file",
             file: log_path.clone(),
         }
@@ -475,9 +449,9 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
             let message: str = "'$target' already exists (use --force or -f to overwrite)"
             let hint: str = "pass --force (or -f) to overwrite it or choose another path"
             let err: ConfigError = if positionals.len() == 1u64 {
-                cli_error_from_use(positionals[0].clone(), issue(ErrorCode.IoAlreadyExists, message, hint))
+                cli_error_from_use(positionals[0].clone(), issue(.IoAlreadyExists, message, hint))
             } else {
-                cli_error_at(0u64,  "", issue(ErrorCode.IoAlreadyExists, message, hint))
+                cli_error_at(0u64,  "", issue(.IoAlreadyExists, message, hint))
             }
             fail err
         }
@@ -487,7 +461,7 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
             std.sys.IoError { kind, path } => {
                 let err: ConfigError = ConfigError {
                     message: "cannot write '$target': ${std.sys.IoKind.message(kind)}: $path",
-                    code: ErrorCode.IoFile,
+                    code: .IoFile,
                     hint: "check the target directory and its permissions, or choose another path",
                     file: target.clone(),
                 }
@@ -514,7 +488,7 @@ pub fn cmd_completions(opts: Options) -> u8 needs { std.sys.Host } {
             let err: ConfigError = cli_error_for_command(
                 opts,
                 "completions",
-                issue(ErrorCode.CliMissingRequired, "'completions' requires a shell name (bash, zsh or fish)", "pass bash, zsh or fish, for example 'hookd completions bash'"))
+                issue(.CliMissingRequired, "'completions' requires a shell name (bash, zsh or fish)", "pass bash, zsh or fish, for example 'hookd completions bash'"))
             fail err
         }
         if positionals.len() > 1u64 {
@@ -589,7 +563,7 @@ priv fn read_test_payload(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
             std.sys.IoError { kind, path: p } => {
                 let err: ConfigError = ConfigError {
                     message: "cannot read stdin: ${std.sys.IoKind.message(kind)}: $p",
-                    code: ErrorCode.IoFile,
+                    code: .IoFile,
                     hint: "check standard input, or pass --payload PATH with a JSON file",
                 }
                 fail err
@@ -601,7 +575,7 @@ priv fn read_test_payload(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
             std.Malformed { .. } => {
                 let err: ConfigError = ConfigError {
                     message: "stdin is not valid UTF-8",
-                    code: ErrorCode.IoEncoding,
+                    code: .IoEncoding,
                     hint: "send UTF-8 JSON on standard input",
                 }
                 fail err
@@ -614,7 +588,7 @@ priv fn read_test_payload(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
             std.sys.IoError { kind, path: p } => {
                 let err: ConfigError = ConfigError {
                     message: "cannot read payload '$path': ${std.sys.IoKind.message(kind)}: $p",
-                    code: ErrorCode.IoFile,
+                    code: .IoFile,
                     hint: "check that the payload file exists and is readable",
                     file: path.clone(),
                 }
@@ -623,7 +597,7 @@ priv fn read_test_payload(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } 
             std.Malformed { .. } => {
                 let err: ConfigError = ConfigError {
                     message: "payload '$path' is not valid UTF-8",
-                    code: ErrorCode.IoEncoding,
+                    code: .IoEncoding,
                     hint: "save the payload as UTF-8 JSON",
                     file: path.clone(),
                 }
@@ -650,7 +624,7 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
         let err: ConfigError = cli_error_for_option(
             opts, 
             "--event", 
-            issue(ErrorCode.CliInvalidValue, "invalid --event '$event': use EVENT or EVENT.ACTION, e.g. issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened"))
+            issue(.CliInvalidValue, "invalid --event '$event': use EVENT or EVENT.ACTION, e.g. issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened"))
         fail err
     }
     let name: str = parts[0].clone()
@@ -658,12 +632,12 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
         let err: ConfigError = cli_error_for_option(
             opts, 
             "--event", 
-            issue(ErrorCode.CliInvalidValue, "invalid --event '$event': use a concrete event like push, issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened (wildcards are not allowed here)"))
+            issue(.CliInvalidValue, "invalid --event '$event': use a concrete event like push, issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened (wildcards are not allowed here)"))
         fail err
     }
     let explicit_action: Option<str> = match parts.len() {
-        2u64 => Option.Some(parts[1].clone()),
-        _ => Option.None,
+        2u64 => .Some(parts[1].clone()),
+        _ => .None,
     }
     let final_action: Option<str> = if action_flag.len() > 0u64 {
         let probe: str = "event.${action_flag}"
@@ -671,10 +645,10 @@ priv fn parse_test_event(event: str, action_flag: str, opts: Options) -> (str, O
             let err: ConfigError = cli_error_for_option(
                 opts, 
                 "--action", 
-                issue(ErrorCode.CliInvalidValue, "invalid --action '${action_flag}': use lowercase letters, digits and '_'", "pass an event action such as opened or published"))
+                issue(.CliInvalidValue, "invalid --action '${action_flag}': use lowercase letters, digits and '_'", "pass an event action such as opened or published"))
             fail err
         }
-        Option.Some(action_flag.clone())
+        .Some(action_flag.clone())
     } else {
         explicit_action
     }
@@ -779,7 +753,7 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             let err: ConfigError = cli_error_for_command(
                 opts, 
                 "test", 
-                issue(ErrorCode.CliMissingRequired, "'test' requires --event EVENT (e.g. --event issues.opened)", "pass --event with a supported provider event name, for example --event issues.opened"))
+                issue(.CliMissingRequired, "'test' requires --event EVENT (e.g. --event issues.opened)", "pass --event with a supported provider event name, for example --event issues.opened"))
             fail err
         }
         let cfg: Config = load_config_for(opts, default_user_mode)?
@@ -791,7 +765,7 @@ priv fn cmd_test_run(opts: Options, default_user_mode: bool) -> u8 needs { std.s
             let err: ConfigError = cli_error_for_option(
                 opts, 
                 "--repository", 
-                issue(ErrorCode.CliInvalidValue, "invalid --repository '${opts.repository}': use a fully qualified name like octocat/hello-world (wildcards are not allowed here)", "pass a repository name with at least two '/'-separated parts, for example octocat/hello-world"))
+                issue(.CliInvalidValue, "invalid --repository '${opts.repository}': use a fully qualified name like octocat/hello-world (wildcards are not allowed here)", "pass a repository name with at least two '/'-separated parts, for example octocat/hello-world"))
             fail err
         }
         let payload: str = read_test_payload(opts.payload)?
@@ -877,7 +851,7 @@ pub fn cmd_deliveries(opts: Options) -> u8 needs { std.sys.Host } {
             return 0u8
         }
         let listed: CaptureList = provide { DeliveryLog.Sqlite(log_path.clone()) } {
-            DeliveryLog.list_captures(opts.status.clone())
+            DeliveryLog.list_captures(opts.status)
         }
         match listed {
             .Loaded { items } => {
@@ -887,7 +861,7 @@ pub fn cmd_deliveries(opts: Options) -> u8 needs { std.sys.Host } {
                 }
                 say("captured deliveries: ${items.len()}\n")
                 for item in items {
-                    let vars: EventVars = captured_event_vars(item, Provider.GitHub)
+                    let vars: EventVars = captured_event_vars(item, .GitHub)
                     let delivery_label: str = if item.delivery.len() > 0u64 {
                         item.delivery.clone()
                     } else {
@@ -913,7 +887,7 @@ pub fn cmd_deliveries(opts: Options) -> u8 needs { std.sys.Host } {
             .Failed { message } => {
                 let err: ConfigError = ConfigError {
                     message,
-                    code: ErrorCode.IoFile,
+                    code: .IoFile,
                     hint: "check that the delivery log is a readable SQLite database; run 'hookd serve' once to migrate it",
                     file: log_path.clone(),
                 }
@@ -945,7 +919,7 @@ priv fn cmd_replay_run(opts: Options, default_user_mode: bool) -> u8 needs { std
             let err: ConfigError = cli_error_for_command(
                 opts,
                 "replay",
-                issue(ErrorCode.CliMissingRequired, "'replay' requires --delivery ID", "pass a captured delivery id or capture number, for example --delivery d-123; list captures with 'hookd deliveries'"))
+                issue(.CliMissingRequired, "'replay' requires --delivery ID", "pass a captured delivery id or capture number, for example --delivery d-123; list captures with 'hookd deliveries'"))
             fail err
         }
         let cfg: Config = load_config_for(opts, default_user_mode)?
@@ -953,7 +927,7 @@ priv fn cmd_replay_run(opts: Options, default_user_mode: bool) -> u8 needs { std
         if !(std.sys.Fs.exists(log_path.clone()) ?? false) {
             let err: ConfigError = ConfigError {
                 message: "no captured delivery '${opts.delivery}' in '$log_path': delivery log does not exist",
-                code: ErrorCode.IoFile,
+                code: .IoFile,
                 hint: "enable capture with server.capture.enabled: true and run 'hookd serve', or pass --config pointing at the server config",
                 file: log_path.clone(),
             }
@@ -968,7 +942,7 @@ priv fn cmd_replay_run(opts: Options, default_user_mode: bool) -> u8 needs { std
             .Missing => {
                 let err: ConfigError = ConfigError {
                     message: "no captured delivery '${opts.delivery}' in '$log_path'",
-                    code: ErrorCode.IoFile,
+                    code: .IoFile,
                     hint: "run 'hookd deliveries' to list captured deliveries",
                     file: log_path.clone(),
                 }
@@ -977,7 +951,7 @@ priv fn cmd_replay_run(opts: Options, default_user_mode: bool) -> u8 needs { std
             .Failed { message } => {
                 let err: ConfigError = ConfigError {
                     message,
-                    code: ErrorCode.IoFile,
+                    code: .IoFile,
                     hint: "check that the delivery log is a readable SQLite database; run 'hookd serve' once to migrate it",
                     file: log_path.clone(),
                 }
@@ -999,7 +973,7 @@ priv fn cmd_replay_run(opts: Options, default_user_mode: bool) -> u8 needs { std
             say("sender: ${vars.sender}\n")
         }
         if opts.dry_run {
-            return print_dry_run_results(cfg, vars, item.payload.clone())
+            return print_dry_run_results(cfg, vars, item.payload)
         }
         execute_and_report(cfg, vars, item.payload)
     } catch {

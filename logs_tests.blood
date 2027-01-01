@@ -1,9 +1,9 @@
 namespace hookd
 
 test "log formats canonicalize case-insensitively and default to text" {
-    assert canonical_log_format("json") == Option.Some("json")
-    assert canonical_log_format(" JSON ") == Option.Some("json")
-    assert canonical_log_format("Text") == Option.Some("text")
+    assert canonical_log_format("json") == .Some("json")
+    assert canonical_log_format(" JSON ") == .Some("json")
+    assert canonical_log_format("Text") == .Some("text")
     assert canonical_log_format("yaml") is .None
     assert canonical_log_format("") is .None
     assert is_json_log_format("json")
@@ -65,7 +65,7 @@ test "webhook deliveries emit JSON lines when server.log_format is json" {
             let tmp = std.r#test.TempDir.with_prefix("hookd-json-delivery")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-            assert prepare_delivery_log(log_path.clone()) is .None
+            assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
             let cfg = Config {
                 server: ServerConfig { secret: "test-secret", log_format: "json", cwd: "/tmp", timeout_secs: 5 },
                 repositories: [
@@ -75,7 +75,7 @@ test "webhook deliveries emit JSON lines when server.log_format is json" {
                             CommandConfig {
                                 name: "ok"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "true"
                             },
                         ]
@@ -89,10 +89,10 @@ test "webhook deliveries emit JSON lines when server.log_format is json" {
                     let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
                     let sig: str = std.enc.hex_str(tag)
                     let headers: str = "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-json-delivery\r\nX-Hub-Signature-256: sha256=$sig"
-                    assert http.call(http.Method.Post, "/", headers, body).status == 202u16
-                    assert http.call(http.Method.Post, "/", headers, body).status == 200u16
+                    assert http.call(.Post, "/", headers, body).status == 202u16
+                    assert http.call(.Post, "/", headers, body).status == 200u16
                     let bad_headers: str = "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-bad\r\nX-Hub-Signature-256: sha256=bad"
-                    assert http.call(http.Method.Post, "/", bad_headers, body).status == 401u16
+                    assert http.call(.Post, "/", bad_headers, body).status == 401u16
                 }
             }
             let err: str = std.sys.Stdio.Capture.stderr_text()?
@@ -105,17 +105,17 @@ test "webhook deliveries emit JSON lines when server.log_format is json" {
             assert accepted.delivery == "d-json-delivery"
             assert accepted.repository == "ada/demo"
             assert accepted.provider == "github"
-            assert accepted.http_status == Option.Some(202u16)
+            assert accepted.http_status == .Some(202u16)
             let duplicate: JsonDeliveryLog = std.json.decode<JsonDeliveryLog>(lines[1])?
             assert duplicate.status == "duplicate"
             assert duplicate.event == "push"
             assert duplicate.delivery == "d-json-delivery"
-            assert duplicate.http_status == Option.Some(200u16)
+            assert duplicate.http_status == .Some(200u16)
             let rejected: JsonDeliveryLog = std.json.decode<JsonDeliveryLog>(lines[2])?
             assert rejected.status == "rejected"
             assert rejected.level == "warn"
             assert rejected.delivery == "d-bad"
-            assert rejected.http_status == Option.Some(401u16)
+            assert rejected.http_status == .Some(401u16)
         }
     }
 }
@@ -126,7 +126,7 @@ test "executor emits JSON command results when server.log_format is json" {
             let tmp = std.r#test.TempDir.with_prefix("hookd-json-exec")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-            assert prepare_delivery_log(log_path.clone()) is .None
+            assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
             let cfg = Config {
                 server: ServerConfig {
                     log_format: "json",
@@ -141,7 +141,7 @@ test "executor emits JSON command results when server.log_format is json" {
                             CommandConfig {
                                 name: "leaky"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "echo json-secret; echo bad json-secret >&2; exit 1"
                             },
                         ]
@@ -192,12 +192,12 @@ test "shutdown logs use the selected JSON format" {
             let first: JsonMessageLog = std.json.decode<JsonMessageLog>(lines[0])?
             assert first.kind == "shutdown"
             assert first.signal == "SIGTERM"
-            assert first.in_flight == Option.Some(2u64)
-            assert first.drain_secs == Option.Some(15u64)
+            assert first.in_flight == .Some(2u64)
+            assert first.drain_secs == .Some(15u64)
             let second: JsonMessageLog = std.json.decode<JsonMessageLog>(lines[1])?
             assert second.status == "drained"
-            assert second.drained == Option.Some(1u64)
-            assert second.pending == Option.Some(1u64)
+            assert second.drained == .Some(1u64)
+            assert second.pending == .Some(1u64)
         }
     }
 }

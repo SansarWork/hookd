@@ -18,8 +18,8 @@ pub struct SystemdProbe {
 /// Host capabilities relevant to environment-specific configuration features.
 pub struct RuntimeSupport {
     pub os: std.os.Os
-    pub systemd_system: SystemdState = SystemdState.Absent
-    pub systemd_user: SystemdState = SystemdState.Absent
+    pub systemd_system: SystemdState = .Absent
+    pub systemd_user: SystemdState = .Absent
     pub systemd_system_detail: str = ""
     pub systemd_user_detail: str = ""
     pub sh_available: bool = false
@@ -65,20 +65,20 @@ priv fn interpret_systemctl_probe(
     timed_out: bool,
 ) -> SystemdProbe {
     if timed_out {
-        return SystemdProbe { state: SystemdState.Broken, detail: "systemctl is-system-running timed out" }
+        return SystemdProbe { state: .Broken, detail: "systemctl is-system-running timed out" }
     }
     let state: str = first_line(stdout_text)
     let err: str = first_line(stderr_text)
     if exit_code == 0i64 {
         if state.len() == 0u64 || state == "running" {
-            return SystemdProbe { state: SystemdState.Ready, detail: "" }
+            return SystemdProbe { state: .Ready, detail: "" }
         }
-        return SystemdProbe { state: SystemdState.Broken, detail: "systemd reports state '$state'" }
+        return SystemdProbe { state: .Broken, detail: "systemd reports state '$state'" }
     }
     if err.contains("not been booted with systemd") || err.contains("not running systemd")
         || state.contains("not been booted with systemd") || state.contains("not running systemd") {
         return SystemdProbe {
-            state: SystemdState.Stopped,
+            state: .Stopped,
             detail: "systemd is not the init system (another init implementation may be running)",
         }
     }
@@ -91,21 +91,21 @@ priv fn interpret_systemctl_probe(
         } else {
             "system systemd manager is not running"
         }
-        return SystemdProbe { state: SystemdState.Stopped, detail }
+        return SystemdProbe { state: .Stopped, detail }
     }
     if state == "degraded" || state == "maintenance" || state == "starting"
         || state == "initializing" || state == "stopping" {
-        return SystemdProbe { state: SystemdState.Broken, detail: "systemd reports state '$state'" }
+        return SystemdProbe { state: .Broken, detail: "systemd reports state '$state'" }
     }
     if state == "offline" || state == "unknown" {
-        return SystemdProbe { state: SystemdState.Stopped, detail: "systemd reports state '$state'" }
+        return SystemdProbe { state: .Stopped, detail: "systemd reports state '$state'" }
     }
     if err.len() > 0u64 {
-        return SystemdProbe { state: SystemdState.Stopped, detail: err }
+        return SystemdProbe { state: .Stopped, detail: err }
     }
     let scope: str = if user_mode { "systemd user manager" } else { "systemd" }
     SystemdProbe {
-        state: SystemdState.Stopped,
+        state: .Stopped,
         detail: "$scope is not running (systemctl exited $exit_code)",
     }
 }
@@ -121,20 +121,20 @@ pub fn probe_systemd(user: bool) -> SystemdProbe needs { std.sys.Process } {
     try {
         let out: std.sys.Output = std.sys.Process.run_status(command)?
         let exit_code: i64 = match out.status {
-            std.sys.Exit.Code { code } => code.to_i64(),
-            std.sys.Exit.Signal { .. } => -1i64,
-            std.sys.Exit.Unknown => -1i64,
+            .Code { code } => code.to_i64(),
+            .Signal => -1i64,
+            .Unknown => -1i64,
         }
         interpret_systemctl_probe(user, out.stdout, out.stderr, exit_code, out.timed_out)
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind is std.sys.IoKind.NotFound {
-                SystemdProbe { state: SystemdState.Absent, detail: "systemctl was not found in PATH" }
-            } else if kind is std.sys.IoKind.TimedOut {
-                SystemdProbe { state: SystemdState.Broken, detail: "systemctl is-system-running timed out" }
+            if kind is .NotFound {
+                SystemdProbe { state: .Absent, detail: "systemctl was not found in PATH" }
+            } else if kind is .TimedOut {
+                SystemdProbe { state: .Broken, detail: "systemctl is-system-running timed out" }
             } else {
                 SystemdProbe {
-                    state: SystemdState.Broken,
+                    state: .Broken,
                     detail: "could not run systemctl: ${std.sys.IoKind.message(kind)}",
                 }
             }
@@ -146,18 +146,18 @@ pub fn probe_systemd(user: bool) -> SystemdProbe needs { std.sys.Process } {
 /// true (a config contains Quadlet commands).
 pub fn detect_runtime_support_for(check_systemd: bool) -> RuntimeSupport needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let os: std.os.Os = std.os.target()
-    let system_state: SystemdState = SystemdState.Absent
-    let user_state: SystemdState = SystemdState.Absent
+    let system_state: SystemdState = .Absent
+    let user_state: SystemdState = .Absent
     let system_detail: str = ""
     let user_detail: str = ""
-    if os == std.os.Os.Linux && check_systemd {
+    if os == .Linux && check_systemd {
         let system: SystemdProbe = probe_systemd(false)
         let user: SystemdProbe = probe_systemd(true)
         system_state = system.state
         user_state = user.state
         system_detail = system.detail
         user_detail = user.detail
-    } else if os != std.os.Os.Linux {
+    } else if os != .Linux {
         system_detail = "systemd is only available on Linux"
         user_detail = "systemd is only available on Linux"
     }
@@ -167,9 +167,9 @@ pub fn detect_runtime_support_for(check_systemd: bool) -> RuntimeSupport needs {
     let ps_available: bool = false
     let sh_detail: str = ""
     let ps_detail: str = ""
-    if os == std.os.Os.Linux || os == std.os.Os.MacOs {
+    if os == .Linux || os == .MacOs {
         sh_available = true
-    } else if os == std.os.Os.Windows {
+    } else if os == .Windows {
         cmd_available = true
         if find_sh_for_windows() is .Some(_) {
             sh_available = true
@@ -204,16 +204,16 @@ pub fn shell_environment_error(
     let os_name: str = platform_name(support.os)
     match kind {
         .Sh => {
-            if support.os == std.os.Os.Wasm {
+            if support.os == .Wasm {
                 let err: ConfigError = cfg_error_at(
                     node,
-                    ErrorCode.CfgUnsupportedPlatform,
+                    .CfgUnsupportedPlatform,
                     "'sh:' commands require a POSIX shell and process execution, which this host ($os_name) does not support",
                     "remove the command or run hookd on Linux, macOS or Windows with Git Bash",
                 )
-                return Option.Some(err)
+                return .Some(err)
             }
-            if support.os == std.os.Os.Windows {
+            if support.os == .Windows {
                 if !support.sh_available {
                     let detail: str = if support.sh_detail.len() > 0u64 {
                         support.sh_detail
@@ -222,53 +222,53 @@ pub fn shell_environment_error(
                     }
                     let err: ConfigError = cfg_error_at(
                         node,
-                        ErrorCode.CfgShellUnavailable,
+                        .CfgShellUnavailable,
                         "'sh:' commands on Windows require Git Bash: $detail",
                         "install Git for Windows and add sh.exe or bash.exe to PATH, or use 'cmd:' (Windows CMD) or 'ps:' (Windows PowerShell)",
                     )
-                    return Option.Some(err)
+                    return .Some(err)
                 }
             } else if !support.sh_available {
                 let err: ConfigError = cfg_error_at(
                     node,
-                    ErrorCode.CfgShellUnavailable,
+                    .CfgShellUnavailable,
                     "'sh:' commands require /bin/sh, which is not available on this host",
                     "install a POSIX shell or choose a shell supported by the target platform",
                 )
-                return Option.Some(err)
+                return .Some(err)
             }
-            Option.None
+            .None
         },
         .Cmd => {
-            if support.os != std.os.Os.Windows {
+            if support.os != .Windows {
                 let err: ConfigError = cfg_error_at(
                     node,
-                    ErrorCode.CfgUnsupportedPlatform,
+                    .CfgUnsupportedPlatform,
                     "'cmd:' commands use Windows CMD (cmd.exe) and are only supported on Windows, but this host is $os_name",
                     "use 'sh:' on Linux/macOS/Git Bash, or run hookd on Windows",
                 )
-                return Option.Some(err)
+                return .Some(err)
             }
             if !support.cmd_available {
                 let err: ConfigError = cfg_error_at(
                     node,
-                    ErrorCode.CfgShellUnavailable,
+                    .CfgShellUnavailable,
                     "'cmd:' commands require cmd.exe, which is not available on this host",
                     "repair the Windows installation or use 'sh:' with Git Bash or 'ps:' with Windows PowerShell",
                 )
-                return Option.Some(err)
+                return .Some(err)
             }
-            Option.None
+            .None
         },
         .Ps => {
-            if support.os != std.os.Os.Windows {
+            if support.os != .Windows {
                 let err: ConfigError = cfg_error_at(
                     node,
-                    ErrorCode.CfgUnsupportedPlatform,
+                    .CfgUnsupportedPlatform,
                     "'ps:' commands use Windows PowerShell and are only supported on Windows, but this host is $os_name",
                     "use 'sh:' on Linux/macOS/Git Bash, or run hookd on Windows",
                 )
-                return Option.Some(err)
+                return .Some(err)
             }
             if !support.ps_available {
                 let detail: str = if support.ps_detail.len() > 0u64 {
@@ -278,13 +278,13 @@ pub fn shell_environment_error(
                 }
                 let err: ConfigError = cfg_error_at(
                     node,
-                    ErrorCode.CfgShellUnavailable,
+                    .CfgShellUnavailable,
                     "'ps:' commands require Windows PowerShell: $detail",
                     "enable Windows PowerShell or install PowerShell, add powershell.exe or pwsh.exe to PATH, or use 'cmd:' or 'sh:' with Git Bash",
                 )
-                return Option.Some(err)
+                return .Some(err)
             }
-            Option.None
+            .None
         },
     }
 }
@@ -296,15 +296,15 @@ pub fn quadlet_environment_error(
     support: RuntimeSupport,
     user_mode: bool,
 ) -> Option<ConfigError> {
-    if support.os != std.os.Os.Linux {
+    if support.os != .Linux {
         let os_name: str = platform_name(support.os)
         let err: ConfigError = cfg_error_at(
             node,
-            ErrorCode.CfgUnsupportedPlatform,
+            .CfgUnsupportedPlatform,
             "quadlet commands require Linux with systemd, but this host is $os_name",
             "remove the quadlet command or run hookd on Linux with systemd",
         )
-        return Option.Some(err)
+        return .Some(err)
     }
     let state: SystemdState = if user_mode { support.systemd_user } else { support.systemd_system }
     let stored_detail: str = if user_mode {
@@ -312,8 +312,8 @@ pub fn quadlet_environment_error(
     } else {
         support.systemd_system_detail
     }
-    if state is SystemdState.Ready {
-        return Option.None
+    if state is .Ready {
+        return .None
     }
     let scope: str = if user_mode { "systemd user manager" } else { "systemd system manager" }
     let detail: str = if stored_detail.len() > 0u64 {
@@ -334,9 +334,9 @@ pub fn quadlet_environment_error(
     }
     let err: ConfigError = cfg_error_at(
         node,
-        ErrorCode.CfgSystemdUnavailable,
+        .CfgSystemdUnavailable,
         "quadlet commands cannot run: $scope is unavailable: $detail",
         hint,
     )
-    Option.Some(err)
+    .Some(err)
 }

@@ -1,9 +1,9 @@
 namespace hookd
 
 test "completion shell names canonicalize case-insensitively" {
-    assert canonical_completion_shell("bash") == Option.Some("bash")
-    assert canonical_completion_shell(" ZSH ") == Option.Some("zsh")
-    assert canonical_completion_shell("Fish") == Option.Some("fish")
+    assert canonical_completion_shell("bash") == .Some("bash")
+    assert canonical_completion_shell(" ZSH ") == .Some("zsh")
+    assert canonical_completion_shell("Fish") == .Some("fish")
     assert canonical_completion_shell("powershell") is .None
     assert canonical_completion_shell("") is .None
     assert completion_script("bash") is .Some(_)

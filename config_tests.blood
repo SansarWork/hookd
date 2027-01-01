@@ -624,19 +624,19 @@ test "matching_commands keeps config order and handles many events" {
                     CommandConfig {
                         name: "first"
                         events: [EventRule.new("issues.opened"), EventRule.new("issues.reopened")]
-                        shell: Option.Some(ShellKind.Sh)
+                        shell: .Some(.Sh)
                         script: "a"
                     },
                     CommandConfig {
                         name: "second"
                         events: [EventRule.new("push")]
-                        shell: Option.Some(ShellKind.Sh)
+                        shell: .Some(.Sh)
                         script: "b"
                     },
                     CommandConfig {
                         name: "third"
                         events: [EventRule.new("*")]
-                        shell: Option.Some(ShellKind.Sh)
+                        shell: .Some(.Sh)
                         script: "c"
                     },
                 ]
@@ -703,19 +703,19 @@ octocat/*:
     assert cfg.repositories[3].name == "octocat/*"
     assert command_count(cfg) == 5
 
-    assert valid_repository_key("octocat/demo")
-    assert valid_repository_key("my-org/group/sub")
-    assert valid_repository_key("other-org/*")
-    assert valid_repository_key("*/*")
+    assert parse_repository_scope("octocat/demo") is .Some(_)
+    assert parse_repository_scope("my-org/group/sub") is .Some(_)
+    assert parse_repository_scope("other-org/*") is .Some(_)
+    assert parse_repository_scope("*/*") is .Some(_)
     assert valid_repository_name("octocat/demo")
     assert !valid_repository_name("other-org/*")
-    assert !valid_repository_key("")
-    assert !valid_repository_key("demo")
-    assert !valid_repository_key("/demo")
-    assert !valid_repository_key("octocat/")
-    assert !valid_repository_key("octocat//demo")
-    assert !valid_repository_key("octocat/demo name")
-    assert !valid_repository_key("octocat/..")
+    assert parse_repository_scope("") is .None
+    assert parse_repository_scope("demo") is .None
+    assert parse_repository_scope("/demo") is .None
+    assert parse_repository_scope("octocat/") is .None
+    assert parse_repository_scope("octocat//demo") is .None
+    assert parse_repository_scope("octocat/demo name") is .None
+    assert parse_repository_scope("octocat/..") is .None
     assert repository_matches("octocat/demo", "octocat/demo")
     assert repository_matches("Octocat/Demo", "octocat/demo")
     assert repository_matches("octocat/*", "octocat/anything")

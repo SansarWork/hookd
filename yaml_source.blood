@@ -14,7 +14,7 @@ pub struct YamlSource {
     priv offsets: Vec<u64>
 }
 
-const NO_OFFSET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const NO_OFFSET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 @derive(Copy)
 priv struct LineInfo {
@@ -235,7 +235,7 @@ priv fn find_top_colon(bytes: [u8], start: u64, end: u64) -> Option<u64> {
             let next_ok: bool = i + 1u64 >= end || is_horiz_space(bytes[i + 1u64])
                 || bytes[i + 1u64] == '#' || is_line_break(bytes[i + 1u64])
             if next_ok {
-                return Option.Some(i)
+                return .Some(i)
             }
             i += 1u64
         } else if depth == 0u64 && c == '#' && (i == start || is_horiz_space(bytes[i - 1u64])) {
@@ -244,7 +244,7 @@ priv fn find_top_colon(bytes: [u8], start: u64, end: u64) -> Option<u64> {
             i += 1u64
         }
     }
-    Option.None
+    .None
 }
 
 priv fn scan_inline_node(bytes: [u8], start: u64, line_end: u64, mut offsets: Vec<u64>) -> ScanResult {
@@ -288,11 +288,11 @@ priv fn next_content_line(bytes: [u8], start: u64) -> Option<LineInfo> {
             k += 1u64
         }
         if k < le && bytes[k] != '#' {
-            return Option.Some(LineInfo { start: q, end: le, indent: k - q, content: k })
+            return .Some(LineInfo { start: q, end: le, indent: k - q, content: k })
         }
         q = next_line_start(bytes, le)
     }
-    Option.None
+    .None
 }
 
 priv fn is_sequence_dash(bytes: [u8], info: LineInfo) -> bool {
@@ -507,13 +507,13 @@ pub fn YamlSource.build(doc: yaml.Doc, text: str) -> YamlSource {
 
 pub fn YamlSource.offset(src: YamlSource, node_idx: u64) -> Option<u64> {
     if node_idx >= src.offsets.len() {
-        return Option.None
+        return .None
     }
     let value: u64 = src.offsets[node_idx]
     if value == NO_OFFSET {
-        Option.None
+        .None
     } else {
-        Option.Some(value)
+        .Some(value)
     }
 }
 
@@ -556,7 +556,7 @@ pub fn YamlSource.point_at(src: YamlSource, offset: u64) -> SourcePoint {
 
 pub fn YamlSource.point(src: YamlSource, node_idx: u64) -> Option<SourcePoint> {
     match src.offset(node_idx) {
-        .Some(off) => Option.Some(src.point_at(off)),
-        .None => Option.None,
+        .Some(off) => .Some(src.point_at(off)),
+        .None => .None,
     }
 }

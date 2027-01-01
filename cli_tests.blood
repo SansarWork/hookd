@@ -44,16 +44,16 @@ test "cli parses serve options in short and inline forms" {
     assert opts.command == "serve"
     assert opts.config == "custom.yaml"
     assert opts.host == "0.0.0.0"
-    assert opts.port == Option.Some(9000u16)
+    assert opts.port == .Some(9000u16)
     assert opts.path == "/hooks"
-    assert opts.secret == Option.Some("s3cret")
+    assert opts.secret == .Some("s3cret")
     assert opts.secret_env == ""
     assert opts.positionals.len() == 0
 
     let env_secret = parse_args(["serve", "-c", "a.yaml", "--secret-env", "SECRET", "--port=65535"])?
     assert env_secret.config == "a.yaml"
     assert env_secret.secret_env == "SECRET"
-    assert env_secret.port == Option.Some(65535u16)
+    assert env_secret.port == .Some(65535u16)
     assert env_secret.secret is .None
 
     let port_use = arg_use_by_name(opts, "--port") ?? ArgUse { name: "" }
@@ -77,10 +77,10 @@ test "cli accepts short aliases for every option" {
     ])?
     assert serve.config == "cfg.yaml"
     assert serve.host == "127.0.0.1"
-    assert serve.port == Option.Some(9000u16)
+    assert serve.port == .Some(9000u16)
     assert serve.path == "/hooks"
     assert serve.provider == "github"
-    assert serve.secret == Option.Some("s3cret")
+    assert serve.secret == .Some("s3cret")
     assert serve.secret_env == "SECRET"
     assert arg_use_by_name(serve, "--host") is .Some(_)
     assert arg_use_by_name(serve, "--port") is .Some(_)
@@ -214,8 +214,8 @@ test "cli collects positionals and boolean flags" {
 
 test "cli accepts an empty secret value and keeps the last repeated option" {
     let opts = parse_args(["serve", "--secret", "", "--port", "8000", "--port", "8080"])?
-    assert opts.secret == Option.Some("")
-    assert opts.port == Option.Some(8080u16)
+    assert opts.secret == .Some("")
+    assert opts.port == .Some(8080u16)
 }
 
 test "cli reports missing values and unknown options" {
@@ -381,23 +381,23 @@ test "init config showcases full capabilities with commented optional entries" {
 }
 
 test "init example adapts the self-upgrade shell to the host environment" {
-    assert init_example_shell(.Windows, true) is ShellKind.Ps
-    assert init_example_shell(.Windows, false) is ShellKind.Cmd
-    assert init_example_shell(.Linux, true) is ShellKind.Sh
-    assert init_example_shell(.MacOs, false) is ShellKind.Sh
-    assert init_example_shell(.Wasm, false) is ShellKind.Sh
+    assert init_example_shell(.Windows, true) is .Ps
+    assert init_example_shell(.Windows, false) is .Cmd
+    assert init_example_shell(.Linux, true) is .Sh
+    assert init_example_shell(.MacOs, false) is .Sh
+    assert init_example_shell(.Wasm, false) is .Sh
 
-    let ps_cfg: str = init_example_config_for(.Ps)
+    let ps_cfg: str = init_example_config_for_service(.Ps, .None)
     assert ps_cfg.contains("    ps: hookd upgrade")
     assert !ps_cfg.contains("    sh: hookd upgrade")
     let _: Config = parse_config(ps_cfg)?
 
-    let cmd_cfg: str = init_example_config_for(.Cmd)
+    let cmd_cfg: str = init_example_config_for_service(.Cmd, .None)
     assert cmd_cfg.contains("    cmd: hookd upgrade")
     assert !cmd_cfg.contains("    sh: hookd upgrade")
     let _: Config = parse_config(cmd_cfg)?
 
-    let sh_cfg: str = init_example_config_for(.Sh)
+    let sh_cfg: str = init_example_config_for_service(.Sh, .None)
     assert sh_cfg == EXAMPLE_CONFIG
 }
 
@@ -414,7 +414,7 @@ test "test command output redacts configured secret" {
                             CommandConfig {
                                 name: "leaky"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "echo top-secret; echo top-secret >&2; exit 1"
                             },
                         ]

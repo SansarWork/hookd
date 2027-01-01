@@ -12,24 +12,24 @@ priv fn test_insert_capture_row(path: str, delivery: str, received_ms: i64) need
             bsqlite.OwnedVal.text("github"),
             bsqlite.OwnedVal.text("{}"),
             bsqlite.OwnedVal.text(CAPTURE_STATUS_PENDING),
-            bsqlite.OwnedVal.Int(received_ms),
-            bsqlite.OwnedVal.Int(0i64),
+            .Int(received_ms),
+            .Int(0i64),
             bsqlite.OwnedVal.text(""),
         ],
     )?
 }
 
 test "ISO 8601 capture retention durations parse into milliseconds" {
-    assert parse_iso8601_duration_ms("P2W") == Option.Some(1_209_600_000i64)
-    assert parse_iso8601_duration_ms("P2WT") == Option.Some(1_209_600_000i64)
-    assert parse_iso8601_duration_ms("P14D") == Option.Some(1_209_600_000i64)
-    assert parse_iso8601_duration_ms("P1D") == Option.Some(86_400_000i64)
-    assert parse_iso8601_duration_ms("PT12H") == Option.Some(43_200_000i64)
-    assert parse_iso8601_duration_ms("PT1M") == Option.Some(60_000i64)
-    assert parse_iso8601_duration_ms("PT2S") == Option.Some(2_000i64)
-    assert parse_iso8601_duration_ms("P1DT2H3M4S") == Option.Some(93_784_000i64)
-    assert parse_iso8601_duration_ms("P1Y") == Option.Some(31_536_000_000i64)
-    assert parse_iso8601_duration_ms("P1M") == Option.Some(2_592_000_000i64)
+    assert parse_iso8601_duration_ms("P2W") == .Some(1_209_600_000i64)
+    assert parse_iso8601_duration_ms("P2WT") == .Some(1_209_600_000i64)
+    assert parse_iso8601_duration_ms("P14D") == .Some(1_209_600_000i64)
+    assert parse_iso8601_duration_ms("P1D") == .Some(86_400_000i64)
+    assert parse_iso8601_duration_ms("PT12H") == .Some(43_200_000i64)
+    assert parse_iso8601_duration_ms("PT1M") == .Some(60_000i64)
+    assert parse_iso8601_duration_ms("PT2S") == .Some(2_000i64)
+    assert parse_iso8601_duration_ms("P1DT2H3M4S") == .Some(93_784_000i64)
+    assert parse_iso8601_duration_ms("P1Y") == .Some(31_536_000_000i64)
+    assert parse_iso8601_duration_ms("P1M") == .Some(2_592_000_000i64)
     assert parse_iso8601_duration_ms("") is .None
     assert parse_iso8601_duration_ms("P") is .None
     assert parse_iso8601_duration_ms("PT") is .None
@@ -43,8 +43,8 @@ test "ISO 8601 capture retention durations parse into milliseconds" {
     assert effective_capture_retention_ms(ServerConfig { capture: CaptureConfig { retention: "P1D" } }) == 86_400_000i64
     assert effective_capture_retention_ms(ServerConfig { capture: CaptureConfig { retention: "bogus" } }) == DEFAULT_CAPTURE_RETENTION_MS
 
-    assert canonical_capture_status_filter("FAILED") == Option.Some("failed")
-    assert canonical_capture_status_filter("all") == Option.Some("")
+    assert canonical_capture_status_filter("FAILED") == .Some("failed")
+    assert canonical_capture_status_filter("all") == .Some("")
     assert canonical_capture_status_filter("bogus") is .None
 }
 
@@ -53,13 +53,13 @@ test "capture stores full payloads and filters by status" {
         let tmp = std.r#test.TempDir.with_prefix("hookd-capture-store")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-        assert prepare_delivery_log(path.clone()) is .None
+        assert prepare_delivery_log_with_retention(path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let payload1: str = r#"{"action":"opened","repository":{"full_name":"ada/demo"},"extra":{"kept":true}}"#
         let payload2: str = r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#
         provide { DeliveryLog.Sqlite(path.clone()) } {
             let cap1: u64 = 0u64
             let cap2: u64 = 0u64
-            match DeliveryLog.accept_captured("d-1", "issues", "opened", "github", payload1.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-1", "issues", "opened", "github", payload1, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { id, capture_id } => {
                     assert id > 0u64
                     assert capture_id > 0u64
@@ -67,7 +67,7 @@ test "capture stores full payloads and filters by status" {
                 },
                 _ => assert false,
             }
-            match DeliveryLog.accept_captured("d-2", "push", "", "github", payload2.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-2", "push", "", "github", payload2, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { id: _, capture_id } => {
                     assert capture_id > 0u64
                     cap2 = capture_id
@@ -75,12 +75,12 @@ test "capture stores full payloads and filters by status" {
                 _ => assert false,
             }
             // Duplicates are recorded with status duplicate and do not queue new work.
-            match DeliveryLog.accept_captured("d-1", "issues", "opened", "github", payload1.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-1", "issues", "opened", "github", payload1, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Duplicate => {},
                 _ => assert false,
             }
             // Capture disabled leaves existing captures untouched but records nothing new.
-            match DeliveryLog.accept_captured("d-3", "push", "", "github", payload2.clone(), false, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-3", "push", "", "github", payload2, false, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { id: _, capture_id } => assert capture_id == 0u64,
                 _ => assert false,
             }
@@ -95,18 +95,18 @@ test "capture stores full payloads and filters by status" {
                     assert items[2].status == CAPTURE_STATUS_PENDING
                     assert items[2].payload == payload1
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
             match DeliveryLog.list_captures(CAPTURE_STATUS_PENDING) {
                 .Loaded { items } => assert items.len() == 2u64,
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
             match DeliveryLog.list_captures(CAPTURE_STATUS_DUPLICATE) {
                 .Loaded { items } => {
                     assert items.len() == 1u64
                     assert items[0].detail == "duplicate delivery ignored"
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
             match DeliveryLog.start_capture(cap2) {
                 .Done => {},
@@ -121,7 +121,7 @@ test "capture stores full payloads and filters by status" {
                     assert items.len() == 1u64
                     assert items[0].id == cap2
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
             match DeliveryLog.finish_capture(cap2, CAPTURE_STATUS_SUCCESS, "1 command(s) succeeded") {
                 .Done => {},
@@ -134,14 +134,14 @@ test "capture stores full payloads and filters by status" {
                     assert items[0].detail == "1 of 1 command(s) failed"
                     assert items[0].finished_ms > 0i64
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
             match DeliveryLog.list_captures(CAPTURE_STATUS_SUCCESS) {
                 .Loaded { items } => {
                     assert items.len() == 1u64
                     assert items[0].delivery == "d-2"
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
             match DeliveryLog.find_capture("d-1") {
                 .Found { item } => {
@@ -151,7 +151,7 @@ test "capture stores full payloads and filters by status" {
                     assert item.action == "opened"
                     assert item.provider == "github"
                     assert item.payload == payload1
-                    let vars: EventVars = captured_event_vars(item, Provider.GitHub)
+                    let vars: EventVars = captured_event_vars(item, .GitHub)
                     assert vars.event == "issues.opened"
                     assert vars.repository == "ada/demo"
                 },
@@ -179,13 +179,13 @@ test "capture retention prunes older deliveries on write and startup" {
         let tmp = std.r#test.TempDir.with_prefix("hookd-capture-retention")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-        assert prepare_delivery_log(path.clone()) is .None
+        assert prepare_delivery_log_with_retention(path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
         test_insert_capture_row(path.clone(), "stale-write", 1i64)?
         test_insert_capture_row(path.clone(), "recent", now_ms)?
         provide { DeliveryLog.Sqlite(path.clone()) } {
             match DeliveryLog.accept_captured("new", "push", "", "github", "{}", true, 60_000i64) {
-                .Accepted { .. } => {},
+                .Accepted => {},
                 _ => assert false,
             }
             match DeliveryLog.list_captures("") {
@@ -195,7 +195,7 @@ test "capture retention prunes older deliveries on write and startup" {
                         assert item.delivery != "stale-write"
                     }
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
         }
         test_insert_capture_row(path.clone(), "old-startup", now_ms - 10_000i64)?
@@ -218,7 +218,7 @@ test "capture retention prunes older deliveries on write and startup" {
                     assert saw_mid
                     assert saw_new
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
         }
     }
@@ -229,7 +229,7 @@ test "executor records capture success, failed and skipped states" {
         let tmp = std.r#test.TempDir.with_prefix("hookd-capture-exec")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-        assert prepare_delivery_log(path.clone()) is .None
+        assert prepare_delivery_log_with_retention(path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -239,13 +239,13 @@ test "executor records capture success, failed and skipped states" {
                         CommandConfig {
                             name: "ok"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                         CommandConfig {
                             name: "bad"
                             events: [EventRule.new("issues")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "exit 7"
                         },
                     ]
@@ -259,15 +259,15 @@ test "executor records capture success, failed and skipped states" {
             let ok_id: u64 = 0u64
             let bad_id: u64 = 0u64
             let skip_id: u64 = 0u64
-            match DeliveryLog.accept_captured("d-ok", "push", "", "github", payload.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-ok", "push", "", "github", payload, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { id, capture_id: _ } => ok_id = id,
                 _ => assert false,
             }
-            match DeliveryLog.accept_captured("d-bad", "issues", "opened", "github", payload.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-bad", "issues", "opened", "github", payload, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { id, capture_id: _ } => bad_id = id,
                 _ => assert false,
             }
-            match DeliveryLog.accept_captured("d-skip", "release", "", "github", payload.clone(), true, DEFAULT_CAPTURE_RETENTION_MS) {
+            match DeliveryLog.accept_captured("d-skip", "release", "", "github", payload, true, DEFAULT_CAPTURE_RETENTION_MS) {
                 .Accepted { id, capture_id: _ } => skip_id = id,
                 _ => assert false,
             }
@@ -304,7 +304,7 @@ test "startup pending skip marks captured deliveries skipped" {
         let tmp = std.r#test.TempDir.with_prefix("hookd-capture-skip")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-        assert prepare_delivery_log(path.clone()) is .None
+        assert prepare_delivery_log_with_retention(path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5, pending_strategy: "skip" },
             repositories: [
@@ -314,7 +314,7 @@ test "startup pending skip marks captured deliveries skipped" {
                         CommandConfig {
                             name: "deploy"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -323,7 +323,7 @@ test "startup pending skip marks captured deliveries skipped" {
         }
         provide { DeliveryLog.Sqlite(path.clone()), DeliveryExecutor.Queue, std.sys.Stdio.Capture } {
             match DeliveryLog.accept_captured("d-pending", "push", "", "github", r#"{"repository":{"full_name":"ada/demo"}}"#, true, DEFAULT_CAPTURE_RETENTION_MS) {
-                .Accepted { .. } => {},
+                .Accepted => {},
                 _ => assert false,
             }
             recover_pending_deliveries(cfg)
@@ -343,7 +343,7 @@ test "webhook capture stores raw payloads and records duplicate status" {
         let tmp = std.r#test.TempDir.with_prefix("hookd-capture-http")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-        assert prepare_delivery_log(path.clone()) is .None
+        assert prepare_delivery_log_with_retention(path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let body: str = r#"{"action":"opened","repository":{"full_name":"ada/demo"},"number":42}"#
         let cfg = Config {
             server: ServerConfig { capture: CaptureConfig { enabled: true }, cwd: "/tmp", timeout_secs: 5 },
@@ -354,7 +354,7 @@ test "webhook capture stores raw payloads and records duplicate status" {
                         CommandConfig {
                             name: "greet"
                             events: [EventRule.new("issues.opened")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -364,8 +364,8 @@ test "webhook capture stores raw payloads and records duplicate status" {
         provide { DeliveryLog.Sqlite(path.clone()), DeliveryExecutor.Queue, std.sys.Stdio.Null } {
             provide { HookApp(move cfg) } {
                 let headers: str = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-cap"
-                assert http.call(http.Method.Post, "/", headers, body).status == 202u16
-                assert http.call(http.Method.Post, "/", headers, body).status == 200u16
+                assert http.call(.Post, "/", headers, body).status == 202u16
+                assert http.call(.Post, "/", headers, body).status == 200u16
             }
             match DeliveryLog.list_captures("") {
                 .Loaded { items } => {
@@ -378,7 +378,7 @@ test "webhook capture stores raw payloads and records duplicate status" {
                     assert items[1].provider == "github"
                     assert items[1].payload == body
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
         }
     }
@@ -393,7 +393,7 @@ test "deliveries lists filtered captures and replay re-runs the saved payload" {
         let yaml_text: str = "octocat/demo:\n  - name: replay-me\n    event: push\n    sh: \"printf replayed > '${marker}'\"\n"
         std.sys.write_text(cfg_path, yaml_text)?
         let log_path: str = delivery_log_path(cfg_path.clone())
-        assert prepare_delivery_log(log_path.clone()) is .None
+        assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let payload: str = r#"{"ref":"refs/heads/main","repository":{"full_name":"octocat/demo"}}"#
         provide { DeliveryLog.Sqlite(log_path.clone()) } {
             match DeliveryLog.accept_captured("d-fail", "push", "", "github", payload, true, DEFAULT_CAPTURE_RETENTION_MS) {

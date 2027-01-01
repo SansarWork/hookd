@@ -102,6 +102,10 @@ jobs:
         shell: bash
         run: make check
 
+      - name: Lint
+        shell: bash
+        run: make lint
+
       - name: Test
         shell: bash
         run: make test

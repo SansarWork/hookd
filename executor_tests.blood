@@ -6,7 +6,7 @@ test "accepted webhook returns 202 before command runs and executor runs it late
         defer std.r#test.TempDir.close_quiet(move tmp)
         let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
         let marker = std.r#test.TempDir.join(tmp, "ran.txt")?
-        assert prepare_delivery_log(log_path.clone()) is .None
+        assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let script: str = "printf ran > '$marker'"
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
@@ -17,7 +17,7 @@ test "accepted webhook returns 202 before command runs and executor runs it late
                         CommandConfig {
                             name: "run"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: script
                         },
                     ]
@@ -29,7 +29,7 @@ test "accepted webhook returns 202 before command runs and executor runs it late
         let base_env: Vec<str> = []
         provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue, ShutdownTracker.Live } {
             let res: http.Response = provide { HookApp(move cfg) } {
-                http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-async", r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#)
+                http.call(.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-async", r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#)
             }
             assert res.status == 202u16
             assert !(std.sys.Fs.exists(marker.clone()) ?? false)
@@ -44,7 +44,7 @@ test "accepted webhook returns 202 before command runs and executor runs it late
             assert std.sys.Fs.exists(marker) ?? false
             match DeliveryLog.list_pending() {
                 .Loaded { items } => assert items.len() == 0u64,
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
         }
     }
@@ -56,7 +56,7 @@ test "executor logs redact configured secrets from command output" {
             let tmp = std.r#test.TempDir.with_prefix("hookd-redact")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-            assert prepare_delivery_log(log_path.clone()) is .None
+            assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
             let cfg = Config {
                 server: ServerConfig { secret_env: "HOOKD_EXEC_SECRET", cwd: "/tmp", timeout_secs: 5 },
                 repositories: [
@@ -66,7 +66,7 @@ test "executor logs redact configured secrets from command output" {
                             CommandConfig {
                                 name: "leaky"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "echo exec-secret; echo exec-secret >&2; exit 1"
                             },
                         ]
@@ -102,7 +102,7 @@ test "startup pending recovery logs and skips by default" {
             defer std.r#test.TempDir.close_quiet(move tmp)
             let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
             let marker = std.r#test.TempDir.join(tmp, "skipped.txt")?
-            assert prepare_delivery_log(log_path.clone()) is .None
+            assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
             let cfg = Config {
                 server: ServerConfig { cwd: "/tmp", timeout_secs: 5 },
                 repositories: [
@@ -112,7 +112,7 @@ test "startup pending recovery logs and skips by default" {
                             CommandConfig {
                                 name: "deploy"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "printf skipped > '$marker'"
                             },
                         ]
@@ -121,7 +121,7 @@ test "startup pending recovery logs and skips by default" {
             }
             provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue } {
                 match DeliveryLog.accept("d-pending", "push", r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#) {
-                    .Accepted { .. } => {},
+                    .Accepted => {},
                     _ => assert false,
                 }
                 recover_pending_deliveries(cfg)
@@ -132,7 +132,7 @@ test "startup pending recovery logs and skips by default" {
                 assert !(std.sys.Fs.exists(marker) ?? false)
                 match DeliveryLog.list_pending() {
                     .Loaded { items } => assert items.len() == 0u64,
-                    .Failed { .. } => assert false,
+                    .Failed => assert false,
                 }
             }
         }
@@ -146,7 +146,7 @@ test "command-local pending_strategy run overrides global skip and runs only sel
         let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
         let run_marker = std.r#test.TempDir.join(tmp, "run.txt")?
         let skip_marker = std.r#test.TempDir.join(tmp, "skip.txt")?
-        assert prepare_delivery_log(log_path.clone()) is .None
+        assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5, pending_strategy: "skip" },
             repositories: [
@@ -156,14 +156,14 @@ test "command-local pending_strategy run overrides global skip and runs only sel
                         CommandConfig {
                             name: "skipped"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "printf skip > '$skip_marker'"
                         },
                         CommandConfig {
                             name: "run-me"
                             events: [EventRule.new("push")]
                             pending_strategy: "run"
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "printf run > '$run_marker'"
                         },
                     ]
@@ -175,7 +175,7 @@ test "command-local pending_strategy run overrides global skip and runs only sel
         let base_env: Vec<str> = []
         provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue, ShutdownTracker.Live, std.sys.Stdio.Capture } {
             match DeliveryLog.accept("d-p-run", "push", r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#) {
-                .Accepted { .. } => {},
+                .Accepted => {},
                 _ => assert false,
             }
             recover_pending_deliveries(cfg)
@@ -194,7 +194,7 @@ test "command-local pending_strategy run overrides global skip and runs only sel
             assert !(std.sys.Fs.exists(skip_marker) ?? false)
             match DeliveryLog.list_pending() {
                 .Loaded { items } => assert items.len() == 0u64,
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
         }
     }
@@ -207,7 +207,7 @@ test "global pending_strategy run is overridden by command-local skip" {
             defer std.r#test.TempDir.close_quiet(move tmp)
             let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
             let marker = std.r#test.TempDir.join(tmp, "skip.txt")?
-            assert prepare_delivery_log(log_path.clone()) is .None
+            assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
             let cfg = Config {
                 server: ServerConfig { cwd: "/tmp", timeout_secs: 5, pending_strategy: "run" },
                 repositories: [
@@ -218,7 +218,7 @@ test "global pending_strategy run is overridden by command-local skip" {
                                 name: "stay-skipped"
                                 events: [EventRule.new("push")]
                                 pending_strategy: "skip"
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "printf skip > '$marker'"
                             },
                         ]
@@ -227,7 +227,7 @@ test "global pending_strategy run is overridden by command-local skip" {
             }
             provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue } {
                 match DeliveryLog.accept("d-p-skip", "push", r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#) {
-                    .Accepted { .. } => {},
+                    .Accepted => {},
                     _ => assert false,
                 }
                 recover_pending_deliveries(cfg)
@@ -237,7 +237,7 @@ test "global pending_strategy run is overridden by command-local skip" {
                 assert !(std.sys.Fs.exists(marker) ?? false)
                 match DeliveryLog.list_pending() {
                     .Loaded { items } => assert items.len() == 0u64,
-                    .Failed { .. } => assert false,
+                    .Failed => assert false,
                 }
             }
         }
@@ -250,7 +250,7 @@ test "executor shutdown drops queued jobs but leaves their pending rows and fini
         defer std.r#test.TempDir.close_quiet(move tmp)
         let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
         let marker = std.r#test.TempDir.join(tmp, "active.txt")?
-        assert prepare_delivery_log(log_path.clone()) is .None
+        assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let cfg = Config {
             server: ServerConfig { cwd: "/tmp", timeout_secs: 5, pending_strategy: "run" },
             repositories: [
@@ -260,7 +260,7 @@ test "executor shutdown drops queued jobs but leaves their pending rows and fini
                         CommandConfig {
                             name: "run"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "printf active > '$marker'"
                         },
                     ]
@@ -272,11 +272,11 @@ test "executor shutdown drops queued jobs but leaves their pending rows and fini
         let base_env: Vec<str> = []
         provide { DeliveryLog.Sqlite(log_path.clone()), DeliveryExecutor.Queue, ShutdownTracker.Live, std.sys.Stdio.Null } {
             match DeliveryLog.accept("d-q1", "push", r#"{"repository":{"full_name":"ada/demo"}}"#) {
-                .Accepted { .. } => {},
+                .Accepted => {},
                 _ => assert false,
             }
             match DeliveryLog.accept("d-q2", "push", r#"{"repository":{"full_name":"ada/demo"}}"#) {
-                .Accepted { .. } => {},
+                .Accepted => {},
                 _ => assert false,
             }
             recover_pending_deliveries(cfg)
@@ -302,7 +302,7 @@ test "executor shutdown drops queued jobs but leaves their pending rows and fini
                     assert items.len() == 1u64
                     assert items[0].delivery == "d-q2"
                 },
-                .Failed { .. } => assert false,
+                .Failed => assert false,
             }
         }
     }

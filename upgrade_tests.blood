@@ -25,23 +25,23 @@ priv fn test_elf(with_interp: bool) -> Vec<u8> {
 }
 
 test "upgrade selects release assets for supported platforms" {
-    assert upgrade_asset_name(.Linux, .X86_64, false) == Option.Some("hookd-linux-x64")
-    assert upgrade_asset_name(.Linux, .X86_64, true) == Option.Some("hookd-linux-x64-musl")
-    assert upgrade_asset_name(.Linux, .Aarch64, false) == Option.Some("hookd-linux-arm64")
-    assert upgrade_asset_name(.Linux, .Aarch64, true) == Option.Some("hookd-linux-arm64-musl")
+    assert upgrade_asset_name(.Linux, .X86_64, false) == .Some("hookd-linux-x64")
+    assert upgrade_asset_name(.Linux, .X86_64, true) == .Some("hookd-linux-x64-musl")
+    assert upgrade_asset_name(.Linux, .Aarch64, false) == .Some("hookd-linux-arm64")
+    assert upgrade_asset_name(.Linux, .Aarch64, true) == .Some("hookd-linux-arm64-musl")
     assert upgrade_asset_name(.MacOs, .Aarch64, false) is .None
     assert upgrade_asset_name(.MacOs, .X86_64, false) is .None
-    assert upgrade_asset_name(.Windows, .X86_64, false) == Option.Some("hookd-windows-x64.exe")
-    assert upgrade_asset_name(.Windows, .Aarch64, false) == Option.Some("hookd-windows-arm64.exe")
+    assert upgrade_asset_name(.Windows, .X86_64, false) == .Some("hookd-windows-x64.exe")
+    assert upgrade_asset_name(.Windows, .Aarch64, false) == .Some("hookd-windows-arm64.exe")
     assert upgrade_asset_name(.Wasm, .X86_64, false) is .None
 }
 
 test "upgrade parses sha256sum checksum files strictly" {
     let digest: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    assert parse_sha256_checksum("$digest  hookd-linux-x64\n") == Option.Some(digest.clone())
-    assert parse_sha256_checksum("  $digest\n") == Option.Some(digest.clone())
-    assert parse_sha256_checksum("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\tasset.exe\n") == Option.Some(digest.clone())
-    assert parse_sha256_checksum("$digest\n$digest  other\n") == Option.Some(digest.clone())
+    assert parse_sha256_checksum("$digest  hookd-linux-x64\n") == .Some(digest.clone())
+    assert parse_sha256_checksum("  $digest\n") == .Some(digest.clone())
+    assert parse_sha256_checksum("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\tasset.exe\n") == .Some(digest.clone())
+    assert parse_sha256_checksum("$digest\n$digest  other\n") == .Some(digest.clone())
     assert parse_sha256_checksum("") is .None
     assert parse_sha256_checksum("abc") is .None
     assert parse_sha256_checksum("${digest}zzz") is .None
@@ -64,7 +64,7 @@ test "upgrade skips download when the executable checksum matches latest" {
         let target: str = std.r#test.TempDir.join(tmp, "hookd")?
         let current_text: str = "already current executable"
         let current_bytes: Vec<u8> = std.bytes.of_str(current_text)
-        std.sys.Fs.write(target.clone(), current_bytes.clone())?
+        std.sys.Fs.write(target.clone(), current_bytes)?
         let current_hash: str = test_hash_bytes(current_bytes.view_of())
         let asset: str = "hookd-windows-x64.exe"
         let base: str = "https://upgrade.test/releases/latest/download"
@@ -73,7 +73,7 @@ test "upgrade skips download when the executable checksum matches latest" {
         let outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
         match outcome {
             .UpToDate { checksum } => assert checksum == current_hash,
-            .Updated { .. } => assert false,
+            .Updated => assert false,
         }
         assert std.sys.Fs.read_text(target.clone())? == current_text
         let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
@@ -91,7 +91,7 @@ test "upgrade downloads, verifies and replaces the real executable path" {
         std.sys.Fs.write(target.clone(), std.bytes.of_str(old_text))?
         let posix: bool = std.os.target() is .Linux || std.os.target() is .MacOs
         if posix {
-            let fd = std.sys.Fs.open(target.clone(), std.sys.OpenHow.ReadWrite)?
+            let fd = std.sys.Fs.open(target.clone(), .ReadWrite)?
             defer std.sys.Fs.close_quiet(move fd)
             std.sys.set_file_mode(fd, 493u32)?
         }
@@ -106,18 +106,18 @@ test "upgrade downloads, verifies and replaces the real executable path" {
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
-        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path.clone() }, 200u16, new_bytes.clone())
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path.clone() }, 200u16, new_bytes.clone())
         let outcome: UpgradeOutcome = upgrade_path(invoked_path, .Windows, .X86_64, base)?
         match outcome {
             .Updated { path, checksum } => {
                 assert path == real_target
                 assert checksum == new_hash
             },
-            .UpToDate { .. } => assert false,
+            .UpToDate => assert false,
         }
         assert std.sys.Fs.read_text(target.clone())? == new_text
         if linked {
-            assert std.sys.Fs.lstat(link_path.clone())?.kind == std.sys.FileKind.Symlink
+            assert std.sys.Fs.lstat(link_path.clone())?.kind == .Symlink
             assert std.path.resolve(link_path.clone())? == real_target
             assert std.sys.Fs.read_text(link_path)? == new_text
         }
@@ -138,14 +138,14 @@ test "upgrade detects Linux musl vs glibc from the executable ELF headers" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let target: str = std.r#test.TempDir.join(tmp, "hookd-linux")?
         let dynamic: Vec<u8> = test_elf(true)
-        std.sys.Fs.write(target.clone(), dynamic.clone())?
+        std.sys.Fs.write(target.clone(), dynamic)?
         let current_hash: str = test_hash_bytes(dynamic.view_of())
         let base: str = "https://upgrade.test/releases/latest/download"
         http.ClientStubCtrl.on_get("/releases/latest/download/hookd-linux-x64.sha256", 200u16, "$current_hash  hookd-linux-x64\n")
         let outcome = upgrade_path(target, .Linux, .X86_64, base)?
         match outcome {
             .UpToDate { checksum } => assert checksum == current_hash,
-            .Updated { .. } => assert false,
+            .Updated => assert false,
         }
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 1u64
@@ -167,13 +167,13 @@ test "upgrade rejects checksum mismatch without touching the executable" {
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$expected_hash  $asset\n")
-        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, tampered)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path }, 200u16, tampered)
         try {
             let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
             assert false
         } catch {
             ConfigError { code, message, .. } => {
-                assert code == ErrorCode.UpgradeChecksum
+                assert code == .UpgradeChecksum
                 assert message.contains("checksum mismatch")
             },
         }
@@ -194,7 +194,7 @@ test "upgrade reports download failures with an upgrade diagnostic" {
             assert false
         } catch {
             ConfigError { code, message, .. } => {
-                assert code == ErrorCode.UpgradeFetch
+                assert code == .UpgradeFetch
                 assert message.contains("HTTP 404")
             },
         }
@@ -211,7 +211,7 @@ test "upgrade preserves extended attributes and permissions when replacing the e
         defer std.r#test.TempDir.close_quiet(move tmp)
         let target: str = std.r#test.TempDir.join(tmp, "hookd-labels")?
         std.sys.Fs.write(target.clone(), std.bytes.of_str("old executable bytes"))?
-        let fd = std.sys.Fs.open(target.clone(), std.sys.OpenHow.ReadWrite)?
+        let fd = std.sys.Fs.open(target.clone(), .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd, 493u32)?
         let set_cmd: std.sys.Command = std.sys.command("setfattr")
@@ -221,13 +221,13 @@ test "upgrade preserves extended attributes and permissions when replacing the e
         std.sys.arg(mut set_cmd, "preserved")
         std.sys.arg(mut set_cmd, target.clone())
         let set_out: Option<std.sys.Output> = try {
-            Option.Some(std.sys.Process.run_status(set_cmd)?)
+            .Some(std.sys.Process.run_status(set_cmd)?)
         } catch {
-            std.sys.IoError { .. } => Option.None,
+            std.sys.IoError { .. } => .None,
         };
         let set_ok: bool = match set_out {
             .Some(out) => match out.status {
-                std.sys.Exit.Code { code } => code == 0u8,
+                .Code { code } => code == 0u8,
                 _ => false,
             },
             .None => false,
@@ -242,7 +242,7 @@ test "upgrade preserves extended attributes and permissions when replacing the e
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
-        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, new_bytes)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path }, 200u16, new_bytes)
         let _outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
         assert std.sys.Fs.read_text(target.clone())? == new_text
         let st = std.sys.Fs.stat(target.clone())?
@@ -264,8 +264,8 @@ priv layer UpgradeDenyStageFs: std.sys.Fs needs { std.sys.Fs } {
         mode: u32,
     ) -> std.os.Fd fails { std.sys.IoError } {
         let shown: str = std.path.OsPath.display_safe(path)
-        if how is std.sys.OpenHow.CreateNew && shown.contains("hookd-escalate") {
-            fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: shown }
+        if how is .CreateNew && shown.contains("hookd-escalate") {
+            fail std.sys.IoError { kind: .Denied, path: shown }
         }
         std.sys.Fs.open_mode_os(path, how, mode)?
     }
@@ -280,8 +280,8 @@ priv layer UpgradeEscalationProcess: std.sys.Process needs { std.sys.Process } {
             for i in 1u64..cmd.args.len() {
                 std.sys.arg(mut inner, cmd.args[i])
             }
-            inner.stdout = std.sys.Stream.Inherit
-            inner.stderr = std.sys.Stream.Inherit
+            inner.stdout = .Inherit
+            inner.stderr = .Inherit
             return provide { std.sys.SystemProcess } { std.sys.Process.run_status(inner)? }
         }
         provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
@@ -302,7 +302,7 @@ test "upgrade requests privilege escalation and retries replacement when staging
         defer std.r#test.TempDir.close_quiet(move tmp)
         let target: str = std.r#test.TempDir.join(tmp, "hookd-escalate")?
         std.sys.Fs.write(target.clone(), std.bytes.of_str("old executable bytes"))?
-        let fd = std.sys.Fs.open(target.clone(), std.sys.OpenHow.ReadWrite)?
+        let fd = std.sys.Fs.open(target.clone(), .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd, 493u32)?;
         let new_text: str = "elevated replacement bytes"
@@ -312,13 +312,13 @@ test "upgrade requests privilege escalation and retries replacement when staging
         let base: str = "https://upgrade.test/releases/latest/download"
         let asset_path: str = "/releases/latest/download/$asset"
         http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
-        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: asset_path }, 200u16, new_bytes)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path }, 200u16, new_bytes)
         provide { std.sys.Stdio.Capture } {
             provide { UpgradeDenyStageFs, UpgradeEscalationProcess } {
                 let outcome: UpgradeOutcome = upgrade_path(target.clone(), .Windows, .X86_64, base)?
                 match outcome {
                     .Updated { checksum, .. } => assert checksum == new_hash,
-                    .UpToDate { .. } => assert false,
+                    .UpToDate => assert false,
                 }
             }
             let err: str = std.sys.Stdio.Capture.stderr_text()?

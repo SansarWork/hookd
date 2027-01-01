@@ -1,10 +1,10 @@
 namespace hookd
 
-const TELEMETRY_SERVICE_NAME: str = "hookd"
-const TELEMETRY_SCOPE_NAME: str = "hookd"
+pub const TELEMETRY_SERVICE_NAME: str = "hookd"
+pub const TELEMETRY_SCOPE_NAME: str = "hookd"
 
 /// Standard OpenTelemetry tracing environment variables.
-const TRACE_ENV_VARS: [str; 15] = [
+pub const TRACE_ENV_VARS: [str; 15] = [
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -23,7 +23,7 @@ const TRACE_ENV_VARS: [str; 15] = [
 ]
 
 /// Standard OpenTelemetry metrics environment variables.
-const METRICS_ENV_VARS: [str; 8] = [
+pub const METRICS_ENV_VARS: [str; 8] = [
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
@@ -45,7 +45,7 @@ pub struct TelemetrySettings {
     pub resource: otel.Resource,
     pub tracer: otel.Tracer,
     pub batch: otel.BatchConfig,
-    pub metrics: Option<MetricsSettings> = Option.None,
+    pub metrics: Option<MetricsSettings> = .None,
     pub tracing: bool = true,
 }
 
@@ -57,20 +57,20 @@ pub struct RequestTrace {
     pub traceparent: str = "",
     pub tracestate: str = "",
 }
-struct TelemetryRuntime {
-    tracer: otel.Tracer,
-    batch: otel.BatchProcessor,
-    exporter: otel.http.Exporter,
-    resource: otel.Resource,
-    metrics_exporter: Option<otel.http.Exporter>,
-    tracing: bool = true,
+pub struct TelemetryRuntime {
+    pub tracer: otel.Tracer,
+    pub batch: otel.BatchProcessor,
+    pub exporter: otel.http.Exporter,
+    pub resource: otel.Resource,
+    pub metrics_exporter: Option<otel.http.Exporter>,
+    pub tracing: bool = true,
 }
 
 /// Per-request tracing state owned by the caller, so concurrent worker requests never share spans.
 pub struct TraceSession {
     pub active: bool = false,
-    pub request_span: Option<otel.Span> = Option.None,
-    pub event: Option<EventVars> = Option.None,
+    pub request_span: Option<otel.Span> = .None,
+    pub event: Option<EventVars> = .None,
     pub matched: u64 = 0u64,
     pub succeeded: u64 = 0u64,
     pub failed: u64 = 0u64,
@@ -92,8 +92,8 @@ priv fn telemetry_runtime_build(move settings: TelemetrySettings) -> TelemetryRu
     let resource: otel.Resource = settings.resource.clone()
     let tracing: bool = settings.tracing
     let metrics_exporter: Option<otel.http.Exporter> = match move settings.metrics {
-        .Some(metrics) => Option.Some(otel.http.Exporter.new(move metrics.exporter)),
-        .None => Option.None,
+        .Some(metrics) => .Some(otel.http.Exporter.new(move metrics.exporter)),
+        .None => .None,
     }
     TelemetryRuntime {
         tracer: move settings.tracer,
@@ -171,12 +171,12 @@ priv fn env_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
         .Some(raw) => {
             let trimmed: str = raw.trim()
             if trimmed.len() > 0u64 {
-                Option.Some(trimmed)
+                .Some(trimmed)
             } else {
-                Option.None
+                .None
             }
         },
-        .None => Option.None,
+        .None => .None,
     }
 }
 
@@ -271,8 +271,8 @@ priv fn metrics_settings_from_env() -> MetricsSettings needs { std.sys.Env } fai
         interval_ms = try {
             std.num.parse_u64(raw)?
         } catch {
-            std.Malformed { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTEL_METRIC_EXPORT_INTERVAL: $raw" },
-            std.Overflow { .. } => fail otel.Error.InvalidConfig { detail: "invalid OTEL_METRIC_EXPORT_INTERVAL: $raw" },
+            std.Malformed { .. } => fail .InvalidConfig { detail: "invalid OTEL_METRIC_EXPORT_INTERVAL: $raw" },
+            std.Overflow { .. } => fail .InvalidConfig { detail: "invalid OTEL_METRIC_EXPORT_INTERVAL: $raw" },
         }
     }
     MetricsSettings { exporter: cfg, interval_ms }
@@ -285,7 +285,7 @@ priv fn metrics_settings_from_env() -> MetricsSettings needs { std.sys.Env } fai
 pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sys.Env, std.sys.Random, std.sys.Stdio } {
     if env_trimmed("OTEL_SDK_DISABLED") is .Some(disabled) {
         if std.text.eq_ignore_ascii_case(disabled, "true") {
-            return Option.None
+            return .None
         }
     }
     let trace_exporter: Option<str> = env_trimmed("OTEL_TRACES_EXPORTER")
@@ -298,11 +298,11 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
             && !std.text.eq_ignore_ascii_case(exporter_name, "otlp")
         {
             std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: unsupported OTEL_TRACES_EXPORTER '$exporter_name' (supported: otlp, none)")
-            return Option.None
+            return .None
         }
     }
     if !telemetry_env_configured() {
-        return Option.None
+        return .None
     }
     let tracing_enabled: bool = !trace_exporter_none && traces_env_configured()
     let metrics_specific: bool = metrics_env_configured()
@@ -328,16 +328,16 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
         traces_env_configured() || metrics_specific
     }
     if !tracing_enabled && !metrics_enabled {
-        return Option.None
+        return .None
     }
     let exporter: otel.http.Config = otel.http.Config {}
     if tracing_enabled {
         let loaded: Option<otel.http.Config> = try {
-            Option.Some(otel.http.Config.from_env(.Traces)?)
+            .Some(otel.http.Config.from_env(.Traces)?)
         } catch {
             otel.Error.InvalidConfig { detail } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: $detail")
-                Option.None
+                .None
             },
             otel.Error.InvalidTraceId { .. }
             | otel.Error.InvalidSpanId { .. }
@@ -347,30 +347,30 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
             | otel.Error.Encode { .. }
             | otel.Error.Shutdown => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: invalid OTLP configuration")
-                Option.None
+                .None
             },
             otel.http.Error.InvalidEndpoint { endpoint } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: invalid endpoint '$endpoint'")
-                Option.None
+                .None
             },
             otel.http.Error.UserinfoNotAllowed => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: endpoints must not include userinfo")
-                Option.None
+                .None
             },
             otel.http.Error.InvalidHeader { name } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: invalid header '$name'")
-                Option.None
+                .None
             },
             otel.http.Error.InvalidDuration { field } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: invalid duration '$field'")
-                Option.None
+                .None
             },
             otel.http.Error.Transport { .. }
             | otel.http.Error.UnsupportedProtocol
             | otel.http.Error.InvalidQueueCapacity
             | otel.http.Error.InvalidBatchSize => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry tracing disabled: incompatible OTLP/HTTP configuration")
-                Option.None
+                .None
             },
         }
         match move loaded {
@@ -380,11 +380,11 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
     }
     let metrics: Option<MetricsSettings> = if metrics_enabled {
         try {
-            Option.Some(metrics_settings_from_env()?)
+            .Some(metrics_settings_from_env()?)
         } catch {
             otel.Error.InvalidConfig { detail } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: $detail")
-                Option.None
+                .None
             },
             otel.Error.InvalidTraceId { .. }
             | otel.Error.InvalidSpanId { .. }
@@ -394,40 +394,40 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
             | otel.Error.Encode { .. }
             | otel.Error.Shutdown => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: invalid OTLP configuration")
-                Option.None
+                .None
             },
             otel.http.Error.UnsupportedProtocol => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: OTLP/HTTP JSON is not supported for metrics; use http/protobuf")
-                Option.None
+                .None
             },
             otel.http.Error.InvalidEndpoint { endpoint } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: invalid endpoint '$endpoint'")
-                Option.None
+                .None
             },
             otel.http.Error.UserinfoNotAllowed => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: endpoints must not include userinfo")
-                Option.None
+                .None
             },
             otel.http.Error.InvalidHeader { name } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: invalid header '$name'")
-                Option.None
+                .None
             },
             otel.http.Error.InvalidDuration { field } => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: invalid duration '$field'")
-                Option.None
+                .None
             },
             otel.http.Error.Transport { .. }
             | otel.http.Error.InvalidQueueCapacity
             | otel.http.Error.InvalidBatchSize => {
                 std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics disabled: incompatible OTLP/HTTP configuration")
-                Option.None
+                .None
             },
         }
     } else {
-        Option.None
+        .None
     }
     if !tracing_enabled && metrics is .None {
-        return Option.None
+        return .None
     }
     let resource: otel.Resource = telemetry_resource()
     let sampler: otel.Sampler = sampler_from_env()
@@ -439,10 +439,10 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
     } catch {
         err => {
             std.sys.Stdio.eprintln("hookd: OpenTelemetry disabled: ${std.text.show(err)}")
-            return Option.None
+            return .None
         },
     }
-    Option.Some(TelemetrySettings {
+    .Some(TelemetrySettings {
         exporter,
         resource,
         tracer,
@@ -454,8 +454,8 @@ pub fn telemetry_settings_from_env() -> Option<TelemetrySettings> needs { std.sy
 
 priv fn telemetry_state_new(move settings: Option<TelemetrySettings>) -> std.sync.Shared<std.sync.Mutex<Option<TelemetryRuntime>>> {
     let initial: Option<TelemetryRuntime> = match move settings {
-        .Some(s) => Option.Some(telemetry_runtime_build(move s)),
-        .None => Option.None,
+        .Some(s) => .Some(telemetry_runtime_build(move s)),
+        .None => .None,
     }
     std.sync.Shared.new_mutex<Option<TelemetryRuntime>>(move initial)
 }
@@ -465,7 +465,7 @@ priv fn telemetry_flush_metrics(
     metrics_state: std.sync.Shared<std.sync.Mutex<MetricsStore>>,
 ) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     if runtime.metrics_exporter is .None { return }
-    let taken: Option<otel.http.Exporter> = std.mem.replace(mut runtime.metrics_exporter, Option.None)
+    let taken: Option<otel.http.Exporter> = std.mem.replace(mut runtime.metrics_exporter, .None)
     let .Some(exporter) = move taken else { return }
     let failure: Option<str> = std.sync.Shared.with_mutex<MetricsStore, Option<str>>(
         metrics_state,
@@ -473,7 +473,7 @@ priv fn telemetry_flush_metrics(
             export_metrics_otlp(mut exporter, runtime.resource, store, store.start_ns)
         },
     )
-    runtime.metrics_exporter = Option.Some(move exporter)
+    runtime.metrics_exporter = .Some(move exporter)
     if failure is .Some(message) {
         std.sys.Stdio.eprintln("hookd: OpenTelemetry metrics export failed: $message")
     }
@@ -496,7 +496,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
         let now_ns: u64 = wall_now_ns()
         let session: TraceSession = TraceSession { active: true, is_request: true, start_ns: now_ns }
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, ()>(state, |mut rt: Option<TelemetryRuntime>| -> () {
-            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
+            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, .None)
             match runtime {
                 .Some(r) => {
                     if r.tracing {
@@ -505,9 +505,9 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
                         span.set_str("http.request.method", req.method)
                         span.set_str("http.route", req.route)
                         span.set_str("url.path", req.route)
-                        session.request_span = Option.Some(move span)
+                        session.request_span = .Some(move span)
                     }
-                    rt = Option.Some(move r)
+                    rt = .Some(move r)
                 },
                 .None => {},
             }
@@ -520,7 +520,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
     }
 
     fn event(mut session: TraceSession, vars: EventVars) {
-        session.event = Option.Some(vars.clone())
+        session.event = .Some(vars.clone())
     }
 
     fn counts(mut session: TraceSession, matched: u64, succeeded: u64, failed: u64) {
@@ -540,14 +540,14 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
             store.record_command_duration(elapsed_seconds)
         })
         let parent: Option<otel.TraceContext> = match session.request_span {
-            .Some(span) => Option.Some(span.context.clone()),
-            .None => Option.None,
+            .Some(span) => .Some(span.context.clone()),
+            .None => .None,
         }
         let end_ns: u64 = wall_now_ns()
         let elapsed_ns: u64 = res.elapsed_ms.saturating_mul(1_000_000u64)
         let start_ns: u64 = if end_ns >= elapsed_ns { end_ns - elapsed_ns } else { 0u64 }
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, ()>(state, |mut rt: Option<TelemetryRuntime>| -> () {
-            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
+            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, .None)
             match runtime {
                 .Some(r) => {
                     if r.tracing {
@@ -573,7 +573,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
                             let _ = r.batch.on_end(move done)
                         }
                     }
-                    rt = Option.Some(move r)
+                    rt = .Some(move r)
                 },
                 .None => {},
             }
@@ -590,14 +590,14 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
                 store.record_delivery(elapsed_seconds)
             })
         }
-        let current: Option<otel.Span> = std.mem.replace(mut session.request_span, Option.None)
-        let event: Option<EventVars> = std.mem.replace(mut session.event, Option.None)
+        let current: Option<otel.Span> = std.mem.replace(mut session.request_span, .None)
+        let event: Option<EventVars> = std.mem.replace(mut session.event, .None)
         let matched: u64 = std.mem.replace(mut session.matched, 0u64)
         let succeeded: u64 = std.mem.replace(mut session.succeeded, 0u64)
         let failed: u64 = std.mem.replace(mut session.failed, 0u64)
         let has_counts: bool = std.mem.replace(mut session.has_counts, false)
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, ()>(state, |mut rt: Option<TelemetryRuntime>| -> () {
-            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
+            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, .None)
             match runtime {
                 .Some(r) => {
                     match move current {
@@ -635,7 +635,7 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
                     }
                     telemetry_flush_runtime(mut r)
                     telemetry_flush_metrics(mut r, metrics_state)
-                    rt = Option.Some(move r)
+                    rt = .Some(move r)
                 },
                 .None => {},
             }
@@ -644,12 +644,12 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
 
     fn flush() {
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, ()>(state, |mut rt: Option<TelemetryRuntime>| -> () {
-            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
+            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, .None)
             match runtime {
                 .Some(r) => {
                     telemetry_flush_runtime(mut r)
                     telemetry_flush_metrics(mut r, metrics_state)
-                    rt = Option.Some(move r)
+                    rt = .Some(move r)
                 },
                 .None => {},
             }
@@ -658,12 +658,12 @@ pub layer Telemetry.FromSettings(move settings: Option<TelemetrySettings>): Tele
 
     fn shutdown() {
         std.sync.Shared.with_mutex<Option<TelemetryRuntime>, ()>(state, |mut rt: Option<TelemetryRuntime>| -> () {
-            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, Option.None)
+            let runtime: Option<TelemetryRuntime> = std.mem.replace(mut rt, .None)
             match runtime {
                 .Some(r) => {
                     telemetry_flush_runtime(mut r)
                     telemetry_flush_metrics(mut r, metrics_state)
-                    rt = Option.Some(move r)
+                    rt = .Some(move r)
                 },
                 .None => {},
             }

@@ -4,54 +4,54 @@ test "verifies GitHub HMAC-SHA256 signatures" {
     let secret = "Jefe"
     let body = "what do ya want for nothing?"
     let good = "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-    assert verify_signature(secret, body, good)
-    assert verify_signature(secret, body, "sha256=5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843")
-    assert !verify_signature(secret, body, "sha256=6bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
-    assert !verify_signature(secret, "different", good)
-    assert !verify_signature("other", body, good)
-    assert !verify_signature(secret, body, "sha1=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
-    assert !verify_signature(secret, body, "sha256=abcd")
-    assert !verify_signature(secret, body, "sha256=zzzz")
-    assert !verify_signature(secret, body, "")
-    assert verify_signature("", body, "")
-    assert verify_signature("", body, "anything")
+    assert verify_provider_signature(.GitHub, secret, body, good)
+    assert verify_provider_signature(.GitHub, secret, body, "sha256=5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843")
+    assert !verify_provider_signature(.GitHub, secret, body, "sha256=6bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert !verify_provider_signature(.GitHub, secret, "different", good)
+    assert !verify_provider_signature(.GitHub, "other", body, good)
+    assert !verify_provider_signature(.GitHub, secret, body, "sha1=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert !verify_provider_signature(.GitHub, secret, body, "sha256=abcd")
+    assert !verify_provider_signature(.GitHub, secret, body, "sha256=zzzz")
+    assert !verify_provider_signature(.GitHub, secret, body, "")
+    assert verify_provider_signature(.GitHub, "", body, "")
+    assert verify_provider_signature(.GitHub, "", body, "anything")
 }
 
 test "payload fields are extracted leniently" {
     let payload = r#"{"action":"opened","issue":{"number":42},"repository":{"full_name":"octocat/hello-world","id":1},"sender":{"login":"alice"},"ref":"refs/heads/main"}"#
-    let fields = parse_payload(payload)
+    let fields = parse_payload_for(.GitHub, payload)
     assert fields.action == "opened"
     assert fields.repository == "octocat/hello-world"
     assert fields.sender == "alice"
     assert fields.ref == "refs/heads/main"
 
-    let empty = parse_payload("{}")
+    let empty = parse_payload_for(.GitHub, "{}")
     assert empty.action == ""
     assert empty.repository == ""
     assert empty.sender == ""
     assert empty.ref == ""
 
-    let invalid = parse_payload("{not json")
+    let invalid = parse_payload_for(.GitHub, "{not json")
     assert invalid.action == ""
     assert invalid.repository == ""
     assert invalid.sender == ""
     assert invalid.ref == ""
 
-    let array_root = parse_payload("[1, 2, 3]")
+    let array_root = parse_payload_for(.GitHub, "[1, 2, 3]")
     assert array_root.action == ""
 
-    let nulls = parse_payload(r#"{"action":null,"repository":null,"sender":null,"ref":17}"#)
+    let nulls = parse_payload_for(.GitHub, r#"{"action":null,"repository":null,"sender":null,"ref":17}"#)
     assert nulls.action == ""
     assert nulls.repository == ""
     assert nulls.sender == ""
     assert nulls.ref == ""
 
-    let wrong_nested = parse_payload(r#"{"repository":"not-an-object","sender":[],"action":5}"#)
+    let wrong_nested = parse_payload_for(.GitHub, r#"{"repository":"not-an-object","sender":[],"action":5}"#)
     assert wrong_nested.action == ""
     assert wrong_nested.repository == ""
     assert wrong_nested.sender == ""
 
-    let escaped = parse_payload(r#"{"action":"edited","repository":{"full_name":"a\/b"},"sender":{"login":"x\"y"}}"#)
+    let escaped = parse_payload_for(.GitHub, r#"{"action":"edited","repository":{"full_name":"a\/b"},"sender":{"login":"x\"y"}}"#)
     assert escaped.action == "edited"
     assert escaped.repository == "a/b"
     assert escaped.sender == "x\"y"
@@ -67,13 +67,13 @@ test "resolve_secret uses override, then secret_env, then literal" {
     let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOOKD_TEST_SECRET", "from-env")])?
     provide { std.sys.Env.Fixed(move map) } {
         let from_env = ServerConfig { secret_env: "HOOKD_TEST_SECRET" }
-        assert resolve_secret(from_env, Option.None)? == "from-env"
-        assert resolve_secret(from_env, Option.Some("override"))? == "override"
+        assert resolve_secret(from_env, .None)? == "from-env"
+        assert resolve_secret(from_env, .Some("override"))? == "override"
         let literal = ServerConfig { secret: "literal" }
-        assert resolve_secret(literal, Option.None)? == "literal"
+        assert resolve_secret(literal, .None)? == "literal"
         let missing = ServerConfig { secret_env: "HOOKD_MISSING_SECRET" }
         let msg = try {
-            let _value = resolve_secret(missing, Option.None)?
+            let _value = resolve_secret(missing, .None)?
             ""
         } catch {
             ConfigError { message } => message,
@@ -93,7 +93,7 @@ test "shell runner executes matching commands with event metadata" {
                         CommandConfig {
                             name: "inspect"
                             events: [EventRule.new("issues.opened"), EventRule.new("issues.reopened")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: r#"printf '%s|%s|%s|%s|%s' "$HOOKD_EVENT" "$HOOKD_EVENT_NAME" "$HOOKD_ACTION" "$HOOKD_REPOSITORY" "$HOOKD_SENDER""#
                         },
                     ]
@@ -155,19 +155,19 @@ test "shell runner exposes payload path, reports failures and enforces timeout" 
                         CommandConfig {
                             name: "payload"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: r#"cat "$HOOKD_PAYLOAD_PATH"; printf '|%s|%s' "$HOOKD_REF" "$HOOKD_PAYLOAD_PATH""#
                         },
                         CommandConfig {
                             name: "fails"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "echo oops >&2; exit 7"
                         },
                         CommandConfig {
                             name: "slow"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "sleep 5"
                             timeout_secs: 1
                         },
@@ -256,7 +256,7 @@ test "payload temp files use private permissions" {
                             CommandConfig {
                                 name: "mode"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: r#"stat -c '%a' "$HOOKD_PAYLOAD_PATH" 2>/dev/null || stat -f '%Lp' "$HOOKD_PAYLOAD_PATH""#
                             },
                         ]
@@ -293,7 +293,7 @@ test "webhook handler checks signatures and accepts deliveries asynchronously" {
                         CommandConfig {
                             name: "greet"
                             events: [EventRule.new("issues.opened")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: r#"printf 'hello %s' "$HOOKD_REPOSITORY""#
                         },
                     ]
@@ -306,10 +306,10 @@ test "webhook handler checks signatures and accepts deliveries asynchronously" {
             let tag: [u8; 32] = std.crypto.hmac_sha256(key, body)
             let sig: str = std.enc.hex_str(tag)
             let headers: str = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-9\r\nX-Hub-Signature-256: sha256=$sig"
-            let res = http.call(http.Method.Post, "/", headers, body)
+            let res = http.call(.Post, "/", headers, body)
             assert res.status == 202u16
             match res.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"event\":\"issues.opened\"")
                     assert text.contains("\"delivery\":\"d-9\"")
                     assert text.contains("\"accepted\":true")
@@ -318,19 +318,19 @@ test "webhook handler checks signatures and accepts deliveries asynchronously" {
                 _ => assert false,
             }
 
-            let bad = http.call(http.Method.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=bad", body)
+            let bad = http.call(.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=bad", body)
             assert bad.status == 401u16
 
-            let no_event = http.call(http.Method.Post, "/", "X-Hub-Signature-256: sha256=$sig", body)
+            let no_event = http.call(.Post, "/", "X-Hub-Signature-256: sha256=$sig", body)
             assert no_event.status == 400u16
 
             let other_body = r#"{"ref":"refs/heads/main"}"#
             let other_tag: [u8; 32] = std.crypto.hmac_sha256(key, other_body)
             let other_sig: str = std.enc.hex_str(other_tag)
-            let other = http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=$other_sig", other_body)
+            let other = http.call(.Post, "/", "X-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=$other_sig", other_body)
             assert other.status == 202u16
             match other.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"accepted\":true")
                     assert text.contains("\"ok\":true")
                 },
@@ -340,18 +340,18 @@ test "webhook handler checks signatures and accepts deliveries asynchronously" {
             let foreign_body = r#"{"action":"opened","repository":{"full_name":"other/repo"}}"#
             let foreign_tag: [u8; 32] = std.crypto.hmac_sha256(key, foreign_body)
             let foreign_sig: str = std.enc.hex_str(foreign_tag)
-            let foreign = http.call(http.Method.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$foreign_sig", foreign_body)
+            let foreign = http.call(.Post, "/", "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$foreign_sig", foreign_body)
             assert foreign.status == 202u16
             match foreign.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"accepted\":true")
                     assert text.contains("\"ok\":true")
                 },
                 _ => assert false,
             }
 
-            assert http.call(http.Method.Get, "/").status == 405u16
-            assert http.call(http.Method.Post, "/other").status == 404u16
+            assert http.call(.Get, "/").status == 405u16
+            assert http.call(.Post, "/other").status == 404u16
         }
     }
 }
@@ -367,9 +367,9 @@ test "webhook handler accepts matching events before applying payload filters" {
                         CommandConfig {
                             name: "tag-only"
                             events: [EventRule.new("create")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: r#"printf '%s' "$HOOKD_REF""#
-                            when: Option.Some(Condition.Field { path: "ref_type", values: ["tag"] })
+                            when: .Some(.Field { path: "ref_type", values: ["tag"] })
                         },
                     ]
                 },
@@ -377,17 +377,17 @@ test "webhook handler accepts matching events before applying payload filters" {
         }
         provide { HookApp(move cfg) } {
             let tag_body = r#"{"ref":"v1.0.0","ref_type":"tag","repository":{"full_name":"ada/demo"}}"#
-            let tag = http.call(http.Method.Post, "/", "X-GitHub-Event: create", tag_body)
+            let tag = http.call(.Post, "/", "X-GitHub-Event: create", tag_body)
             assert tag.status == 202u16
             match tag.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"accepted\":true")
                 },
                 _ => assert false,
             }
 
             let branch_body = r#"{"ref":"main","ref_type":"branch","repository":{"full_name":"ada/demo"}}"#
-            let branch = http.call(http.Method.Post, "/", "X-GitHub-Event: create", branch_body)
+            let branch = http.call(.Post, "/", "X-GitHub-Event: create", branch_body)
             assert branch.status == 202u16
         }
     }
@@ -404,7 +404,7 @@ test "webhook route accepts an optional trailing slash" {
                         CommandConfig {
                             name: "ok"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -413,11 +413,11 @@ test "webhook route accepts an optional trailing slash" {
         }
         provide { HookApp(move cfg) } {
             let body = r#"{"ref":"refs/heads/main","repository":{"full_name":"ada/demo"}}"#
-            let without_slash = http.call(http.Method.Post, "/hooks", "X-GitHub-Event: push", body)
+            let without_slash = http.call(.Post, "/hooks", "X-GitHub-Event: push", body)
             assert without_slash.status == 202u16
-            let with_slash = http.call(http.Method.Post, "/hooks/", "X-GitHub-Event: push", body)
+            let with_slash = http.call(.Post, "/hooks/", "X-GitHub-Event: push", body)
             assert with_slash.status == 202u16
-            let doubled = http.call(http.Method.Post, "/hooks//", "X-GitHub-Event: push", body)
+            let doubled = http.call(.Post, "/hooks//", "X-GitHub-Event: push", body)
             assert doubled.status == 404u16
         }
     }
@@ -428,7 +428,7 @@ test "webhook handler deduplicates deliveries and spools accepted events" {
         let tmp = std.r#test.TempDir.with_prefix("hookd-http-dedup")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let log_path = std.r#test.TempDir.join(tmp, "hookd.deliveries.sqlite3")?
-        assert prepare_delivery_log(log_path.clone()) is .None
+        assert prepare_delivery_log_with_retention(log_path.clone(), DEFAULT_CAPTURE_RETENTION_MS) is .None
         let cfg = Config {
             server: ServerConfig { secret: "test-secret", cwd: "/tmp", timeout_secs: 5 },
             repositories: [
@@ -438,7 +438,7 @@ test "webhook handler deduplicates deliveries and spools accepted events" {
                         CommandConfig {
                             name: "greet"
                             events: [EventRule.new("issues.opened")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -453,24 +453,24 @@ test "webhook handler deduplicates deliveries and spools accepted events" {
                 let sig: str = std.enc.hex_str(tag)
 
                 // A rejected signature must not claim the delivery id.
-                let bad = http.call(http.Method.Post, "/", "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-dup\r\nX-Hub-Signature-256: sha256=bad", body)
+                let bad = http.call(.Post, "/", "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-dup\r\nX-Hub-Signature-256: sha256=bad", body)
                 assert bad.status == 401u16
 
                 let headers = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-dup\r\nX-Hub-Signature-256: sha256=$sig"
-                let first = http.call(http.Method.Post, "/", headers, body)
+                let first = http.call(.Post, "/", headers, body)
                 assert first.status == 202u16
                 match first.body {
-                    http.Body.Text(text) => {
+                    .Text(text) => {
                         assert text.contains("\"accepted\":true")
                         assert text.contains("\"duplicate\":false")
                     },
                     _ => assert false,
                 }
 
-                let second = http.call(http.Method.Post, "/", headers, body)
+                let second = http.call(.Post, "/", headers, body)
                 assert second.status == 200u16
                 match second.body {
-                    http.Body.Text(text) => {
+                    .Text(text) => {
                         assert text.contains("\"accepted\":false")
                         assert text.contains("\"duplicate\":true")
                         assert text.contains("\"ok\":true")
@@ -480,19 +480,19 @@ test "webhook handler deduplicates deliveries and spools accepted events" {
 
                 // Deliveries without X-GitHub-Delivery are never deduplicated.
                 let no_id_headers = "X-GitHub-Event: issues\r\nX-Hub-Signature-256: sha256=$sig"
-                let no_id_first = http.call(http.Method.Post, "/", no_id_headers, body)
+                let no_id_first = http.call(.Post, "/", no_id_headers, body)
                 assert no_id_first.status == 202u16
-                let no_id_second = http.call(http.Method.Post, "/", no_id_headers, body)
+                let no_id_second = http.call(.Post, "/", no_id_headers, body)
                 assert no_id_second.status == 202u16
 
                 // A different delivery id is also accepted.
                 let other_headers = "X-GitHub-Event: issues\r\nX-GitHub-Delivery: d-other\r\nX-Hub-Signature-256: sha256=$sig"
-                let other = http.call(http.Method.Post, "/", other_headers, body)
+                let other = http.call(.Post, "/", other_headers, body)
                 assert other.status == 202u16
 
                 match DeliveryLog.list_pending() {
                     .Loaded { items } => assert items.len() == 4u64,
-                    .Failed { .. } => assert false,
+                    .Failed => assert false,
                 }
             }
         }

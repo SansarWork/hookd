@@ -25,15 +25,15 @@ pub fn provider_from_name(name: str) -> Option<Provider> {
     let text: str = try {
         lower.to_str()?
     } catch {
-        std.Malformed { .. } => return Option.None,
+        std.Malformed { .. } => return .None,
     }
     match text {
-        "github" => Option.Some(Provider.GitHub),
-        "gitea" => Option.Some(Provider.Gitea),
-        "gitlab" => Option.Some(Provider.GitLab),
-        "bitbucket" => Option.Some(Provider.Bitbucket),
-        "generic" => Option.Some(Provider.Generic),
-        _ => Option.None,
+        "github" => .Some(.GitHub),
+        "gitea" => .Some(.Gitea),
+        "gitlab" => .Some(.GitLab),
+        "bitbucket" => .Some(.Bitbucket),
+        "generic" => .Some(.Generic),
+        _ => .None,
     }
 }
 
@@ -62,20 +62,20 @@ pub fn canonical_provider_setting(name: str) -> Option<str> {
     let text: str = try {
         lower.to_str()?
     } catch {
-        std.Malformed { .. } => return Option.None,
+        std.Malformed { .. } => return .None,
     }
     if text == "auto" {
-        return Option.Some("auto")
+        return .Some("auto")
     }
     match provider_from_name(text) {
-        .Some(provider) => Option.Some(provider_name(provider)),
-        .None => Option.None,
+        .Some(provider) => .Some(provider_name(provider)),
+        .None => .None,
     }
 }
 
 /// The configured fallback provider; `auto` resolves to GitHub when no request is available.
 pub fn provider_from_config(server: ServerConfig) -> Provider {
-    provider_from_name(server.provider) ?? Provider.GitHub
+    provider_from_name(server.provider) ?? .GitHub
 }
 
 /// Picks the provider for one request: explicit `server.provider` wins, otherwise auto-detect
@@ -84,7 +84,7 @@ pub fn provider_for_request(server: ServerConfig, req: http.Request) -> Provider
     if provider_from_name(server.provider) is .Some(configured) {
         return configured
     }
-    detect_provider(req) ?? Provider.GitHub
+    detect_provider(req) ?? .GitHub
 }
 
 /// Detects the webhook provider from distinctive request headers.
@@ -97,7 +97,7 @@ pub fn detect_provider(req: http.Request) -> Option<Provider> {
         "X-Gogs-Event",
         "X-Gogs-Delivery",
     ]).len() > 0u64 {
-        return Option.Some(Provider.Gitea)
+        return .Some(.Gitea)
     }
     if header_any(req, [
         "X-Gitlab-Event",
@@ -105,19 +105,19 @@ pub fn detect_provider(req: http.Request) -> Option<Provider> {
         "X-Gitlab-Webhook-UUID",
         "X-Gitlab-Event-UUID",
     ]).len() > 0u64 {
-        return Option.Some(Provider.GitLab)
+        return .Some(.GitLab)
     }
     if header_any(req, [
         "X-Event-Key",
         "X-Request-UUID",
     ]).len() > 0u64 {
-        return Option.Some(Provider.Bitbucket)
+        return .Some(.Bitbucket)
     }
     if header_any(req, [
         "X-GitHub-Event",
         "X-GitHub-Delivery",
     ]).len() > 0u64 {
-        return Option.Some(Provider.GitHub)
+        return .Some(.GitHub)
     }
     if header_any(req, [
         "X-Webhook-Event",
@@ -128,9 +128,9 @@ pub fn detect_provider(req: http.Request) -> Option<Provider> {
         "X-Webhook-Delivery",
         "X-Hook-Delivery",
     ]).len() > 0u64 {
-        return Option.Some(Provider.Generic)
+        return .Some(.Generic)
     }
-    Option.None
+    .None
 }
 
 /// Canonical event header for diagnostics and docs.
@@ -141,17 +141,6 @@ pub fn Provider.event_header(provider: Provider) -> str {
         .GitLab => "X-Gitlab-Event",
         .Bitbucket => "X-Event-Key",
         .Generic => "X-Webhook-Event",
-    }
-}
-
-/// Canonical delivery header for diagnostics and docs.
-pub fn Provider.delivery_header(provider: Provider) -> str {
-    match provider {
-        .GitHub => "X-GitHub-Delivery",
-        .Gitea => "X-Gitea-Delivery",
-        .GitLab => "X-Gitlab-Webhook-UUID",
-        .Bitbucket => "X-Request-UUID",
-        .Generic => "X-Webhook-Delivery",
     }
 }
 
@@ -287,7 +276,7 @@ priv fn json_path_str(body: [u8], path: str) -> Option<str> {
     try {
         let parts: Vec<str> = path.split(".")
         if parts.len() == 0u64 {
-            return Option.None
+            return .None
         }
         let root: std.json.Cursor = std.json.Cursor.new(body)
         let sub = root
@@ -295,11 +284,11 @@ priv fn json_path_str(body: [u8], path: str) -> Option<str> {
             sub = sub.field(parts[i])?
         }
         match sub.kind()? {
-            std.json.Kind.Str => Option.Some(sub.as_str()?),
-            _ => Option.None,
+            .Str => .Some(sub.as_str()?),
+            _ => .None,
         }
     } catch {
-        std.json.Bad { .. } => Option.None,
+        std.json.Bad { .. } => .None,
     }
 }
 
@@ -384,9 +373,9 @@ priv fn bitbucket_change_new_name(body: [u8]) -> Option<str> {
         let changes: std.json.Cursor = root.field("push")?.field("changes")?
         let first: std.json.Cursor = changes.index(0u64)?
         let new_state: std.json.Cursor = first.field("new")?
-        Option.Some(new_state.field("name")?.as_str()?)
+        .Some(new_state.field("name")?.as_str()?)
     } catch {
-        std.json.Bad { .. } => Option.None,
+        std.json.Bad { .. } => .None,
     }
 }
 
@@ -398,16 +387,16 @@ priv fn bitbucket_server_change_ref(body: [u8]) -> Option<str> {
         match first.get_field("ref")? {
             .Some(ref_cursor) => {
                 match ref_cursor.kind()? {
-                    std.json.Kind.Str => {
+                    .Str => {
                         let value: str = ref_cursor.as_str()?
                         if value.len() > 0u64 {
-                            return Option.Some(value)
+                            return .Some(value)
                         }
                     },
                     _ => {
                         let display: str = ref_cursor.field("displayId")?.as_str()?
                         if display.len() > 0u64 {
-                            return Option.Some(display)
+                            return .Some(display)
                         }
                     },
                 }
@@ -416,12 +405,12 @@ priv fn bitbucket_server_change_ref(body: [u8]) -> Option<str> {
         }
         let ref_id: str = first.field("refId")?.as_str()?
         if ref_id.len() > 0u64 {
-            Option.Some(ref_id)
+            .Some(ref_id)
         } else {
-            Option.None
+            .None
         }
     } catch {
-        std.json.Bad { .. } => Option.None,
+        std.json.Bad { .. } => .None,
     }
 }
 
@@ -556,10 +545,10 @@ pub fn normalize_event_name(raw: str) -> str {
 priv fn bitbucket_event_parts(header_value: str) -> (str, str) {
     let text: str = header_value.trim()
     let bytes: [u8] = text
-    let colon: Option<u64> = Option.None
+    let colon: Option<u64> = .None
     for i in 0..bytes.len {
         if bytes[i] == ':' && colon is .None {
-            colon = Option.Some(i)
+            colon = .Some(i)
         }
     }
     match colon {
@@ -665,7 +654,7 @@ priv fn verify_gitea_signature(secret: str, body: [u8], header: str) -> bool {
 priv fn verify_base64_digest(secret: str, body: [u8], digest: str) -> bool {
     let tag: [u8; 32] = [0u8; 32]
     let decoded: u64 = try {
-        std.enc.base64_decode_into(digest, std.enc.Base64.Standard, mut tag)?
+        std.enc.base64_decode_into(digest, .Standard, mut tag)?
     } catch {
         std.Malformed { .. } => return false,
     }
@@ -720,7 +709,7 @@ priv fn verify_standard_signatures(
         let digest: str = signature[3u64..].clone()
         let tag: [u8; 32] = [0u8; 32]
         let decoded: u64 = try {
-            std.enc.base64_decode_into(digest, std.enc.Base64.Standard, mut tag)?
+            std.enc.base64_decode_into(digest, .Standard, mut tag)?
         } catch {
             std.Malformed { .. } => continue,
         }
@@ -754,7 +743,7 @@ priv fn verify_standard_signature(
         secret.clone()
     }
     let decoded_key: Vec<u8> = try {
-        std.enc.base64_decode_vec(encoded_key, std.enc.Base64.Standard)?
+        std.enc.base64_decode_vec(encoded_key, .Standard)?
     } catch {
         std.Malformed { .. } => return false,
     }
@@ -771,7 +760,7 @@ pub fn verify_request_signature(
     if secret.len() == 0u64 {
         return true
     }
-    if provider is Provider.GitLab {
+    if provider is .GitLab {
         let standard: str = header_any(req, ["webhook-signature"])
         if standard.len() > 0u64 {
             let id: str = header_any(req, ["webhook-id"])

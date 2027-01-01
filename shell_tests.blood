@@ -3,7 +3,7 @@ namespace hookd
 priv fn shell_config_error(text: str) -> ConfigError {
     try {
         let _cfg = parse_config(text)?
-        ConfigError { message: "no error", code: ErrorCode.CfgGeneric, hint: "" }
+        ConfigError { message: "no error", code: .CfgGeneric, hint: "" }
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx }
@@ -14,10 +14,10 @@ priv fn shell_config_error(text: str) -> ConfigError {
 priv fn shell_env_error(text: str, support: RuntimeSupport, default_user_mode: bool) -> Option<ConfigError> {
     try {
         let _cfg = parse_config_with_environment(text, support, default_user_mode)?
-        Option.None
+        .None
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
-            Option.Some(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
+            .Some(ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx })
         },
     }
 }
@@ -41,12 +41,12 @@ octocat/demo:
     ps: echo ps
 "#)?
     assert cfg.repositories[0].commands.len() == 3
-    assert cfg.repositories[0].commands[0].shell == Option.Some(ShellKind.Sh)
+    assert cfg.repositories[0].commands[0].shell == .Some(.Sh)
     assert cfg.repositories[0].commands[0].script == "echo sh"
     assert cfg.repositories[0].commands[0].quadlet is .None
-    assert cfg.repositories[0].commands[1].shell == Option.Some(ShellKind.Cmd)
+    assert cfg.repositories[0].commands[1].shell == .Some(.Cmd)
     assert cfg.repositories[0].commands[1].script == "echo cmd"
-    assert cfg.repositories[0].commands[2].shell == Option.Some(ShellKind.Ps)
+    assert cfg.repositories[0].commands[2].shell == .Some(.Ps)
     assert cfg.repositories[0].commands[2].script == "echo ps"
     assert ShellKind.Sh.yaml_key() == "sh"
     assert ShellKind.Cmd.yaml_key() == "cmd"
@@ -75,11 +75,11 @@ octocat/demo:
       Write-Host "two"
 "#)?
     assert cfg.repositories[0].commands.len() == 3
-    assert cfg.repositories[0].commands[0].shell == Option.Some(ShellKind.Sh)
+    assert cfg.repositories[0].commands[0].shell == .Some(.Sh)
     assert cfg.repositories[0].commands[0].script == "echo one\necho two\n"
-    assert cfg.repositories[0].commands[1].shell == Option.Some(ShellKind.Cmd)
+    assert cfg.repositories[0].commands[1].shell == .Some(.Cmd)
     assert cfg.repositories[0].commands[1].script == "@echo off\necho one\necho two\n"
-    assert cfg.repositories[0].commands[2].shell == Option.Some(ShellKind.Ps)
+    assert cfg.repositories[0].commands[2].shell == .Some(.Ps)
     assert cfg.repositories[0].commands[2].script == "Write-Host \"one\"\nWrite-Host \"two\"\n"
 }
 
@@ -95,7 +95,7 @@ test "sh multiline scripts execute all lines" {
                             CommandConfig {
                                 name: "multi-line"
                                 events: [EventRule.new("push")]
-                                shell: Option.Some(ShellKind.Sh)
+                                shell: .Some(.Sh)
                                 script: "echo one\necho two\n"
                             },
                         ]
@@ -125,7 +125,7 @@ test "shell key conflicts and missing or empty scripts are rejected" {
     let both_text: str = one_command("sh", "echo one")
     both_text.push("    cmd: echo two\n")
     let both = shell_config_error(both_text)
-    assert both.code == ErrorCode.CfgConflict
+    assert both.code == .CfgConflict
     assert both.line == 7u64
     assert both.trace == "octocat/demo[0].cmd"
     assert both.message.contains("only one shell key")
@@ -144,21 +144,21 @@ octocat/demo:
       container: |
         [Container]
 "#)
-    assert shell_quadlet.code == ErrorCode.CfgConflict
+    assert shell_quadlet.code == .CfgConflict
     assert shell_quadlet.line == 6u64
     assert shell_quadlet.trace == "octocat/demo[0].cmd"
     assert shell_quadlet.message.contains("only one of 'cmd' and 'quadlet'")
     assert shell_quadlet.hint.contains("shell script")
 
     let missing = shell_config_error("server:\n  port: 8787\noctocat/demo:\n  - name: task\n    event: push\n")
-    assert missing.code == ErrorCode.CfgMissingField
+    assert missing.code == .CfgMissingField
     assert missing.message.contains("one of 'sh', 'cmd', 'ps' or 'quadlet'")
     assert missing.hint.contains("Git Bash")
     assert missing.hint.contains("Windows CMD")
     assert missing.hint.contains("Windows PowerShell")
 
     let empty_sh = shell_config_error(one_command("sh", "'   '"))
-    assert empty_sh.code == ErrorCode.CfgEmptyValue
+    assert empty_sh.code == .CfgEmptyValue
     assert empty_sh.line == 6u64
     assert empty_sh.col == 9u64
     assert empty_sh.trace == "octocat/demo[0].sh"
@@ -166,15 +166,15 @@ octocat/demo:
     assert empty_sh.hint.contains("sh:")
 
     let empty_cmd = shell_config_error(one_command("cmd", "\"\""))
-    assert empty_cmd.code == ErrorCode.CfgEmptyValue
+    assert empty_cmd.code == .CfgEmptyValue
     assert empty_cmd.message.contains("'cmd' in command 'task' must not be empty")
 
     let empty_ps = shell_config_error(one_command("ps", "null"))
-    assert empty_ps.code == ErrorCode.CfgEmptyValue
+    assert empty_ps.code == .CfgEmptyValue
     assert empty_ps.message.contains("'ps' in command 'task' must not be empty")
 
     let legacy = shell_config_error("server:\n  port: 8787\noctocat/demo:\n  - name: task\n    event: push\n    run: echo hi\n")
-    assert legacy.code == ErrorCode.CfgUnsupportedSyntax
+    assert legacy.code == .CfgUnsupportedSyntax
     assert legacy.line == 6u64
     assert legacy.trace == "octocat/demo[0].run"
     assert legacy.message.contains("'run'")
@@ -192,7 +192,7 @@ test "shell configs validate platform and interpreter availability" {
     assert shell_env_error(sh_cfg, linux, true) is .None
     match shell_env_error(cmd_cfg, linux, true) {
         .Some(err) => {
-            assert err.code == ErrorCode.CfgUnsupportedPlatform
+            assert err.code == .CfgUnsupportedPlatform
             assert err.line == 6u64
             assert err.trace == "octocat/demo[0].cmd"
             assert err.message.contains("Windows CMD")
@@ -203,7 +203,7 @@ test "shell configs validate platform and interpreter availability" {
     }
     match shell_env_error(ps_cfg, linux, true) {
         .Some(err) => {
-            assert err.code == ErrorCode.CfgUnsupportedPlatform
+            assert err.code == .CfgUnsupportedPlatform
             assert err.trace == "octocat/demo[0].ps"
             assert err.message.contains("Windows PowerShell")
             assert err.hint.contains("Windows")
@@ -215,7 +215,7 @@ test "shell configs validate platform and interpreter availability" {
     assert shell_env_error(sh_cfg, macos, true) is .None
     match shell_env_error(cmd_cfg, macos, true) {
         .Some(err) => {
-            assert err.code == ErrorCode.CfgUnsupportedPlatform
+            assert err.code == .CfgUnsupportedPlatform
             assert err.message.contains("macOS")
         },
         .None => assert false,
@@ -240,7 +240,7 @@ test "shell configs validate platform and interpreter availability" {
     }
     match shell_env_error(sh_cfg, windows_no_git_bash, true) {
         .Some(err) => {
-            assert err.code == ErrorCode.CfgShellUnavailable
+            assert err.code == .CfgShellUnavailable
             assert err.line == 6u64
             assert err.trace == "octocat/demo[0].sh"
             assert err.message.contains("Git Bash")
@@ -263,7 +263,7 @@ test "shell configs validate platform and interpreter availability" {
     }
     match shell_env_error(ps_cfg, windows_no_ps, true) {
         .Some(err) => {
-            assert err.code == ErrorCode.CfgShellUnavailable
+            assert err.code == .CfgShellUnavailable
             assert err.trace == "octocat/demo[0].ps"
             assert err.message.contains("Windows PowerShell")
             assert err.hint.contains("powershell.exe")
@@ -277,7 +277,7 @@ test "shell configs validate platform and interpreter availability" {
     let wasm = RuntimeSupport { os: .Wasm }
     match shell_env_error(sh_cfg, wasm, true) {
         .Some(err) => {
-            assert err.code == ErrorCode.CfgUnsupportedPlatform
+            assert err.code == .CfgUnsupportedPlatform
             assert err.message.contains("Wasm")
         },
         .None => assert false,
@@ -288,9 +288,9 @@ test "shell command builder selects the host POSIX shell" {
     let map: std.sys.EnvMap = std.sys.EnvMap.empty()
     provide { std.sys.Env.Fixed(move map), std.sys.MemFs() } {
         if std.os.target() is .Linux || std.os.target() is .MacOs {
-            assert build_shell_command(ShellKind.Sh, "echo hi") is .Some(_)
-            assert build_shell_command(ShellKind.Cmd, "echo hi") is .None
-            assert build_shell_command(ShellKind.Ps, "echo hi") is .None
+            assert build_shell_command(.Sh, "echo hi") is .Some(_)
+            assert build_shell_command(.Cmd, "echo hi") is .None
+            assert build_shell_command(.Ps, "echo hi") is .None
         } else {
             assert std.os.target() is .Windows || std.os.target() is .Wasm
         }

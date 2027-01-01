@@ -11,12 +11,12 @@ pub const METRIC_FAILED: str = "hookd_commands_failed_total"
 pub const METRIC_DELIVERY_DURATION: str = "hookd_delivery_duration_seconds"
 pub const METRIC_COMMAND_DURATION: str = "hookd_command_duration_seconds"
 
-const DURATION_BUCKETS: [f64; 13] = [
+pub const DURATION_BUCKETS: [f64; 13] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
     1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ]
-const DURATION_BUCKET_SLOTS: u64 = 14u64
-const METRICS_PROMETHEUS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+pub const DURATION_BUCKET_SLOTS: u64 = 14u64
+pub const METRICS_PROMETHEUS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
 
 /// Thread-safe hookd metric state (protected by the telemetry mutex).
 pub struct MetricsStore {
@@ -169,7 +169,7 @@ priv fn counter_data_point(value: u64, start_ns: u64, now_ns: u64) -> otel.Numbe
     otel.NumberDataPoint {
         start_time_unix_nano: start_ns,
         time_unix_nano: now_ns,
-        value: Option.Some(otel.NumberValue.Int(value.to_i64())),
+        value: .Some(.Int(value.to_i64())),
     }
 }
 
@@ -182,7 +182,7 @@ priv fn counter_metric(
         name: name.clone(),
         description: description.clone(),
         unit: "1",
-        data: otel.MetricData.Sum(otel.Sum {
+        data: .Sum(otel.Sum {
             data_points: move points,
             aggregation_temporality: .Cumulative,
             is_monotonic: true,
@@ -212,7 +212,7 @@ priv fn histogram_metric(
         start_time_unix_nano: start_ns,
         time_unix_nano: now_ns,
         count,
-        sum: Option.Some(sum_value),
+        sum: .Some(sum_value),
         bucket_counts: move bucket_counts,
         explicit_bounds: move explicit_bounds,
     })
@@ -220,7 +220,7 @@ priv fn histogram_metric(
         name: name.clone(),
         description: description.clone(),
         unit: "s",
-        data: otel.MetricData.Histogram(otel.Histogram {
+        data: .Histogram(otel.Histogram {
             data_points: move points,
             aggregation_temporality: .Cumulative,
         }),
@@ -310,26 +310,26 @@ pub fn export_metrics_otlp(
         let response: otel.ExportMetricsResponse = exporter.export_metrics(request)?
         if response.partial_success is .Some(partial) {
             if partial.rejected_data_points > 0i64 {
-                return Option.Some("OTLP metrics collector rejected ${partial.rejected_data_points} data point(s): ${partial.error_message}")
+                return .Some("OTLP metrics collector rejected ${partial.rejected_data_points} data point(s): ${partial.error_message}")
             }
         }
-        Option.None
+        .None
     } catch {
-        otel.Error.Encode { detail } => Option.Some("OTLP metrics export failed: $detail"),
+        otel.Error.Encode { detail } => .Some("OTLP metrics export failed: $detail"),
         otel.Error.InvalidTraceId { .. }
         | otel.Error.InvalidSpanId { .. }
         | otel.Error.InvalidTraceState { .. }
         | otel.Error.InvalidBaggage { .. }
         | otel.Error.Proto { .. }
         | otel.Error.InvalidConfig { .. }
-        | otel.Error.Shutdown => Option.Some("OTLP metrics export failed: OTel encoding error"),
-        otel.http.Error.Transport { message, .. } => Option.Some("OTLP metrics export failed: $message"),
+        | otel.Error.Shutdown => .Some("OTLP metrics export failed: OTel encoding error"),
+        otel.http.Error.Transport { message, .. } => .Some("OTLP metrics export failed: $message"),
         otel.http.Error.InvalidEndpoint { .. }
         | otel.http.Error.UserinfoNotAllowed
         | otel.http.Error.InvalidHeader { .. }
         | otel.http.Error.InvalidDuration { .. }
         | otel.http.Error.UnsupportedProtocol
         | otel.http.Error.InvalidQueueCapacity
-        | otel.http.Error.InvalidBatchSize => Option.Some("OTLP metrics export failed: invalid OTLP/HTTP configuration"),
+        | otel.http.Error.InvalidBatchSize => .Some("OTLP metrics export failed: invalid OTLP/HTTP configuration"),
     }
 }

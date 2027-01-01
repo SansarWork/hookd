@@ -101,14 +101,14 @@ pub fn issue(code: ErrorCode, message: str, hint: str) -> Issue {
 /// by `parse_config`; CLI errors carry a 1-based `arg_index` and a human-readable `trace`.
 pub struct ConfigError {
     pub message: str
-    pub code: ErrorCode = ErrorCode.CfgGeneric
+    pub code: ErrorCode = .CfgGeneric
     pub hint: str = ""
     pub file: str = ""
     pub line: u64 = 0u64
     pub col: u64 = 0u64
     pub trace: str = ""
     pub arg_index: u64 = 0u64
-    pub node_idx: Option<u32> = Option.None
+    pub node_idx: Option<u32> = .None
 }
 
 pub fn say_diagnostic(err: ConfigError) needs { std.sys.Stdio } {
@@ -124,7 +124,7 @@ pub fn cfg_error_at(node: yaml.NodeId, code: ErrorCode, message: str, hint: str)
         message: message.clone(),
         code,
         hint: hint.clone(),
-        node_idx: Option.Some(node.idx),
+        node_idx: .Some(node.idx),
     }
 }
 
@@ -231,9 +231,9 @@ pub fn edit_distance(a: str, b: str) -> u64 {
 pub fn suggest_from(input: str, candidates: [str]) -> Option<str> {
     let trimmed: str = input.trim()
     if trimmed.len() == 0u64 {
-        return Option.None
+        return .None
     }
-    let best: Option<str> = Option.None
+    let best: Option<str> = .None
     let best_score: u64 = 1000000u64
     for cand in candidates {
         let score: u64 = edit_distance(trimmed, cand)
@@ -242,7 +242,7 @@ pub fn suggest_from(input: str, candidates: [str]) -> Option<str> {
         }
         if score < best_score {
             best_score = score
-            best = Option.Some(cand.clone())
+            best = .Some(cand.clone())
         }
     }
     let threshold: u64 = if trimmed.len() <= 3u64 {
@@ -255,7 +255,7 @@ pub fn suggest_from(input: str, candidates: [str]) -> Option<str> {
     if best_score <= threshold {
         best
     } else {
-        Option.None
+        .None
     }
 }
 

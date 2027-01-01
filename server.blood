@@ -21,11 +21,9 @@ pub struct HealthReply {
     pub status: str,
 }
 
-pub const HEALTHZ_PATH: str = "/healthz"
-pub const READYZ_PATH: str = "/readyz"
-const HEALTHZ_ROUTE_ID: u32 = 2u32
-const READYZ_ROUTE_ID: u32 = 3u32
-const METRICS_ROUTE_ID: u32 = 4u32
+pub const HEALTHZ_ROUTE_ID: u32 = 2u32
+pub const READYZ_ROUTE_ID: u32 = 3u32
+pub const METRICS_ROUTE_ID: u32 = 4u32
 
 pub fn error_reply(status: u16, message: str) -> http.Response {
     http.Response.json(status, ErrorReply { ok: false, error: message.clone() })
@@ -59,7 +57,7 @@ pub fn resolve_secret(server: ServerConfig, override: Option<str>) -> str needs 
         let .Some(value) = std.sys.Env.var(server.secret_env) else {
             let err: ConfigError = ConfigError {
                 message: "environment variable ${server.secret_env} (server.secret_env) is not set",
-                code: ErrorCode.CfgMissingEnv,
+                code: .CfgMissingEnv,
                 hint: "export ${server.secret_env} or set server.secret directly in the config",
                 trace: "server.secret_env",
             }
@@ -68,7 +66,7 @@ pub fn resolve_secret(server: ServerConfig, override: Option<str>) -> str needs 
         if value.len() == 0u64 {
             let err: ConfigError = ConfigError {
                 message: "environment variable ${server.secret_env} (server.secret_env) is empty",
-                code: ErrorCode.CfgMissingEnv,
+                code: .CfgMissingEnv,
                 hint: "set a non-empty secret in ${server.secret_env} or set server.secret in the config",
                 trace: "server.secret_env",
             }
@@ -99,18 +97,18 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     let secret: str = cfg.server.secret.clone()
     let provider: Provider = provider_for_request(cfg.server, req)
     let header_event: str = Provider.event_header_value(provider, req)
+    let delivery: str = Provider.delivery_header_value(provider, req)
+    let identity: DeliveryIdentity = DeliveryIdentity { event: header_event.clone(), delivery, provider: provider_name(provider) }
     if header_event.len() == 0u64 && !Provider.accepts_payload_event(provider) {
         let header_name: str = Provider.event_header(provider)
         let message: str = "missing $header_name header"
-        let delivery: str = Provider.delivery_header_value(provider, req)
-        log_delivery_bad_request(log_format, message, header_event, delivery, provider_name(provider), 400u16, secret)
+        log_delivery_bad_request(log_format, message, identity, 400u16, secret)
         Telemetry.finish(mut trace, 400u16, message)
         return error_reply(400u16, message)
     }
-    let delivery: str = Provider.delivery_header_value(provider, req)
     let raw: [u8] = req.body_bytes()
     if cfg.server.secret.len() > 0u64 && !verify_request_signature(provider, cfg.server.secret, raw, req) {
-        log_delivery_rejected(log_format, header_event, delivery, provider_name(provider), secret)
+        log_delivery_rejected(log_format, identity, secret)
         let header_name: str = Provider.signature_header(provider)
         let message: str = "invalid or missing $header_name"
         Telemetry.finish(mut trace, 401u16, message)
@@ -121,7 +119,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     } catch {
         std.Malformed { .. } => {
             let message: str = "request body is not valid UTF-8"
-            log_delivery_bad_request(log_format, message, header_event, delivery, provider_name(provider), 400u16, secret)
+            log_delivery_bad_request(log_format, message, identity, 400u16, secret)
             Telemetry.finish(mut trace, 400u16, message)
             return error_reply(400u16, message)
         },
@@ -130,7 +128,7 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
     if event_name.len() == 0u64 {
         let header_name: str = Provider.event_header(provider)
         let message: str = "missing $header_name header"
-        log_delivery_bad_request(log_format, message, header_event, delivery, provider_name(provider), 400u16, secret)
+        log_delivery_bad_request(log_format, message, identity, 400u16, secret)
         Telemetry.finish(mut trace, 400u16, message)
         return error_reply(400u16, message)
     }
@@ -140,11 +138,11 @@ priv fn handle_webhook(cfg: Config, req: http.Request) -> http.Response needs { 
         event: qualified_event(event_name, action),
         event_name,
         action,
-        delivery,
+        delivery: identity.delivery,
         repository: fields.repository,
         sender: fields.sender,
         ref: fields.ref,
-        provider: provider_name(provider),
+        provider: identity.provider,
     }
     Telemetry.event(mut trace, vars)
     let capture_retention_ms: i64 = effective_capture_retention_ms(cfg.server)
@@ -190,7 +188,7 @@ pub layer HookApp(move cfg: Config): http.App needs { DeliveryExecutor, Delivery
         add_webhook_routes(mut b, endpoints.webhook)?
         add_health_routes(mut b, endpoints.healthz, endpoints.readyz)?
         if endpoints.metrics.len() > 0u64 {
-            b.add(http.Method.Get, endpoints.metrics, METRICS_ROUTE_ID)?
+            b.add(.Get, endpoints.metrics, METRICS_ROUTE_ID)?
         }
     }
 
@@ -215,7 +213,7 @@ pub layer HookApp.Reloadable: http.App needs { ActiveConfig, DeliveryExecutor, D
         add_webhook_routes(mut b, endpoints.webhook)?
         add_health_routes(mut b, endpoints.healthz, endpoints.readyz)?
         if endpoints.metrics.len() > 0u64 {
-            b.add(http.Method.Get, endpoints.metrics, METRICS_ROUTE_ID)?
+            b.add(.Get, endpoints.metrics, METRICS_ROUTE_ID)?
         }
     }
 
@@ -253,51 +251,28 @@ priv fn endpoint_paths(server: ServerConfig) -> EndpointPaths {
 
 priv fn add_webhook_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
     let canonical: str = normalize_route_path(path)
-    b.add(http.Method.Post, canonical, 0u32)?
+    b.add(.Post, canonical, 0u32)?
     if canonical != "/" {
         let with_slash: str = "${canonical}/"
-        b.add(http.Method.Post, with_slash, 1u32)?
+        b.add(.Post, with_slash, 1u32)?
     }
 }
 
 priv fn add_health_routes(mut b: http.RouterBuilder, healthz: str, readyz: str) fails { http.RouteConflict } {
     if healthz.len() > 0u64 {
-        b.add(http.Method.Get, healthz, HEALTHZ_ROUTE_ID)?
+        b.add(.Get, healthz, HEALTHZ_ROUTE_ID)?
     }
     if readyz.len() > 0u64 {
-        b.add(http.Method.Get, readyz, READYZ_ROUTE_ID)?
+        b.add(.Get, readyz, READYZ_ROUTE_ID)?
     }
 }
 
 priv fn add_webhook_worker_routes(mut b: http.RouterBuilder, path: str) fails { http.RouteConflict } {
     let canonical: str = normalize_route_path(path)
-    b.add_with_plan(http.Method.Post, canonical, 0u32, http.BodyPlan.Worker {})?
+    b.add_with_plan(.Post, canonical, 0u32, .Worker {})?
     if canonical != "/" {
         let with_slash: str = "${canonical}/"
-        b.add_with_plan(http.Method.Post, with_slash, 1u32, http.BodyPlan.Worker {})?
-    }
-}
-
-priv struct WorkerState {
-    cfg: Config,
-}
-
-priv fn worker_state_new(move cfg: Config) -> std.sync.Shared<WorkerState> {
-    std.sync.Shared.new<WorkerState>(WorkerState { cfg })
-}
-
-/// Worker-side webhook acceptance: verifies, persists, queues for background execution, replies.
-pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
-    let state: std.sync.Shared<WorkerState> = worker_state_new(move cfg)
-
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if http.Request.route_id(req) == METRICS_ROUTE_ID {
-            return http.Outcome.Reply(metrics_response())
-        }
-        let response: http.Response = std.sync.Shared.with<WorkerState, http.Response>(state, |st: WorkerState| -> http.Response {
-            handle_webhook(st.cfg, req)
-        })
-        http.Outcome.Reply(move response)
+        b.add_with_plan(.Post, with_slash, 1u32, .Worker {})?
     }
 }
 
@@ -305,11 +280,11 @@ pub layer HookWorker(move cfg: Config): http.WorkerHandler needs { DeliveryExecu
 pub layer HookWorker.Reloadable: http.WorkerHandler needs { ActiveConfig, DeliveryExecutor, DeliveryLog, Telemetry, std.sys.Stdio } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.Request.route_id(req) == METRICS_ROUTE_ID {
-            return http.Outcome.Reply(metrics_response())
+            return .Reply(metrics_response())
         }
         let cfg: Config = ActiveConfig.current()
         let response: http.Response = handle_webhook(cfg, req)
-        http.Outcome.Reply(move response)
+        .Reply(move response)
     }
 }
 
@@ -317,18 +292,18 @@ priv fn add_exchange_routes(mut b: http.RouterBuilder, endpoints: EndpointPaths)
     add_webhook_worker_routes(mut b, endpoints.webhook)?
     add_health_routes(mut b, endpoints.healthz, endpoints.readyz)?
     if endpoints.metrics.len() > 0u64 {
-        b.add_with_plan(http.Method.Get, endpoints.metrics, METRICS_ROUTE_ID, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, endpoints.metrics, METRICS_ROUTE_ID, .Worker {})?
     }
 }
 
 priv fn handle_exchange_request(mut req: http.Request) -> http.Outcome needs { DeliveryExecutor } {
     if http.unmatched_response(req) is .Some(answer) {
-        return http.Outcome.Reply(answer)
+        return .Reply(answer)
     }
     match http.Request.route_id(req) {
-        HEALTHZ_ROUTE_ID => http.Outcome.Reply(healthz_response()),
-        READYZ_ROUTE_ID => http.Outcome.Reply(readyz_response()),
-        _ => http.Outcome.Reply(http.Response.status(503u16)),
+        HEALTHZ_ROUTE_ID => .Reply(healthz_response()),
+        READYZ_ROUTE_ID => .Reply(readyz_response()),
+        _ => .Reply(http.Response.status(503u16)),
     }
 }
 
@@ -337,38 +312,6 @@ priv fn handle_exchange_request(mut req: http.Request) -> http.Outcome needs { D
 pub layer HookExchange(path: str): http.Exchange needs { DeliveryExecutor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_exchange_routes(mut b, endpoint_paths(ServerConfig { path: path.clone() }))?
-    }
-
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_exchange_request(mut req)
-    }
-}
-
-/// Reactor-side routes with opt-in Prometheus metrics at the default `/metrics`.
-pub layer HookExchange.WithMetrics(path: str, metrics_enabled: bool): http.Exchange needs { DeliveryExecutor } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let server: ServerConfig = ServerConfig {
-            path: path.clone(),
-            metrics: metrics_enabled,
-            metrics_endpoint: if metrics_enabled { METRICS_PATH.clone() } else { "" },
-        }
-        add_exchange_routes(mut b, endpoint_paths(server))?
-    }
-
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_exchange_request(mut req)
-    }
-}
-
-/// Reactor-side routes with an explicit opt-in Prometheus metrics endpoint path.
-pub layer HookExchange.WithMetricsAt(path: str, metrics_endpoint: str): http.Exchange needs { DeliveryExecutor } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let server: ServerConfig = ServerConfig {
-            path: path.clone(),
-            metrics: metrics_endpoint.len() > 0u64,
-            metrics_endpoint: metrics_endpoint.clone(),
-        }
-        add_exchange_routes(mut b, endpoint_paths(server))?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -394,35 +337,31 @@ pub fn route_config_error(cfg: Config) -> Option<ConfigError> {
     try {
         add_exchange_routes(mut b, endpoint_paths(cfg.server))?
         let _router: http.Router = b.compile()?
-        Option.None
+        .None
     } catch {
         http.RouteConflict.InvalidPattern { path, reason, .. } => {
             let err: ConfigError = ConfigError {
                 message: "invalid webhook path '$path': $reason",
-                code: ErrorCode.CfgInvalidValue,
+                code: .CfgInvalidValue,
                 hint: "use a path starting with '/', for example / or /hooks",
             }
-            Option.Some(err)
+            .Some(err)
         },
         _ => {
             let err: ConfigError = ConfigError {
                 message: "configured webhook and metrics routes conflict with each other or health endpoints",
-                code: ErrorCode.CfgConflict,
+                code: .CfgConflict,
                 hint: "keep server.path, server.health.liveness, server.health.readiness and server.metrics.endpoint distinct from each other",
             }
-            Option.Some(err)
+            .Some(err)
         },
     }
 }
 
-/// Starts the webhook listener and serves until SIGINT or SIGTERM. Returns a process exit code.
-pub fn serve_config(move cfg: Config) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
-    serve_config_inner(move cfg, Option.None)
-}
-
-/// Like [[serve_config]], also enabling SIGHUP config hot reload from `settings.config_file`.
+/// Starts the webhook listener and serves until SIGINT or SIGTERM, enabling SIGHUP config hot
+/// reload from `settings.config_file`. Returns a process exit code.
 pub fn serve_config_reloadable(move cfg: Config, move settings: ReloadSettings) -> u8 needs { std.sys.Host, Telemetry, DeliveryLog, ConcurrencyGate, std.tasks.Tasks } {
-    serve_config_inner(move cfg, Option.Some(move settings))
+    serve_config_inner(move cfg, .Some(move settings))
 }
 
 priv fn serve_config_inner(
@@ -476,13 +415,13 @@ priv fn serve_config_inner(
         let max_in_flight: u64 = resolve_admission_limit(workers, queue_depth)
         let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
             workers,
-            offload: http.OffloadOptions { max_in_flight, retry_after_secs: Option.Some(retry_after_secs) },
+            offload: http.OffloadOptions { max_in_flight, retry_after_secs: .Some(retry_after_secs) },
         })?
         defer pool.release()
         provide { ActiveConfig.Live(move active_initial) } {
             provide { ShutdownTracker.Formatted(log_format) } {
                 provide { DeliveryExecutor.Queue } {
-                    recover_pending_deliveries(cfg.clone())
+                    recover_pending_deliveries(cfg)
                     provide { DeliveryWorker.Reloadable(base_env, env_map, user_mode_default) } {
                         provide { Signals.DrainWatch(drain_secs), Signals.ReloadWatch(reload) } {
                             provide { HookWorker.Reloadable, http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
@@ -517,10 +456,10 @@ priv fn serve_config_inner(
                                             level: "info",
                                             message: listen_message.clone(),
                                             host: host.clone(),
-                                            port: Option.Some(port),
+                                            port: .Some(port),
                                             path: path.clone(),
-                                            commands: Option.Some(total_commands),
-                                            repositories: Option.Some(total_repositories),
+                                            commands: .Some(total_commands),
+                                            repositories: .Some(total_repositories),
                                         },
                                         "hookd: $listen_message",
                                     )
@@ -531,9 +470,9 @@ priv fn serve_config_inner(
                                             kind: "server_start",
                                             level: "info",
                                             message: concurrency_message.clone(),
-                                            workers: Option.Some(workers),
-                                            queue_depth: Option.Some(queue_depth),
-                                            retry_after_secs: Option.Some(retry_after_secs),
+                                            workers: .Some(workers),
+                                            queue_depth: .Some(queue_depth),
+                                            retry_after_secs: .Some(retry_after_secs),
                                         },
                                         "hookd: $concurrency_message",
                                     )
@@ -567,7 +506,7 @@ priv fn serve_config_inner(
                                             level: "info",
                                             message: endpoints_text.clone(),
                                             host: host.clone(),
-                                            port: Option.Some(port),
+                                            port: .Some(port),
                                             path: path.clone(),
                                         },
                                         "hookd: $endpoints_text",
@@ -615,12 +554,16 @@ priv fn serve_config_inner(
             let message: str = "server.workers=$requested exceeds the host limit of $limit worker(s); lower server.workers or omit it for the default"
             emit_message_log(
                 log_format,
-                JsonMessageLog { kind: "error", level: "error", message: message.clone(), workers: Option.Some(requested) },
+                JsonMessageLog { kind: "error", level: "error", message: message.clone(), workers: .Some(requested) },
                 "hookd: $message",
             )
             1u8
         },
-        _ => {
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
             emit_message_log(
                 log_format,
                 JsonMessageLog {

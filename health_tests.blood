@@ -11,7 +11,7 @@ test "health endpoints answer GET on fixed paths without webhook auth or worker 
                         CommandConfig {
                             name: "ok"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -19,20 +19,20 @@ test "health endpoints answer GET on fixed paths without webhook auth or worker 
             ],
         }
         provide { HookApp(move cfg) } {
-            let health = http.call(http.Method.Get, "/healthz")
+            let health = http.call(.Get, "/healthz")
             assert health.status == 200u16
             match health.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"ok\":true")
                     assert text.contains("\"status\":\"ok\"")
                 },
                 _ => assert false,
             }
 
-            let ready = http.call(http.Method.Get, "/readyz")
+            let ready = http.call(.Get, "/readyz")
             assert ready.status == 200u16
             match ready.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"ok\":true")
                     assert text.contains("\"status\":\"ready\"")
                 },
@@ -40,10 +40,10 @@ test "health endpoints answer GET on fixed paths without webhook auth or worker 
             }
 
             // Health endpoints are not aliases for the webhook route and do not accept POSTs.
-            assert http.call(http.Method.Post, "/healthz", "", "").status == 405u16
-            assert http.call(http.Method.Post, "/readyz", "", "").status == 405u16
-            assert http.call(http.Method.Get, "/hooks").status == 405u16
-            assert http.call(http.Method.Get, "/healthz/").status == 404u16
+            assert http.call(.Post, "/healthz", "", "").status == 405u16
+            assert http.call(.Post, "/readyz", "", "").status == 405u16
+            assert http.call(.Get, "/hooks").status == 405u16
+            assert http.call(.Get, "/healthz/").status == 404u16
         }
     }
 }
@@ -59,7 +59,7 @@ test "readyz returns 503 while draining and healthz stays 200" {
                         CommandConfig {
                             name: "ok"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -68,11 +68,11 @@ test "readyz returns 503 while draining and healthz stays 200" {
         }
         DeliveryExecutor.begin_drain()
         provide { HookApp(move cfg) } {
-            assert http.call(http.Method.Get, "/healthz").status == 200u16
-            let ready = http.call(http.Method.Get, "/readyz")
+            assert http.call(.Get, "/healthz").status == 200u16
+            let ready = http.call(.Get, "/readyz")
             assert ready.status == 503u16
             match ready.body {
-                http.Body.Text(text) => {
+                .Text(text) => {
                     assert text.contains("\"ok\":false")
                     assert text.contains("\"status\":\"draining\"")
                 },
@@ -151,7 +151,7 @@ octocat/demo:
                         CommandConfig {
                             name: "ok"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -159,10 +159,10 @@ octocat/demo:
             ],
         }
         provide { HookApp(move configured) } {
-            assert http.call(http.Method.Get, "/live").status == 200u16
-            assert http.call(http.Method.Get, "/ready").status == 200u16
-            assert http.call(http.Method.Get, "/healthz").status == 404u16
-            assert http.call(http.Method.Get, "/readyz").status == 404u16
+            assert http.call(.Get, "/live").status == 200u16
+            assert http.call(.Get, "/ready").status == 200u16
+            assert http.call(.Get, "/healthz").status == 404u16
+            assert http.call(.Get, "/readyz").status == 404u16
         }
         let opted_out: Config = Config {
             server: ServerConfig {
@@ -178,7 +178,7 @@ octocat/demo:
                         CommandConfig {
                             name: "ok"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "true"
                         },
                     ]
@@ -186,8 +186,8 @@ octocat/demo:
             ],
         }
         provide { HookApp(move opted_out) } {
-            assert http.call(http.Method.Get, "/healthz").status == 405u16
-            assert http.call(http.Method.Get, "/readyz").status == 404u16
+            assert http.call(.Get, "/healthz").status == 405u16
+            assert http.call(.Get, "/readyz").status == 404u16
         }
     }
 }

@@ -47,11 +47,11 @@ priv fn concurrency_group_index(keys: [str], group: str) -> Option<u64> {
     let i: u64 = 0u64
     for name in keys {
         if name == group {
-            return Option.Some(i)
+            return .Some(i)
         }
         i += 1u64
     }
-    Option.None
+    .None
 }
 
 /// Returns a shared handle to the group's semaphore, creating it on first use so concurrency
@@ -105,8 +105,8 @@ pub layer ConcurrencyGate.Locks(move groups: Vec<str>): ConcurrencyGate {
         }
         let found: Option<std.sync.Shared<std.sync.Semaphore>> = std.sync.Shared.with_mutex<ConcurrencyState, Option<std.sync.Shared<std.sync.Semaphore>>>(state, |mut st: ConcurrencyState| -> Option<std.sync.Shared<std.sync.Semaphore>> {
             match concurrency_group_index(st.keys.view_of(), group) {
-                .Some(index) => Option.Some(std.sync.Shared.share<std.sync.Semaphore>(st.locks[index])),
-                .None => Option.None,
+                .Some(index) => .Some(std.sync.Shared.share<std.sync.Semaphore>(st.locks[index])),
+                .None => .None,
             }
         })
         if move found is .Some(handle) {

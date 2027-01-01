@@ -71,11 +71,6 @@ pub fn secret_values(server: ServerConfig, env: std.sys.EnvMap) -> Vec<str> {
     values
 }
 
-/// Logs one command result to stderr in the standard hookd format.
-pub fn log_result(vars: EventVars, res: CommandResult) needs { std.sys.Stdio } {
-    log_result_redacted(vars, res, [])
-}
-
 /// Logs one command result to stderr after redacting the given secret values.
 pub fn log_result_redacted(vars: EventVars, res: CommandResult, secrets: [str]) needs { std.sys.Stdio } {
     let name: str = redact_secrets(res.name, secrets)
@@ -162,18 +157,6 @@ pub fn qualified_event(event_name: str, action: str) -> str {
     }
 }
 
-/// Reads `action`, `repository.full_name`, `sender.login` and `ref` from a GitHub payload.
-/// Invalid or partial JSON yields empty fields; it never fails.
-pub fn parse_payload(body: [u8]) -> PayloadFields {
-    parse_payload_for(Provider.GitHub, body)
-}
-
-/// Verifies GitHub's `X-Hub-Signature-256` header (`sha256=<hex>`) over the raw body.
-/// An empty secret accepts every request.
-pub fn verify_signature(secret: str, body: [u8], header: str) -> bool {
-    verify_provider_signature(Provider.GitHub, secret, body, header)
-}
-
 priv fn secs_to_ns(secs: u64) -> u64 {
     if secs > 18446744073u64 {
         18446744073u64 * 1000000000u64
@@ -192,7 +175,7 @@ priv fn env_entry_parts(e: std.sys.EnvEntryBytes) -> Option<(str, str)> {
     }
 }
 
-const HOOKD_ENV_NAMES: [str; 8] = [
+pub const HOOKD_ENV_NAMES: [str; 8] = [
     "HOOKD_EVENT",
     "HOOKD_EVENT_NAME",
     "HOOKD_ACTION",
@@ -305,18 +288,18 @@ priv fn execute_command(
     if timeout_secs > 0u64 {
         std.sys.timeout(mut command, secs_to_ns(timeout_secs))
     }
-    command.env = std.Option.Some(entries)
+    command.env = .Some(entries)
     try {
         let out: std.sys.Output = std.sys.Process.run_status(command)?
         let exit_code: i64 = match out.status {
-            std.sys.Exit.Code { code } => code.to_i64(),
-            std.sys.Exit.Signal { .. } => -1i64,
-            std.sys.Exit.Unknown => -1i64,
+            .Code { code } => code.to_i64(),
+            .Signal => -1i64,
+            .Unknown => -1i64,
         }
         let status_text: str = match out.status {
-            std.sys.Exit.Code { code } => "exit $code",
-            std.sys.Exit.Signal { number } => "signal $number",
-            std.sys.Exit.Unknown => "unknown",
+            .Code { code } => "exit $code",
+            .Signal { number } => "signal $number",
+            .Unknown => "unknown",
         }
         let ok: bool = exit_code == 0i64 && !out.timed_out
         let status: str = if out.timed_out {
@@ -338,7 +321,7 @@ priv fn execute_command(
         std.sys.IoError { kind, path } => {
             let ended_ms: u64 = std.sys.Clock.now() / 1000000u64
             let elapsed_ms: u64 = if ended_ms >= started_ms { ended_ms - started_ms } else { 0u64 }
-            let timed_out: bool = kind is std.sys.IoKind.TimedOut
+            let timed_out: bool = kind is .TimedOut
             let status: str = if timed_out { "timeout" } else { "spawn error" }
             CommandResult {
                 name: cmd.name.clone(),
@@ -375,9 +358,18 @@ priv fn run_one_command(
     execute_selected(server, cmd, vars, payload_path, base_env, default_user_mode)
 }
 
-/// Executes matching commands; with `only_pending_runs`, only commands whose effective
+/// Which matching commands a run selects.
+@derive(Copy, std.Eq, std.Show)
+pub enum PendingSelection {
+    /// Run every command matching the event.
+    All
+    /// Keep only commands whose effective `pending_strategy` is `"run"` (startup recovery).
+    PendingOnly
+}
+
+/// Executes matching commands; with `PendingSelection.PendingOnly`, only commands whose effective
 /// `pending_strategy` is `"run"` are kept (used when recovering accepted deliveries on start).
-pub fn run_shell_commands_filtered(cfg: Config, vars: EventVars, payload: str, base_env: [str], default_user_mode: bool, only_pending_runs: bool) -> Vec<CommandResult> needs { ConcurrencyGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn run_shell_commands_filtered(cfg: Config, vars: EventVars, payload: str, base_env: [str], default_user_mode: bool, selection: PendingSelection) -> Vec<CommandResult> needs { ConcurrencyGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let results: Vec<CommandResult> = []
     let matched: Vec<CommandConfig> = matching_commands(cfg, MatchQuery {
         repository: vars.repository.clone(),
@@ -386,7 +378,7 @@ pub fn run_shell_commands_filtered(cfg: Config, vars: EventVars, payload: str, b
         payload: payload.clone(),
         provider: vars.provider.clone(),
     })
-    let cmds: Vec<CommandConfig> = if only_pending_runs {
+    let cmds: Vec<CommandConfig> = if selection is .PendingOnly {
         let filtered: Vec<CommandConfig> = []
         for cmd in move matched {
             if effective_pending_strategy(cmd, cfg.server) == "run" {
@@ -404,15 +396,15 @@ pub fn run_shell_commands_filtered(cfg: Config, vars: EventVars, payload: str, b
         let temp: std.fs_ops.TempFile = std.fs_ops.TempFile.create("hookd-payload")?
         try {
             temp.write_all(payload)?
-            Option.Some(temp)
+            .Some(temp)
         } catch {
             std.sys.IoError { .. } => {
                 temp.remove()
-                Option.None
+                .None
             },
         }
     } catch {
-        std.sys.IoError { .. } => Option.None,
+        std.sys.IoError { .. } => .None,
     }
     let env_path: str = ""
     if payload_file is .Some(temp) {
@@ -435,7 +427,7 @@ priv fn remove_payload_file(move file: Option<std.fs_ops.TempFile>) needs { std.
 
 /// Executes each matching command with the host shell using a pre-snapshotted environment.
 pub fn run_shell_commands(cfg: Config, vars: EventVars, payload: str, base_env: [str], default_user_mode: bool) -> Vec<CommandResult> needs { ConcurrencyGate, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    run_shell_commands_filtered(cfg, vars, payload, base_env, default_user_mode, false)
+    run_shell_commands_filtered(cfg, vars, payload, base_env, default_user_mode, .All)
 }
 
 /// The real runner: executes each matching command with the host shell.

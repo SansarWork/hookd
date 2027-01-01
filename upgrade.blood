@@ -5,9 +5,9 @@ pub const UPGRADE_REPOSITORY: str = "SansarWork/hookd"
 /// Base URL for assets attached to the latest GitHub release.
 pub const UPGRADE_RELEASE_BASE: str = "https://github.com/SansarWork/hookd/releases/latest/download"
 
-const UPGRADE_CHECKSUM_MAX_BYTES: u64 = 65_536u64
-const UPGRADE_ASSET_MAX_BYTES: u64 = 268_435_456u64
-const UPGRADE_MAX_REDIRECTS: u32 = 10u32
+pub const UPGRADE_CHECKSUM_MAX_BYTES: u64 = 65_536u64
+pub const UPGRADE_ASSET_MAX_BYTES: u64 = 268_435_456u64
+pub const UPGRADE_MAX_REDIRECTS: u32 = 10u32
 
 /// Result of comparing the running executable with the latest release asset.
 @derive(std.Eq, std.Show)
@@ -22,22 +22,22 @@ pub fn upgrade_asset_name(os: std.os.Os, arch: std.os.CpuArch, linux_musl: bool)
     match os {
         .Linux => match arch {
             .X86_64 => if linux_musl {
-                Option.Some("hookd-linux-x64-musl")
+                .Some("hookd-linux-x64-musl")
             } else {
-                Option.Some("hookd-linux-x64")
+                .Some("hookd-linux-x64")
             },
             .Aarch64 => if linux_musl {
-                Option.Some("hookd-linux-arm64-musl")
+                .Some("hookd-linux-arm64-musl")
             } else {
-                Option.Some("hookd-linux-arm64")
+                .Some("hookd-linux-arm64")
             },
         },
-        .MacOs => Option.None,
+        .MacOs => .None,
         .Windows => match arch {
-            .X86_64 => Option.Some("hookd-windows-x64.exe"),
-            .Aarch64 => Option.Some("hookd-windows-arm64.exe"),
+            .X86_64 => .Some("hookd-windows-x64.exe"),
+            .Aarch64 => .Some("hookd-windows-arm64.exe"),
         },
-        .Wasm => Option.None,
+        .Wasm => .None,
     }
 }
 
@@ -46,28 +46,28 @@ pub fn upgrade_asset_name(os: std.os.Os, arch: std.os.CpuArch, linux_musl: bool)
 pub fn parse_sha256_checksum(text: str) -> Option<str> {
     let trimmed: str = text.trim()
     if trimmed.len() < 64u64 {
-        return Option.None
+        return .None
     }
     let bytes: [u8] = trimmed
     for i in 0u64..64u64 {
         match std.enc.hex_nibble(bytes[i]) {
             .Some(_) => {},
-            .None => return Option.None,
+            .None => return .None,
         }
     }
     if bytes.len() > 64u64 {
         let sep: u8 = bytes[64u64]
         if sep != ' ' && sep != '\t' && sep != '\r' && sep != '\n' {
-            return Option.None
+            return .None
         }
     }
     let token: str = trimmed[0u64..64u64].clone()
     let decoded: Vec<u8> = try {
         std.enc.hex_decode_vec(token)?
     } catch {
-        std.Malformed { .. } => return Option.None,
+        std.Malformed { .. } => return .None,
     }
-    Option.Some(std.enc.hex_str(decoded.view_of()))
+    .Some(std.enc.hex_str(decoded.view_of()))
 }
 
 /// Whether an ELF64 little-endian executable contains a `PT_INTERP` program header. Dynamic
@@ -125,14 +125,14 @@ priv fn upgrade_fetch(url: str, max_bytes: u64) -> Vec<u8> needs { http.Client }
         http.execute_with_redirects(req, http.RedirectConfig { max_redirects: UPGRADE_MAX_REDIRECTS })?
     } catch {
         err => fail cfg_error(
-            ErrorCode.UpgradeFetch,
+            .UpgradeFetch,
             "cannot download '$url': ${std.text.show(err)}",
             "check network connectivity, then retry 'hookd upgrade'",
         ),
     }
     if response.status != 200u16 {
         fail cfg_error(
-            ErrorCode.UpgradeFetch,
+            .UpgradeFetch,
             "download '$url' failed with HTTP ${response.status}",
             "check that the latest GitHub release publishes this asset, then retry 'hookd upgrade'",
         )
@@ -145,7 +145,7 @@ priv fn resolve_upgrade_target(path: str) -> str needs { std.sys.Fs } fails { Co
         std.path.resolve(path)?
     } catch {
         std.sys.IoError { kind, path: p } => fail cfg_error(
-            ErrorCode.UpgradeInstall,
+            .UpgradeInstall,
             "cannot resolve the current executable '$path': ${std.sys.IoKind.message(kind)}: $p",
             "check that the hookd executable still exists and is accessible",
         ),
@@ -161,7 +161,7 @@ priv struct UpgradeReplaceFailure {
 }
 
 priv fn upgrade_replace_config_error(failure: UpgradeReplaceFailure) -> ConfigError {
-    cfg_error(ErrorCode.UpgradeInstall, failure.message, failure.hint)
+    cfg_error(.UpgradeInstall, failure.message, failure.hint)
 }
 
 priv fn upgrade_replace_error(target_path: str, kind: std.sys.IoKind) -> UpgradeReplaceFailure {
@@ -196,7 +196,7 @@ priv fn copy_upgrade_metadata(
         },
     };
     let ok: bool = match out.status {
-        std.sys.Exit.Code { code } => code == 0u8,
+        .Code { code } => code == 0u8,
         _ => false,
     };
     if !ok {
@@ -206,9 +206,9 @@ priv fn copy_upgrade_metadata(
             || detail.contains("permission")
             || detail.contains("not permitted")
         let kind: std.sys.IoKind = if permission_denied {
-            std.sys.IoKind.Denied
+            .Denied
         } else {
-            std.sys.IoKind.Invalid
+            .Invalid
         };
         let message: str = if detail.len > 0u64 {
             "cannot preserve metadata for '$target_path': $detail"
@@ -245,23 +245,23 @@ priv fn replace_upgrade_executable(
             },
         };
         copy_upgrade_metadata(target_path, temp_path)?
-        std.Option.None
+        .None
     } catch {
-        std.sys.IoError { kind, path } => std.Option.Some { value: UpgradeReplaceFailure {
+        std.sys.IoError { kind, path } => .Some { value: UpgradeReplaceFailure {
             kind,
             message: "cannot replace '$target_path': ${std.sys.IoKind.message(kind)}: $path",
             hint: "check that '$target_path' is writable by the current user, then retry 'hookd upgrade'",
         } },
-        e => std.Option.Some { value: e },
+        e => .Some { value: e },
     };
     match stage_err {
-        std.Option.Some { value: e } => {
+        .Some { value: e } => {
             std.sys.AtomicFile.abort(move staged);
             fail e
         },
-        std.Option.None {} => {
+        .None => {
             try {
-                std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+                std.sys.AtomicFile.commit_durable(move staged, .Stable)?
             } catch {
                 std.sys.IoError { kind, path: _ } => fail upgrade_replace_error(target_path, kind),
             }
@@ -273,7 +273,7 @@ priv fn replace_upgrade_executable(
 /// in the target directory, writes the already-verified staged payload, copies the old target's
 /// labels and metadata onto it, and atomically renames it over the target. Paths arrive as
 /// positional parameters so the shell never interpolates them into the script text.
-const UPGRADE_ELEVATED_INSTALL_SCRIPT: str = r#"set -eu
+pub const UPGRADE_ELEVATED_INSTALL_SCRIPT: str = r#"set -eu
 umask 077
 staged="$1"
 target="$2"
@@ -302,11 +302,11 @@ priv fn stage_upgrade_payload(
 ) -> str needs { std.sys.Fs, std.sys.Env } fails { UpgradeReplaceFailure } {
     let temp_dir: str = std.sys.temp_dir()
     let payload_path: str = std.path.join(
-        temp_dir.clone(),
+        temp_dir,
         "hookd-upgrade-${std.os.current_pid()}-${std.sync.next_unique_id()}.payload",
     )
     let fd: std.os.Fd = try {
-        std.sys.Fs.open(payload_path.clone(), std.sys.OpenHow.CreateNew)?
+        std.sys.Fs.open(payload_path, .CreateNew)?
     } catch {
         std.sys.IoError { kind, path } => fail UpgradeReplaceFailure {
             kind,
@@ -319,7 +319,7 @@ priv fn stage_upgrade_payload(
         std.sys.Fs.write_all(fd, bytes)?
     } catch {
         std.sys.IoError { kind, path } => {
-            let _ = try std.sys.Fs.remove(payload_path.clone())
+            std.sys.Fs.remove(payload_path) ?? ()
             fail UpgradeReplaceFailure {
                 kind,
                 message: "cannot stage upgrade payload for '$target_path': ${std.sys.IoKind.message(kind)}: $path",
@@ -330,22 +330,26 @@ priv fn stage_upgrade_payload(
     payload_path
 }
 
+priv struct UpgradeInstallPaths {
+    staged_path: str
+    target_path: str
+    temp_path: str,
+}
+
 priv fn escalated_install_command(
     helper: str,
-    staged_path: str,
-    target_path: str,
-    temp_path: str,
+    paths: UpgradeInstallPaths,
 ) -> std.sys.Command {
     let cmd: std.sys.Command = std.sys.command(helper)
     std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, UPGRADE_ELEVATED_INSTALL_SCRIPT)
     std.sys.arg(mut cmd, "hookd-upgrade")
-    std.sys.arg(mut cmd, staged_path)
-    std.sys.arg(mut cmd, target_path)
-    std.sys.arg(mut cmd, temp_path)
-    cmd.stdout = std.sys.Stream.Inherit
-    cmd.stderr = std.sys.Stream.Inherit
+    std.sys.arg(mut cmd, paths.staged_path)
+    std.sys.arg(mut cmd, paths.target_path)
+    std.sys.arg(mut cmd, paths.temp_path)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
     cmd
 }
 
@@ -358,12 +362,12 @@ priv fn run_escalated_upgrade(
     } catch {
         e => fail upgrade_replace_config_error(e),
     };
-    defer { let _ = try std.sys.Fs.remove(staged_path.clone()) }
+    defer { std.sys.Fs.remove(staged_path) ?? () }
     let parent: str = try {
         std.path.parent(target_path)?
     } catch {
         std.NotFound { .. } => fail cfg_error(
-            ErrorCode.UpgradeInstall,
+            .UpgradeInstall,
             "cannot determine the directory of '$target_path'",
             "check that '$target_path' exists, then retry 'hookd upgrade'",
         ),
@@ -376,16 +380,21 @@ priv fn run_escalated_upgrade(
         "hookd upgrade: administrator privileges are required to replace '$target_path'; requesting privilege escalation (sudo, doas, or pkexec)\n",
     )
     let helpers: [str; 3] = ["sudo", "doas", "pkexec"]
+    let paths: UpgradeInstallPaths = UpgradeInstallPaths {
+        staged_path: staged_path.clone(),
+        target_path: target_path.clone(),
+        temp_path: temp_path.clone(),
+    }
     for helper in helpers {
-        let cmd: std.sys.Command = escalated_install_command(helper, staged_path, target_path, temp_path)
+        let cmd: std.sys.Command = escalated_install_command(helper, paths)
         let out_opt: std.Option<std.sys.Output> = try {
-            std.Option.Some { value: std.sys.Process.run_status(cmd)? }
+            .Some { value: std.sys.Process.run_status(cmd)? }
         } catch {
-            std.sys.IoError { kind, path } => if kind is std.sys.IoKind.NotFound {
-                std.Option.None
+            std.sys.IoError { kind, path } => if kind is .NotFound {
+                .None
             } else {
                 fail cfg_error(
-                    ErrorCode.UpgradeInstall,
+                    .UpgradeInstall,
                     "cannot request privilege escalation with '$helper': ${std.sys.IoKind.message(kind)}: $path",
                     "run 'hookd upgrade' as an administrator (for example, with 'sudo hookd upgrade')",
                 )
@@ -396,7 +405,7 @@ priv fn run_escalated_upgrade(
             .None => continue,
         };
         let ok: bool = match out.status {
-            std.sys.Exit.Code { code } => code == 0u8,
+            .Code { code } => code == 0u8,
             _ => false,
         };
         if ok {
@@ -405,13 +414,13 @@ priv fn run_escalated_upgrade(
         let detail: str = out.stderr.trim()
         let suffix: str = if detail.len > 0u64 { ": $detail" } else { "" }
         fail cfg_error(
-            ErrorCode.UpgradeInstall,
+            .UpgradeInstall,
             "privilege escalation with '$helper' failed for '$target_path'$suffix",
             "run 'hookd upgrade' as an administrator (for example, with 'sudo hookd upgrade')",
         )
     };
     fail cfg_error(
-        ErrorCode.UpgradeInstall,
+        .UpgradeInstall,
         "cannot replace '$target_path': administrator privileges are required and no escalation helper was found",
         "install sudo, doas, or pkexec, or run 'hookd upgrade' as an administrator",
     )
@@ -435,16 +444,16 @@ priv fn replace_upgrade_target(
                 },
             }
         }
-        std.Option.None
+        .None
     } catch {
-        e => std.Option.Some { value: e },
+        e => .Some { value: e },
     };
     let failed: UpgradeReplaceFailure = match failure {
         .Some(value) => value,
         .None => return,
     };
     let needs_escalation: bool = match failed.kind {
-        std.sys.IoKind.Denied | std.sys.IoKind.NotPermitted => true,
+        .Denied | .NotPermitted => true,
         _ => false,
     };
     if needs_escalation && upgrade_can_escalate() {
@@ -466,7 +475,7 @@ priv fn upgrade_with_asset(
         std.bytes.to_str(checksum_bytes.view_of())?
     } catch {
         std.Malformed { .. } => fail cfg_error(
-            ErrorCode.UpgradeChecksum,
+            .UpgradeChecksum,
             "release checksum file '$checksum_url' is not valid UTF-8",
             "retry 'hookd upgrade' or check that the latest GitHub release has valid checksum files",
         ),
@@ -474,20 +483,20 @@ priv fn upgrade_with_asset(
     let expected: str = match parse_sha256_checksum(checksum_text) {
         .Some(hash) => hash,
         .None => fail cfg_error(
-            ErrorCode.UpgradeChecksum,
+            .UpgradeChecksum,
             "release checksum file '$checksum_url' does not contain a valid SHA-256 digest",
             "retry 'hookd upgrade' or check that the latest GitHub release has valid checksum files",
         ),
     }
     let current_hash: str = sha256_hex(current_bytes)
     if current_hash == expected {
-        return UpgradeOutcome.UpToDate { checksum: expected }
+        return .UpToDate { checksum: expected }
     }
     let asset_url: str = "$release_base/$asset"
     let downloaded: Vec<u8> = upgrade_fetch(asset_url, UPGRADE_ASSET_MAX_BYTES)?
     if downloaded.len() == 0u64 {
         fail cfg_error(
-            ErrorCode.UpgradeFetch,
+            .UpgradeFetch,
             "downloaded release asset '$asset' is empty",
             "check that the latest GitHub release published a valid asset, then retry 'hookd upgrade'",
         )
@@ -495,13 +504,13 @@ priv fn upgrade_with_asset(
     let downloaded_hash: str = sha256_hex(downloaded.view_of())
     if downloaded_hash != expected {
         fail cfg_error(
-            ErrorCode.UpgradeChecksum,
+            .UpgradeChecksum,
             "checksum mismatch for downloaded '$asset': expected $expected, got $downloaded_hash",
             "the download may be corrupted or the release checksum is stale; retry 'hookd upgrade'",
         )
     }
     replace_upgrade_target(target_path, downloaded.view_of())?
-    UpgradeOutcome.Updated { path: target_path.clone(), checksum: expected }
+    .Updated { path: target_path.clone(), checksum: expected }
 }
 
 /// Resolves `executable_path`, compares its SHA-256 checksum with the latest release asset for
@@ -517,7 +526,7 @@ pub fn upgrade_path(
         std.sys.Fs.read(real_path)?
     } catch {
         std.sys.IoError { kind, path } => fail cfg_error(
-            ErrorCode.UpgradeInstall,
+            .UpgradeInstall,
             "cannot read the current executable '$real_path': ${std.sys.IoKind.message(kind)}: $path",
             "check that the hookd executable is readable by the current user",
         ),
@@ -526,7 +535,7 @@ pub fn upgrade_path(
     let asset: str = match upgrade_asset_name(os, arch, linux_musl) {
         .Some(name) => name,
         .None => fail cfg_error(
-            ErrorCode.UpgradeUnsupported,
+            .UpgradeUnsupported,
             "no hookd release asset is available for ${std.text.show(os)} ${arch_label(arch)}",
             "install hookd manually from https://github.com/$UPGRADE_REPOSITORY/releases/latest",
         ),
@@ -540,7 +549,7 @@ pub fn upgrade_current_executable() -> UpgradeOutcome needs { std.sys.Host, http
         std.sys.Process.self_path()?
     } catch {
         std.sys.IoError { kind, path } => fail cfg_error(
-            ErrorCode.UpgradeInstall,
+            .UpgradeInstall,
             "cannot locate the running hookd executable: ${std.sys.IoKind.message(kind)}: $path",
             "run 'hookd upgrade' from an installed hookd binary",
         ),
@@ -549,7 +558,7 @@ pub fn upgrade_current_executable() -> UpgradeOutcome needs { std.sys.Host, http
     let arch: std.os.CpuArch = match std.os.host_arch_raw() {
         .Some(a) => a,
         .None => fail cfg_error(
-            ErrorCode.UpgradeUnsupported,
+            .UpgradeUnsupported,
             "cannot determine this host's CPU architecture for a hookd release download",
             "install hookd manually from https://github.com/$UPGRADE_REPOSITORY/releases/latest",
         ),

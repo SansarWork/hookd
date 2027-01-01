@@ -62,6 +62,7 @@ you configure for one or many events.
 
 ```sh
 make check
+make lint
 make test
 make build
 ```
@@ -76,8 +77,8 @@ and `package.lock`).
 
 ## Releases
 
-Pushes to `main` run `blood check`, `blood test`, and a Linux x64 build, then publish a GitHub
-release tagged `v<version>` from `package.blood` unless that release already exists. Release assets
+Pushes to `main` run `blood check`, `blood lint`, `blood test`, and a Linux x64 build, then
+publish a GitHub release tagged `v<version>` from `package.blood` unless that release already exists. Release assets
 use fixed `<prefix>-<platform>-<cpu>[-<libc>][.exe]` names:
 
 | Asset | Platform | CPU |

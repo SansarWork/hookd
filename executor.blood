@@ -65,21 +65,21 @@ pub layer DeliveryExecutor.Queue: DeliveryExecutor {
         loop {
             let (stop, found): (bool, Option<ExecJob>) = std.sync.Shared.with_mutex<ExecState, (bool, Option<ExecJob>)>(state, |mut st: ExecState| -> (bool, Option<ExecJob>) {
                 if st.stopping {
-                    return (true, Option.None)
+                    return (true, .None)
                 }
                 match st.queue.pop_front() {
                     .Some(job) => {
                         st.active = st.active.saturating_add(1u64)
-                        (false, Option.Some(job))
+                        (false, .Some(job))
                     },
-                    .None => (false, Option.None),
+                    .None => (false, .None),
                 }
             })
             if stop {
-                return Option.None
+                return .None
             }
             match found {
-                .Some(job) => return Option.Some(job),
+                .Some(job) => return .Some(job),
                 .None => {},
             }
             let _ = wake.wait_timeout(10_000_000u64)
@@ -181,7 +181,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
             "pending #${item.id}"
         }
         let accepted_message: str = "pending accepted $label event=${vars.event} repository=${vars.repository} (id=${item.id})"
-        let capture_ref: Option<u64> = if item.capture_id > 0u64 { Option.Some(item.capture_id) } else { Option.None }
+        let capture_ref: Option<u64> = if item.capture_id > 0u64 { .Some(item.capture_id) } else { .None }
         emit_message_log(
             format,
             JsonMessageLog {
@@ -197,7 +197,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                 sender: vars.sender.clone(),
                 ref: vars.ref.clone(),
                 provider: vars.provider.clone(),
-                pending_id: Option.Some(item.id),
+                pending_id: .Some(item.id),
                 capture_id: capture_ref,
             },
             "hookd: $accepted_message",
@@ -221,7 +221,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                     event: vars.event.clone(),
                     delivery: vars.delivery.clone(),
                     repository: vars.repository.clone(),
-                    pending_id: Option.Some(item.id),
+                    pending_id: .Some(item.id),
                 },
                 "hookd:   $ignored_message",
             )
@@ -239,7 +239,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                             message: error_text.clone(),
                             delivery: vars.delivery.clone(),
                             repository: vars.repository.clone(),
-                            pending_id: Option.Some(item.id),
+                            pending_id: .Some(item.id),
                         },
                         "hookd:   $error_text",
                     )
@@ -264,7 +264,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                         event: vars.event.clone(),
                         delivery: vars.delivery.clone(),
                         repository: vars.repository.clone(),
-                        pending_id: Option.Some(item.id),
+                        pending_id: .Some(item.id),
                     },
                     "hookd:   $decision",
                 )
@@ -283,7 +283,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                             message: queue_error.clone(),
                             delivery: vars.delivery.clone(),
                             repository: vars.repository.clone(),
-                            pending_id: Option.Some(item.id),
+                            pending_id: .Some(item.id),
                         },
                         "hookd:   $queue_error",
                     )
@@ -303,7 +303,7 @@ pub fn recover_pending_deliveries(cfg: Config) needs { DeliveryLog, DeliveryExec
                                 message: error_text.clone(),
                                 delivery: vars.delivery.clone(),
                                 repository: vars.repository.clone(),
-                                pending_id: Option.Some(item.id),
+                                pending_id: .Some(item.id),
                             },
                             "hookd:   $error_text",
                         )
@@ -329,7 +329,7 @@ priv fn finish_capture(capture_id: u64, status: str, detail: str, format: str) n
                     kind: "error",
                     level: "error",
                     message: text.clone(),
-                    capture_id: Option.Some(capture_id),
+                    capture_id: .Some(capture_id),
                 },
                 "hookd: $text",
             )
@@ -352,7 +352,7 @@ priv fn start_capture(capture_id: u64, format: str) needs { DeliveryLog, std.sys
                     kind: "error",
                     level: "error",
                     message: text.clone(),
-                    capture_id: Option.Some(capture_id),
+                    capture_id: .Some(capture_id),
                 },
                 "hookd: $text",
             )
@@ -371,7 +371,8 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
             let secrets: Vec<str> = secret_values(cfg.server, env_map)
             let local_env: std.sys.EnvMap = env_map.clone()
             let results: Vec<CommandResult> = provide { std.sys.Env.Fixed(move local_env) } {
-                run_shell_commands_filtered(cfg, vars, item.payload, base_env, default_user_mode, job.pending)
+                let selection: PendingSelection = if job.pending { .PendingOnly } else { .All }
+                run_shell_commands_filtered(cfg, vars, item.payload, base_env, default_user_mode, selection)
             }
             let total: u64 = results.len()
             let succeeded: u64 = 0u64
@@ -416,7 +417,7 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
                             kind: "error",
                             level: "error",
                             message: text.clone(),
-                            pending_id: Option.Some(job.id),
+                            pending_id: .Some(job.id),
                         },
                         "hookd: $text",
                     )
@@ -435,7 +436,7 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
                     kind: "error",
                     level: "error",
                     message: text.clone(),
-                    pending_id: Option.Some(job.id),
+                    pending_id: .Some(job.id),
                 },
                 "hookd: $text",
             )
@@ -443,21 +444,9 @@ pub fn execute_exec_job(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, d
     }
 }
 
-/// One background command/quadlet worker: blocks on the queue, runs a delivery, repeats until shutdown.
-pub fn executor_loop(cfg: Config, base_env: [str], env_map: std.sys.EnvMap, default_user_mode: bool) needs { DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    loop {
-        match DeliveryExecutor.next() {
-            .Some(job) => {
-                execute_exec_job(cfg, base_env, env_map, default_user_mode, job)
-                DeliveryExecutor.done()
-            },
-            .None => break,
-        }
-    }
-}
-
-/// Like [[executor_loop]], but snapshots the active config for each delivery so hot reloads
-/// apply to work that starts after the swap.
+/// One background command/quadlet worker: blocks on the queue, runs a delivery, repeats until
+/// shutdown, snapshotting the active config for each delivery so hot reloads apply to work that
+/// starts after the swap.
 pub fn executor_loop_reloadable(base_env: [str], env_map: std.sys.EnvMap, default_user_mode: bool) needs { ActiveConfig, DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     loop {
         match DeliveryExecutor.next() {
@@ -471,15 +460,9 @@ pub fn executor_loop_reloadable(base_env: [str], env_map: std.sys.EnvMap, defaul
     }
 }
 
-/// Shareable worker facade hiding host services from `fork` closures in `serve_config`.
+/// Shareable worker facade hiding host services from `fork` closures in the server.
 pub shareable service DeliveryWorker {
     fn run();
-}
-
-pub layer DeliveryWorker.Runner(cfg: Config, base_env: Vec<str>, env_map: std.sys.EnvMap, default_user_mode: bool): DeliveryWorker needs { DeliveryExecutor, DeliveryLog, ConcurrencyGate, ShutdownTracker, Telemetry, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    fn run() {
-        executor_loop(cfg, base_env.view_of(), env_map, default_user_mode)
-    }
 }
 
 /// Hot-reloadable worker facade reading the active config per job.

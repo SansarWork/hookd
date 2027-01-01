@@ -32,8 +32,8 @@ test "telemetry reads endpoint, protocol, headers, timeout and resource" {
     match result {
         .Some(settings) => {
             assert settings.exporter.url(.Traces) == "http://127.0.0.1:4318/v1/traces"
-            assert settings.exporter.protocol == otel.http.Protocol.Json
-            assert settings.exporter.compression == otel.Compression.Gzip
+            assert settings.exporter.protocol == .Json
+            assert settings.exporter.compression == .Gzip
             assert settings.exporter.timeout == std.time.millis(5000i64)
             assert settings.exporter.headers.len() == 2
             assert settings.exporter.headers[0].name == "authorization"
@@ -71,8 +71,8 @@ test "telemetry defaults service name and endpoint, and honours traces endpoint"
     match defaulted {
         .Some(settings) => {
             assert settings.exporter.url(.Traces) == "http://collector:4318/v1/traces"
-            assert settings.exporter.protocol == otel.http.Protocol.Protobuf
-            assert settings.exporter.compression == otel.Compression.Identity
+            assert settings.exporter.protocol == .Protobuf
+            assert settings.exporter.compression == .Identity
             let saw_service: bool = false
             let saw_sdk: bool = false
             for attr in settings.resource.attributes {

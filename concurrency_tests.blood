@@ -75,18 +75,22 @@ test "concurrency gate serializes matching groups and releases after each comman
         provide { ConcurrencyGate.Locks(move groups) } {
             let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
             let overlap: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-            std.tasks.parallel_for(4u64, |i: u64| {
+            std.tasks.parallel_for(4u64, |_i: u64| {
                 ConcurrencyGate.acquire("deploy")
-                let current: u64 = active.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                let current: u64 = active.fetch_add(1u64, .AcqRel) + 1u64
                 if current > 1u64 {
-                    let _ = overlap.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    let _ = overlap.fetch_add(1u64, .AcqRel)
                 }
-                std.sys.Clock.sleep(std.time.millis(5i64))
-                let _ = active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                let spin: u64 = 0u64
+                while spin < 500u64 {
+                    let _ = active.fetch_add(0u64, .Relaxed)
+                    spin += 1u64
+                }
+                let _ = active.fetch_sub(1u64, .AcqRel)
                 ConcurrencyGate.release("deploy")
             })
-            assert overlap.load(std.sync.Ordering.Acquire) == 0u64
-            assert active.load(std.sync.Ordering.Acquire) == 0u64
+            assert overlap.load(.Acquire) == 0u64
+            assert active.load(.Acquire) == 0u64
         }
     }
 }
@@ -102,7 +106,7 @@ test "runner acquires concurrency groups and releases after commands" {
                         CommandConfig {
                             name: "deploy"
                             events: [EventRule.new("push")]
-                            shell: Option.Some(ShellKind.Sh)
+                            shell: .Some(.Sh)
                             script: "printf ok"
                             concurrency: "deploy"
                         },
@@ -136,18 +140,22 @@ test "concurrency gate creates newly referenced groups on demand" {
         provide { ConcurrencyGate.Locks(move groups) } {
             let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
             let overlap: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-            std.tasks.parallel_for(4u64, |i: u64| {
+            std.tasks.parallel_for(4u64, |_i: u64| {
                 ConcurrencyGate.acquire("added-by-reload")
-                let current: u64 = active.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                let current: u64 = active.fetch_add(1u64, .AcqRel) + 1u64
                 if current > 1u64 {
-                    let _ = overlap.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    let _ = overlap.fetch_add(1u64, .AcqRel)
                 }
-                std.sys.Clock.sleep(std.time.millis(5i64))
-                let _ = active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                let spin: u64 = 0u64
+                while spin < 500u64 {
+                    let _ = active.fetch_add(0u64, .Relaxed)
+                    spin += 1u64
+                }
+                let _ = active.fetch_sub(1u64, .AcqRel)
                 ConcurrencyGate.release("added-by-reload")
             })
-            assert overlap.load(std.sync.Ordering.Acquire) == 0u64
-            assert active.load(std.sync.Ordering.Acquire) == 0u64
+            assert overlap.load(.Acquire) == 0u64
+            assert active.load(.Acquire) == 0u64
         }
     }
 }

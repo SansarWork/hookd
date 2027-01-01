@@ -1,10 +1,13 @@
-.PHONY: check test build version
+.PHONY: check lint test build version
 
 version:
 	sh scripts/sync-version.sh
 
 check: version
 	blood check
+
+lint: version
+	blood lint
 
 test: version
 	blood test

@@ -4,18 +4,18 @@ namespace hookd
 /// Keeping the HTTP/TLS stack out of the binary saves most of hookd's code size and
 /// build time; `otel.http.Exporter` still owns all OTLP encoding, retries, headers,
 /// compression, and response decoding.
-struct CurlClientSlot {
-    live: bool = false
-    gen: u32 = 1u32
-    body: Vec<u8> = []
-    cursor: u64 = 0u64
+pub struct CurlClientSlot {
+    pub live: bool = false
+    pub gen: u32 = 1u32
+    pub body: Vec<u8> = []
+    pub cursor: u64 = 0u64
 }
 
-struct CurlClientState {
-    cap: http.BodyMintCap
-    scratch: str
-    slots: Vec<CurlClientSlot> = []
-    free: Vec<u32> = []
+pub struct CurlClientState {
+    pub cap: http.BodyMintCap
+    pub scratch: str
+    pub slots: Vec<CurlClientSlot> = []
+    pub free: Vec<u32> = []
 }
 
 priv fn curl_client_new_state(scratch: str) -> std.sync.Shared<std.sync.Mutex<CurlClientState>> {
@@ -43,22 +43,22 @@ priv fn curl_client_resolve(
 ) -> Result<u64, http.ClientError> {
     if issuer == 0u64 || issuer != st.cap.id() {
         return Result<u64, http.ClientError>.Err {
-            error: http.invalid_body_handle_error(http.Method.Get, "", "body handle belongs to a different http.Client provider"),
+            error: http.invalid_body_handle_error(.Get, "", "body handle belongs to a different http.Client provider"),
         }
     }
     let idx: u64 = slot.to_u64()
     if idx >= st.slots.len() || !st.slots[idx].live || st.slots[idx].gen != gen {
         return Result<u64, http.ClientError>.Err {
-            error: http.invalid_body_handle_error(http.Method.Get, "", "body handle is invalid or already closed"),
+            error: http.invalid_body_handle_error(.Get, "", "body handle is invalid or already closed"),
         }
     }
     Result<u64, http.ClientError>.Ok { value: idx }
 }
 
-struct CurlReply {
-    status: u16
-    headers: http.ClientHeaders
-    body: Vec<u8>
+pub struct CurlReply {
+    pub status: u16
+    pub headers: http.ClientHeaders
+    pub body: Vec<u8>
 }
 
 priv fn curl_headers_from_text(raw: str) -> http.ClientHeaders {
@@ -106,20 +106,20 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
         let value: str = try {
             std.bytes.to_str(h.value.view_of())?
         } catch {
-            std.Malformed { .. } => fail http.ClientError.Request {
+            std.Malformed { .. } => fail .Request {
                 method,
                 url: url.clone(),
-                kind: http.RequestError.Transport { detail: "request header is not UTF-8" },
+                kind: .Transport { detail: "request header is not UTF-8" },
             },
         }
         std.sys.arg(mut cmd, "--header")
         std.sys.arg(mut cmd, "${h.name}: $value")
     }
     let body_bytes: Vec<u8> = match move body {
-        http.ClientBody.Empty => [],
-        http.ClientBody.Bytes { data } => move data,
-        http.ClientBody.Text { data } => std.bytes.of_str(data),
-        http.ClientBody.Json { data } => std.bytes.of_str(data),
+        .Empty => [],
+        .Bytes { data } => move data,
+        .Text { data } => std.bytes.of_str(data),
+        .Json { data } => std.bytes.of_str(data),
     }
     let timeout_ms: u64 = if timeout.total_ms > 0u64 {
         timeout.total_ms
@@ -133,7 +133,7 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
         std.sys.timeout(mut cmd, capped_ms * 1_000_000u64)
     }
     let send_body: bool = body_bytes.len() > 0u64 || match method {
-        http.Method.Post | http.Method.Put | http.Method.Patch => true,
+        .Post | .Put | .Patch => true,
         _ => false,
     }
     let temp_path: str = std.path.join(scratch, "hookd-http-${std.sync.next_unique_id()}.body")
@@ -142,10 +142,10 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
         try {
             std.sys.Fs.write_atomic(temp_path, body_bytes.view_of())?
         } catch {
-            std.sys.IoError { kind, path } => fail http.ClientError.Request {
+            std.sys.IoError { kind, path } => fail .Request {
                 method,
                 url: url.clone(),
-                kind: http.RequestError.Transport { detail: "cannot stage request body: ${std.sys.IoKind.message(kind)}: $path" },
+                kind: .Transport { detail: "cannot stage request body: ${std.sys.IoKind.message(kind)}: $path" },
             },
         }
         std.sys.arg(mut cmd, "--data-binary")
@@ -155,28 +155,28 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
     let out: std.sys.BytesOutput = try {
         std.sys.run_bytes(cmd, limit)?
     } catch {
-        std.sys.IoError { kind, .. } => fail http.ClientError.Request {
+        std.sys.IoError { kind, .. } => fail .Request {
             method,
             url: url.clone(),
-            kind: http.RequestError.Transport { detail: "cannot run curl: ${std.sys.IoKind.message(kind)}" },
+            kind: .Transport { detail: "cannot run curl: ${std.sys.IoKind.message(kind)}" },
         },
     }
     if out.timed_out {
-        fail http.ClientError.Request {
+        fail .Request {
             method,
             url: url.clone(),
-            kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+            kind: .Timeout { phase: .Total },
         }
     }
     if out.spawn is .Some(err) {
-        fail http.ClientError.Request {
+        fail .Request {
             method,
             url: url.clone(),
-            kind: http.RequestError.Transport { detail: "cannot start curl: ${std.sys.IoKind.message(err.kind)}: ${err.path}" },
+            kind: .Transport { detail: "cannot start curl: ${std.sys.IoKind.message(err.kind)}: ${err.path}" },
         }
     }
     let ok_exit: bool = match out.status {
-        std.sys.Exit.Code { code } => code == 0u8,
+        .Code { code } => code == 0u8,
         _ => false,
     }
     if !ok_exit {
@@ -185,15 +185,15 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
             "curl: $detail"
         } else {
             match out.status {
-                std.sys.Exit.Code { code } => "curl exited $code",
-                std.sys.Exit.Signal { number } => "curl killed by signal $number",
-                std.sys.Exit.Unknown => "curl failed",
+                .Code { code } => "curl exited $code",
+                .Signal { number } => "curl killed by signal $number",
+                .Unknown => "curl failed",
             }
         }
-        fail http.ClientError.Request {
+        fail .Request {
             method,
             url: url.clone(),
-            kind: http.RequestError.Transport { detail: msg },
+            kind: .Transport { detail: msg },
         }
     }
     if out.truncated {
@@ -203,30 +203,30 @@ priv fn curl_roundtrip(scratch: str, move req: http.ClientRequest) -> CurlReply 
         } catch {
             http.BadReply { .. } => 200u16,
         }
-        fail http.ClientError.Response {
+        fail .Response {
             method,
             url: url.clone(),
             status,
             headers: http.ClientHeaders.new(),
             body: [],
-            kind: http.ResponseError.BodyTooLarge { seen: limit, max: max_response_bytes },
+            kind: .BodyTooLarge { seen: limit, max: max_response_bytes },
         }
     }
     let reply: http.Reply = try {
         http.parse_reply_bounded(out.stdout.view_of(), false, max_response_bytes)?
     } catch {
-        http.BadReply { .. } => fail http.ClientError.Request {
+        http.BadReply { .. } => fail .Request {
             method,
             url: url.clone(),
-            kind: http.RequestError.Transport { detail: "invalid HTTP response from curl" },
+            kind: .Transport { detail: "invalid HTTP response from curl" },
         },
-        http.BodyTooLarge { len, max } => fail http.ClientError.Response {
+        http.BodyTooLarge { len, max } => fail .Response {
             method,
             url: url.clone(),
             status: 200u16,
             headers: http.ClientHeaders.new(),
             body: [],
-            kind: http.ResponseError.BodyTooLarge { seen: len, max },
+            kind: .BodyTooLarge { seen: len, max },
         },
     }
     let parsed: http.ClientHeaders = curl_headers_from_text(reply.headers)
@@ -318,14 +318,14 @@ priv fn curl_client_close(
     move handle: http.BodyHandle,
 ) fails { http.ClientError } {
     let .Some((slot, gen)) = http.BodyHandle.unpack(cap, move handle) else {
-        fail http.invalid_body_handle_error(http.Method.Get, "", "body handle belongs to a different http.Client provider")
+        fail http.invalid_body_handle_error(.Get, "", "body handle belongs to a different http.Client provider")
     }
-    let outcome: Option<http.ClientError> = Option.None
+    let outcome: Option<http.ClientError> = .None
     std.sync.Shared.with_mutex<CurlClientState, ()>(store, |mut st: CurlClientState| {
         let idx: u64 = match curl_client_resolve(st, cap.id(), slot, gen) {
             .Ok(i) => i,
             .Err(err) => {
-                outcome = Option.Some(err)
+                outcome = .Some(err)
                 return
             },
         }
@@ -363,7 +363,7 @@ pub layer CurlClient(scratch: str): http.Client needs { std.sys.Process, std.sys
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
         let cap: http.BodyMintCap = curl_client_cap(store)
         let .Some((slot, gen)) = http.BodyHandle.parts(cap, handle) else {
-            fail http.invalid_body_handle_error(http.Method.Get, "", "body handle belongs to a different http.Client provider")
+            fail http.invalid_body_handle_error(.Get, "", "body handle belongs to a different http.Client provider")
         }
         curl_client_read(store, cap.id(), slot, gen, max_bytes)?
     }

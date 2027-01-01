@@ -61,7 +61,7 @@ pub fn apply_serve_options(move cfg: Config, opts: Options) -> Config needs { st
             true
         } catch {
             ConfigError { message, hint, .. } => {
-                let err: ConfigError = cli_error_for_option(opts, "--host", issue(ErrorCode.CliInvalidValue, message, hint))
+                let err: ConfigError = cli_error_for_option(opts, "--host", issue(.CliInvalidValue, message, hint))
                 fail err
             },
         }
@@ -77,7 +77,7 @@ pub fn apply_serve_options(move cfg: Config, opts: Options) -> Config needs { st
             let err: ConfigError = cli_error_for_option(
                 opts,
                 "--path",
-                issue(ErrorCode.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
+                issue(.CliInvalidValue, "invalid --path '$path': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
             fail err
         }
         cfg.server.path = normalize_route_path(path)
@@ -92,16 +92,16 @@ pub fn apply_serve_options(move cfg: Config, opts: Options) -> Config needs { st
         let secret_use: Option<ArgUse> = arg_use_by_name(opts, "--secret")
         let env_use: Option<ArgUse> = arg_use_by_name(opts, "--secret-env")
         let picked: Option<ArgUse> = match (secret_use, env_use) {
-            (.Some(a), .Some(b)) => if a.position >= b.position { Option.Some(a) } else { Option.Some(b) },
-            (.Some(a), .None) => Option.Some(a),
-            (.None, .Some(b)) => Option.Some(b),
-            (.None, .None) => Option.None,
+            (.Some(a), .Some(b)) => if a.position >= b.position { .Some(a) } else { .Some(b) },
+            (.Some(a), .None) => .Some(a),
+            (.None, .Some(b)) => .Some(b),
+            (.None, .None) => .None,
         }
         let message: str = "use only one of --secret and --secret-env"
         let hint: str = "pass either --secret SECRET or --secret-env VAR, not both"
         match picked {
-            .Some(use) => fail cli_error_from_use(use, issue(ErrorCode.CliConflict, message, hint)),
-            .None => fail cfg_error(ErrorCode.CliConflict, message, hint),
+            .Some(use) => fail cli_error_from_use(use, issue(.CliConflict, message, hint)),
+            .None => fail cfg_error(.CliConflict, message, hint),
         }
     }
     if opts.secret is .Some(secret) {
@@ -112,7 +112,7 @@ pub fn apply_serve_options(move cfg: Config, opts: Options) -> Config needs { st
         cfg.server.secret_env = opts.secret_env.trim()
         cfg.server.secret = ""
     }
-    let secret: str = resolve_secret(cfg.server, Option.None)?
+    let secret: str = resolve_secret(cfg.server, .None)?
     cfg.server.secret = secret
     cfg.server.secret_env = ""
     cfg
@@ -165,7 +165,7 @@ pub fn reload_active_config(settings: ReloadSettings) -> bool needs { ActiveConf
                 level: "warn",
                 message: message.clone(),
                 host: previous.server.host.clone(),
-                port: Option.Some(previous.server.port),
+                port: .Some(previous.server.port),
                 path: previous.server.path.clone(),
             },
             "hookd: $message",
@@ -195,9 +195,9 @@ pub fn reload_active_config(settings: ReloadSettings) -> bool needs { ActiveConf
             level: "info",
             message: message.clone(),
             path: settings.config_file.clone(),
-            commands: Option.Some(commands),
-            repositories: Option.Some(repositories),
-            generation: Option.Some(generation),
+            commands: .Some(commands),
+            repositories: .Some(repositories),
+            generation: .Some(generation),
         },
         "hookd: $message",
     )

@@ -13,14 +13,14 @@ ExecStart=/usr/local/bin/hookd serve --config /etc/hookd/hookd.yaml
         unit,
         "/etc/hookd/hookd.yaml",
     )
-    assert found == Option.Some(HookdService.Systemd { unit: "hookd.service", user: false })
+    assert found == .Some(.Systemd { unit: "hookd.service", user: false })
 
     let continuation: str = r#"[Service]
 ExecStart=/usr/local/bin/hookd serve \
 --config /srv/hookd/hookd.yaml
 "#
     assert parse_systemd_service_for_config("hooks.service", true, continuation, "/srv/hookd/hookd.yaml")
-        == Option.Some(HookdService.Systemd { unit: "hooks.service", user: true })
+        == .Some(.Systemd { unit: "hooks.service", user: true })
 
     assert parse_systemd_service_for_config("hookd.service", false, unit, "/other/hookd.yaml") is .None
 }
@@ -34,7 +34,7 @@ test "systemd detection scans user units for the target config path" {
             "[Service]\nExecStart=/usr/local/bin/hookd serve --config /srv/hookd/hookd.yaml\n",
         )?
         let found: Option<HookdService> = detect_systemd_service("/srv/hookd/hookd.yaml")
-        assert found == Option.Some(HookdService.Systemd { unit: "hookd.service", user: true })
+        assert found == .Some(.Systemd { unit: "hookd.service", user: true })
         assert detect_systemd_service("/srv/other.yaml") is .None
     }
 }
@@ -56,16 +56,17 @@ test "launchd plist parser and detection find the label and domain" {
 </dict>
 </plist>
 "#
-    assert parse_launchd_plist_for_config("gui", "hookd", plist, "/etc/hookd/hookd.yaml")
-        == Option.Some(HookdService.Launchd { label: "com.example.hookd", domain: "gui" })
-    assert parse_launchd_plist_for_config("gui", "hookd", plist, "/etc/other.yaml") is .None
+    let parsed: LaunchdPlist = LaunchdPlist { fallback_label: "hookd", text: plist }
+    assert parse_launchd_plist_for_config("gui", parsed, "/etc/hookd/hookd.yaml")
+        == .Some(.Launchd { label: "com.example.hookd", domain: "gui" })
+    assert parse_launchd_plist_for_config("gui", parsed, "/etc/other.yaml") is .None
 
     let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/Users/ada")]) ?? std.sys.EnvMap.empty()
     provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
         std.sys.Fs.make_dir_all("/Users/ada/Library/LaunchAgents")?
-        std.sys.write_text("/Users/ada/Library/LaunchAgents/com.example.hookd.plist", plist)?
+        std.sys.write_text("/Users/ada/Library/LaunchAgents/com.example.hookd.plist", parsed.text)?
         assert detect_launchd_service("/etc/hookd/hookd.yaml")
-            == Option.Some(HookdService.Launchd { label: "com.example.hookd", domain: "gui" })
+            == .Some(.Launchd { label: "com.example.hookd", domain: "gui" })
     }
 }
 
@@ -73,7 +74,7 @@ test "Windows service parsers match running service paths case-insensitively" {
     let listing: str = "Spooler\tStopped\tC:\\Windows\\System32\\spoolsv.exe\n"
     listing.push("hookd\tRunning\t\"C:\\hookd\\hookd.exe\" serve --config \"C:/ProgramData/hookd/HOOKD.YAML\"\n")
     assert parse_windows_service_list_for_config(listing, r#"C:\ProgramData\hookd\hookd.yaml"#)
-        == Option.Some(HookdService.WindowsService { name: "hookd" })
+        == .Some(.WindowsService { name: "hookd" })
     assert parse_windows_service_list_for_config(listing, r#"C:\ProgramData\hookd\other.yaml"#) is .None
 
     let stopped: str = "hookd\tStopped\t\"C:\\hookd\\hookd.exe\" serve --config \"C:\\ProgramData\\hookd\\hookd.yaml\"\n"
@@ -87,22 +88,22 @@ HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Other
     ImagePath    REG_EXPAND_SZ    C:\Other\other.exe
 "#
     assert parse_windows_service_registry_for_config(registry, r#"C:\ProgramData\hookd\hookd.yaml"#)
-        == Option.Some(HookdService.WindowsService { name: "hookd" })
+        == .Some(.WindowsService { name: "hookd" })
     assert parse_windows_service_registry_for_config(registry, r#"C:\ProgramData\hookd\other.yaml"#) is .None
 }
 
 test "self-upgrade scripts restart detected services after a successful upgrade" {
-    assert self_upgrade_script_for(Option.None, .Sh) == "hookd upgrade"
+    assert self_upgrade_script_for(.None, .Sh) == "hookd upgrade"
 
     let user_unit: str = self_upgrade_script_for(
-        Option.Some(HookdService.Systemd { unit: "hookd.service", user: true }),
+        .Some(.Systemd { unit: "hookd.service", user: true }),
         .Sh,
     )
     assert user_unit == "hookd upgrade && systemctl --user restart hookd.service"
     assert !user_unit.contains("sudo")
 
     let system_unit: str = self_upgrade_script_for(
-        Option.Some(HookdService.Systemd { unit: "hookd.service", user: false }),
+        .Some(.Systemd { unit: "hookd.service", user: false }),
         .Sh,
     )
     assert system_unit.starts_with("hookd upgrade && if [ \"$$(id -u)\" -eq 0 ]")
@@ -115,7 +116,7 @@ test "self-upgrade scripts restart detected services after a successful upgrade"
     assert system_unit.contains("pkexec systemctl restart hookd.service")
 
     let system_daemon: str = self_upgrade_script_for(
-        Option.Some(HookdService.Launchd { label: "com.example.hookd", domain: "system" }),
+        .Some(.Launchd { label: "com.example.hookd", domain: "system" }),
         .Sh,
     )
     assert system_daemon.contains("launchctl kickstart -k system/com.example.hookd")
@@ -123,12 +124,12 @@ test "self-upgrade scripts restart detected services after a successful upgrade"
     assert system_daemon.contains("echo \"hookd: restarting system launchd daemon com.example.hookd after upgrade requires administrator privileges\" >&2")
     assert system_daemon.contains("osascript -e")
     assert self_upgrade_script_for(
-        Option.Some(HookdService.Launchd { label: "com.example.hookd", domain: "gui" }),
+        .Some(.Launchd { label: "com.example.hookd", domain: "gui" }),
         .Sh,
     ) == "hookd upgrade && launchctl kickstart -k gui/$(id -u)/com.example.hookd"
 
     let ps_script: str = self_upgrade_script_for(
-        Option.Some(HookdService.WindowsService { name: "hookd" }),
+        .Some(.WindowsService { name: "hookd" }),
         .Ps,
     )
     assert ps_script.contains("if ($$LASTEXITCODE -eq 0)")
@@ -138,7 +139,7 @@ test "self-upgrade scripts restart detected services after a successful upgrade"
     assert ps_script.contains("RunAs") && ps_script.contains("exit $$r.ExitCode")
 
     let cmd_script: str = self_upgrade_script_for(
-        Option.Some(HookdService.WindowsService { name: "hookd" }),
+        .Some(.WindowsService { name: "hookd" }),
         .Cmd,
     )
     assert cmd_script.contains("net stop \"hookd\" && net start \"hookd\"")
@@ -149,7 +150,7 @@ test "self-upgrade scripts restart detected services after a successful upgrade"
 test "init example embeds service restart scripts with valid YAML quoting" {
     let sh_cfg: str = init_example_config_for_service(
         .Sh,
-        Option.Some(HookdService.Systemd { unit: "hookd.service", user: true }),
+        .Some(.Systemd { unit: "hookd.service", user: true }),
     )
     assert sh_cfg.contains("    sh: 'hookd upgrade && systemctl --user restart hookd.service'")
     let sh_parsed: Config = parse_config(sh_cfg)?
@@ -157,24 +158,24 @@ test "init example embeds service restart scripts with valid YAML quoting" {
         == "hookd upgrade && systemctl --user restart hookd.service"
 
     let ps_expected: str = self_upgrade_script_for(
-        Option.Some(HookdService.WindowsService { name: "hookd" }),
+        .Some(.WindowsService { name: "hookd" }),
         .Ps,
     )
     let ps_cfg: str = init_example_config_for_service(
         .Ps,
-        Option.Some(HookdService.WindowsService { name: "hookd" }),
+        .Some(.WindowsService { name: "hookd" }),
     )
     assert ps_cfg.contains("Start-Process powershell -Verb RunAs")
     let ps_parsed: Config = parse_config(ps_cfg)?
     assert ps_parsed.repositories[0].commands[0].script == ps_expected
 
     let cmd_expected: str = self_upgrade_script_for(
-        Option.Some(HookdService.WindowsService { name: "hookd" }),
+        .Some(.WindowsService { name: "hookd" }),
         .Cmd,
     )
     let cmd_cfg: str = init_example_config_for_service(
         .Cmd,
-        Option.Some(HookdService.WindowsService { name: "hookd" }),
+        .Some(.WindowsService { name: "hookd" }),
     )
     assert cmd_cfg.contains("Start-Process powershell -Verb RunAs")
     let cmd_parsed: Config = parse_config(cmd_cfg)?

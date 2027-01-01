@@ -50,7 +50,7 @@ pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
     let text: str = raw.trim()
     let bytes: [u8] = text
     if bytes.len() < 3u64 || bytes[0] != 'P' {
-        return Option.None
+        return .None
     }
     let total_ms: i64 = 0i64
     let i: u64 = 1u64
@@ -60,15 +60,15 @@ pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
     while i < bytes.len() {
         if bytes[i] == 'T' {
             if in_time {
-                return Option.None
+                return .None
             }
             in_time = true
             i += 1u64
             if i >= bytes.len() {
                 if saw_component && !saw_time_component {
-                    return Option.Some(total_ms)
+                    return .Some(total_ms)
                 }
-                return Option.None
+                return .None
             }
             continue
         }
@@ -77,14 +77,14 @@ pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
             i += 1u64
         }
         if i == start || i >= bytes.len() {
-            return Option.None
+            return .None
         }
         let digits: str = text[start..i].clone()
         let n: u64 = try {
             std.num.parse_u64(digits)?
         } catch {
-            std.Malformed { .. } => return Option.None,
-            std.Overflow { .. } => return Option.None,
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
         }
         let unit: u8 = bytes[i]
         let unit_ms: i64 = if in_time {
@@ -92,7 +92,7 @@ pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
                 'H' => 3_600_000i64,
                 'M' => 60_000i64,
                 'S' => 1_000i64,
-                _ => return Option.None,
+                _ => return .None,
             }
         } else {
             match unit {
@@ -100,15 +100,15 @@ pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
                 'M' => 2_592_000_000i64,
                 'W' => 604_800_000i64,
                 'D' => 86_400_000i64,
-                _ => return Option.None,
+                _ => return .None,
             }
         }
         if n > (std.i64.MAX / unit_ms).to_u64() {
-            return Option.None
+            return .None
         }
         let add_ms: i64 = n.to_i64() * unit_ms
         if total_ms > std.i64.MAX - add_ms {
-            return Option.None
+            return .None
         }
         total_ms += add_ms
         saw_component = true
@@ -118,9 +118,9 @@ pub fn parse_iso8601_duration_ms(raw: str) -> Option<i64> {
         i += 1u64
     }
     if !saw_component || (in_time && !saw_time_component) {
-        return Option.None
+        return .None
     }
-    Option.Some(total_ms)
+    .Some(total_ms)
 }
 
 /// Effective capture retention in milliseconds, falling back to the default for absent values.
@@ -147,17 +147,17 @@ pub fn canonical_capture_status_filter(raw: str) -> Option<str> {
     let text: str = try {
         lower.to_str()?
     } catch {
-        std.Malformed { .. } => return Option.None,
+        std.Malformed { .. } => return .None,
     }
     match text {
-        "all" => Option.Some(""),
-        "pending" => Option.Some(CAPTURE_STATUS_PENDING.clone()),
-        "running" => Option.Some(CAPTURE_STATUS_RUNNING.clone()),
-        "success" => Option.Some(CAPTURE_STATUS_SUCCESS.clone()),
-        "failed" => Option.Some(CAPTURE_STATUS_FAILED.clone()),
-        "skipped" => Option.Some(CAPTURE_STATUS_SKIPPED.clone()),
-        "duplicate" => Option.Some(CAPTURE_STATUS_DUPLICATE.clone()),
-        _ => Option.None,
+        "all" => .Some(""),
+        "pending" => .Some(CAPTURE_STATUS_PENDING.clone()),
+        "running" => .Some(CAPTURE_STATUS_RUNNING.clone()),
+        "success" => .Some(CAPTURE_STATUS_SUCCESS.clone()),
+        "failed" => .Some(CAPTURE_STATUS_FAILED.clone()),
+        "skipped" => .Some(CAPTURE_STATUS_SKIPPED.clone()),
+        "duplicate" => .Some(CAPTURE_STATUS_DUPLICATE.clone()),
+        _ => .None,
     }
 }
 

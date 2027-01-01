@@ -16,9 +16,9 @@ priv fn is_service_path_char(b: u8) -> bool {
 
 priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
     try {
-        Option.Some { value: std.text.find_from(text, needle, from)? }
+        .Some { value: std.text.find_from(text, needle, from)? }
     } catch {
-        std.NotFound { .. } => Option.None,
+        std.NotFound { .. } => .None,
     }
 }
 
@@ -73,9 +73,9 @@ pub fn service_config_path_candidates(config_path: str) -> Vec<str> needs { std.
         out.push(normalized.clone())
     }
     let resolved: Option<str> = try {
-        Option.Some { value: std.path.resolve(trimmed)? }
+        .Some { value: std.path.resolve(trimmed)? }
     } catch {
-        std.sys.IoError { .. } => Option.None,
+        std.sys.IoError { .. } => .None,
     }
     match resolved {
         .Some(real) => if !out.contains(real) {
@@ -116,16 +116,16 @@ pub fn parse_systemd_service_for_config(
             continue
         }
         if service_text_mentions_path(line, config_path, false) {
-            return Option.Some(HookdService.Systemd { unit: unit_name.clone(), user })
+            return .Some(.Systemd { unit: unit_name.clone(), user })
         }
     }
     if pending.len() > 0u64 && service_text_mentions_path(pending, config_path, false) {
-        return Option.Some(HookdService.Systemd { unit: unit_name.clone(), user })
+        return .Some(.Systemd { unit: unit_name.clone(), user })
     }
-    Option.None
+    .None
 }
 
-fn systemd_dirs() -> Vec<(str, bool)> needs { std.sys.Env } {
+pub fn systemd_dirs() -> Vec<(str, bool)> needs { std.sys.Env } {
     let dirs: Vec<(str, bool)> = Vec.new()
     match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
         .Some(xdg) => dirs.push((std.path.join_in(.Posix, xdg, "systemd/user"), true)),
@@ -155,10 +155,10 @@ priv fn list_dir_quiet(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
 
 priv fn read_text_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        Option.Some { value: std.sys.Fs.read_text(path)? }
+        .Some { value: std.sys.Fs.read_text(path)? }
     } catch {
-        std.sys.IoError { .. } => Option.None,
-        std.Malformed { .. } => Option.None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
     }
 }
 
@@ -166,34 +166,34 @@ priv fn read_text_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
 pub fn detect_systemd_service(config_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
     let paths: Vec<str> = service_config_path_candidates(config_path)
     if paths.len() == 0u64 {
-        return Option.None
+        return .None
     }
     let dirs: Vec<(str, bool)> = systemd_dirs()
     for pair in dirs {
         let (dir, user) = pair
-        let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir.clone())
+        let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir)
         for entry in entries {
-            if entry.kind is std.sys.FileKind.Dir {
+            if entry.kind is .Dir {
                 continue
             }
             let name: str = entry.name.clone()
             if !name.ends_with(".service") {
                 continue
             }
-            let file_path: str = std.path.join(dir.clone(), name.clone())
+            let file_path: str = std.path.join(dir, name)
             let text_opt: Option<str> = read_text_quiet(file_path)
             let .Some(text) = text_opt else {
                 continue
             }
             for i in 0..paths.len() {
-                match parse_systemd_service_for_config(name.clone(), user, text.clone(), paths[i].clone()) {
-                    .Some(service) => return Option.Some(service),
+                match parse_systemd_service_for_config(name, user, text, paths[i]) {
+                    .Some(service) => return .Some(service),
                     .None => {},
                 }
             }
         }
     }
-    Option.None
+    .None
 }
 
 /// Extracts the first `<key>Label</key><string>...</string>` value from a launchd plist.
@@ -201,46 +201,51 @@ pub fn launchd_plist_label(text: str) -> Option<str> {
     let key: str = "<key>Label</key>"
     let key_at: Option<u64> = find_text_from(text, key, 0u64)
     let .Some(key_pos) = key_at else {
-        return Option.None
+        return .None
     }
     let after_key: str = text[key_pos + key.len()..]
     let open: str = "<string>"
     let open_at: Option<u64> = find_text_from(after_key, open, 0u64)
     let .Some(open_pos) = open_at else {
-        return Option.None
+        return .None
     }
     let inner: str = after_key[open_pos + open.len()..]
     let close: str = "</string>"
     let close_at: Option<u64> = find_text_from(inner, close, 0u64)
     let .Some(close_pos) = close_at else {
-        return Option.None
+        return .None
     }
     let label: str = inner[0u64..close_pos].trim()
     if label.len() == 0u64 {
-        Option.None
+        .None
     } else {
-        Option.Some(label.clone())
+        .Some(label.clone())
     }
+}
+
+/// Parsed launchd plist text plus the fallback label used when no `Label` key is present.
+pub struct LaunchdPlist {
+    pub fallback_label: str
+    pub text: str
 }
 
 pub fn parse_launchd_plist_for_config(
     domain: str,
-    fallback_label: str,
-    text: str,
+    plist: LaunchdPlist,
     config_path: str,
 ) -> Option<HookdService> {
-    if !service_text_mentions_path(text, config_path, false) {
-        return Option.None
+    if !service_text_mentions_path(plist.text, config_path, false) {
+        return .None
     }
-    let label: str = launchd_plist_label(text) ?? fallback_label.clone()
-    Option.Some(HookdService.Launchd { label, domain: domain.clone() })
+    let label: str = launchd_plist_label(plist.text) ?? plist.fallback_label.clone()
+    .Some(.Launchd { label, domain: domain.clone() })
 }
 
 /// Finds a launchd daemon or agent plist whose arguments reference `config_path`.
 pub fn detect_launchd_service(config_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
     let paths: Vec<str> = service_config_path_candidates(config_path)
     if paths.len() == 0u64 {
-        return Option.None
+        return .None
     }
     let dirs: Vec<(str, str)> = Vec.new()
     match std.sys.Env.var_non_empty("HOME") {
@@ -251,30 +256,31 @@ pub fn detect_launchd_service(config_path: str) -> Option<HookdService> needs { 
     dirs.push(("/Library/LaunchDaemons", "system"))
     for pair in dirs {
         let (dir, domain) = pair
-        let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir.clone())
+        let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir)
         for entry in entries {
-            if entry.kind is std.sys.FileKind.Dir {
+            if entry.kind is .Dir {
                 continue
             }
             let name: str = entry.name.clone()
             if !name.ends_with(".plist") {
                 continue
             }
-            let fallback_label: str = name[0u64..name.len() - 6u64]
-            let file_path: str = std.path.join(dir.clone(), name.clone())
+            let fallback_label: str = name[0u64..name.len() - 6u64].clone()
+            let file_path: str = std.path.join(dir, name)
             let text_opt: Option<str> = read_text_quiet(file_path)
             let .Some(text) = text_opt else {
                 continue
             }
+            let plist: LaunchdPlist = LaunchdPlist { fallback_label, text }
             for i in 0..paths.len() {
-                match parse_launchd_plist_for_config(domain.clone(), fallback_label.clone(), text.clone(), paths[i].clone()) {
-                    .Some(service) => return Option.Some(service),
+                match parse_launchd_plist_for_config(domain, plist, paths[i]) {
+                    .Some(service) => return .Some(service),
                     .None => {},
                 }
             }
         }
     }
-    Option.None
+    .None
 }
 
 /// Parses `Name<TAB>State<TAB>PathName` lines emitted by the Windows service query.
@@ -299,10 +305,10 @@ pub fn parse_windows_service_list_for_config(output: str, config_path: str) -> O
             continue
         }
         if service_text_mentions_path(path, config_path, true) {
-            return Option.Some(HookdService.WindowsService { name: name.clone() })
+            return .Some(.WindowsService { name: name.clone() })
         }
     }
-    Option.None
+    .None
 }
 
 /// Parses `reg.exe query ... /s /v ImagePath` output for a service whose ImagePath references
@@ -327,17 +333,17 @@ pub fn parse_windows_service_registry_for_config(output: str, config_path: str) 
             }
         } else if current.len() > 0u64 && lower.contains("imagepath")
             && service_text_mentions_path(line, config_path, true) {
-            return Option.Some(HookdService.WindowsService { name: current.clone() })
+            return .Some(.WindowsService { name: current.clone() })
         }
     }
-    Option.None
+    .None
 }
 
 priv fn run_output_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
     try {
-        Option.Some { value: std.sys.Process.run_status(cmd)? }
+        .Some { value: std.sys.Process.run_status(cmd)? }
     } catch {
-        std.sys.IoError { .. } => Option.None,
+        std.sys.IoError { .. } => .None,
     }
 }
 
@@ -349,7 +355,7 @@ pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
 } {
     let paths: Vec<str> = service_config_path_candidates(config_path)
     if paths.len() == 0u64 {
-        return Option.None
+        return .None
     }
     match find_powershell_for_windows() {
         .Some(exe) => {
@@ -362,8 +368,8 @@ pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
             match run_output_opt(cmd) {
                 .Some(out) => {
                     for i in 0..paths.len() {
-                        match parse_windows_service_list_for_config(out.stdout.clone(), paths[i].clone()) {
-                            .Some(service) => return Option.Some(service),
+                        match parse_windows_service_list_for_config(out.stdout, paths[i]) {
+                            .Some(service) => return .Some(service),
                             .None => {},
                         }
                     }
@@ -382,15 +388,15 @@ pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
     match run_output_opt(reg) {
         .Some(out) => {
             for i in 0..paths.len() {
-                match parse_windows_service_registry_for_config(out.stdout.clone(), paths[i].clone()) {
-                    .Some(service) => return Option.Some(service),
+                match parse_windows_service_registry_for_config(out.stdout, paths[i]) {
+                    .Some(service) => return .Some(service),
                     .None => {},
                 }
             }
         },
         .None => {},
     }
-    Option.None
+    .None
 }
 
 /// Detects a host service that runs hookd with `config_path` on the current platform.
@@ -403,7 +409,7 @@ pub fn detect_hookd_service(config_path: str) -> Option<HookdService> needs {
         .Linux => detect_systemd_service(config_path),
         .MacOs => detect_launchd_service(config_path),
         .Windows => detect_windows_service(config_path),
-        .Wasm => Option.None,
+        .Wasm => .None,
     }
 }
 

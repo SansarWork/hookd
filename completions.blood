@@ -3,7 +3,7 @@ namespace hookd
 /// Shells supported by `hookd completions`.
 pub const COMPLETION_SHELLS: [str; 3] = ["bash", "zsh", "fish"]
 
-const BASH_COMPLETION: str = r#"# bash completion for hookd
+pub const BASH_COMPLETION: str = r#"# bash completion for hookd
 _hookd_complete() {
     local cur prev word cmd i opts
     local commands="serve test replay deliveries list check init completions upgrade"
@@ -118,7 +118,7 @@ _hookd_complete() {
 complete -F _hookd_complete hookd
 "#
 
-const ZSH_COMPLETION: str = r#"#compdef hookd
+pub const ZSH_COMPLETION: str = r#"#compdef hookd
 
 _hookd() {
   local line state
@@ -213,7 +213,7 @@ _hookd() {
 compdef _hookd hookd
 "#
 
-const FISH_COMPLETION: str = r#"# fish completion for hookd
+pub const FISH_COMPLETION: str = r#"# fish completion for hookd
 complete -c hookd -f
 
 complete -c hookd -n "__fish_use_subcommand" -a "serve" -d "Listen for provider webhooks and run matching commands"
@@ -271,22 +271,22 @@ pub fn canonical_completion_shell(raw: str) -> Option<str> {
     let name: str = try {
         lower.to_str()?
     } catch {
-        std.Malformed { .. } => return Option.None,
+        std.Malformed { .. } => return .None,
     }
     match name {
-        "bash" => Option.Some("bash"),
-        "zsh" => Option.Some("zsh"),
-        "fish" => Option.Some("fish"),
-        _ => Option.None,
+        "bash" => .Some("bash"),
+        "zsh" => .Some("zsh"),
+        "fish" => .Some("fish"),
+        _ => .None,
     }
 }
 
 /// Completion script for a canonical shell name (`bash`, `zsh` or `fish`).
 pub fn completion_script(shell: str) -> Option<str> {
     match shell {
-        "bash" => Option.Some(BASH_COMPLETION.clone()),
-        "zsh" => Option.Some(ZSH_COMPLETION.clone()),
-        "fish" => Option.Some(FISH_COMPLETION.clone()),
-        _ => Option.None,
+        "bash" => .Some(BASH_COMPLETION.clone()),
+        "zsh" => .Some(ZSH_COMPLETION.clone()),
+        "fish" => .Some(FISH_COMPLETION.clone()),
+        _ => .None,
     }
 }

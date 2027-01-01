@@ -1,16 +1,16 @@
 namespace hookd
 
-const OPTION_CANDIDATES: [str; 18] = [
+pub const OPTION_CANDIDATES: [str; 18] = [
     "--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env",
     "--log-format", "--event", "--action", "--repository", "--payload", "--delivery",
     "--status", "--dry-run", "--force", "--help", "--version",
 ]
 
-const COMMAND_CANDIDATES: [str; 9] = [
+pub const COMMAND_CANDIDATES: [str; 9] = [
     "serve", "test", "replay", "deliveries", "list", "check", "init", "completions", "upgrade",
 ]
 
-const HELP_BODY: str = r#" - run commands when webhook events arrive
+pub const HELP_BODY: str = r#" - run commands when webhook events arrive
 
 USAGE:
   hookd <command> [options]
@@ -36,7 +36,7 @@ GLOBAL OPTIONS:
 Run 'hookd <command> --help' for command-specific help.
 "#
 
-const SERVE_HELP: str = r#" - listen for webhook deliveries and run matching commands
+pub const SERVE_HELP: str = r#" - listen for webhook deliveries and run matching commands
 
 USAGE:
   hookd serve [options]
@@ -58,7 +58,7 @@ Capture is controlled by server.capture.enabled and server.capture.retention.
 Log format is controlled by server.log_format or --log-format.
 "#
 
-const TEST_HELP: str = r#" - simulate an event locally and run matching commands
+pub const TEST_HELP: str = r#" - simulate an event locally and run matching commands
 
 USAGE:
   hookd test [options]
@@ -86,7 +86,7 @@ EXAMPLES:
   hookd test --event issues.opened --payload issue.json --dry-run
 "#
 
-const REPLAY_HELP: str = r#" - replay a captured delivery from the delivery log
+pub const REPLAY_HELP: str = r#" - replay a captured delivery from the delivery log
 
 USAGE:
   hookd replay --delivery ID [options]
@@ -101,7 +101,7 @@ Enable capture with server.capture.enabled: true.
 List captures with 'hookd deliveries'.
 "#
 
-const DELIVERIES_HELP: str = r#" - list captured deliveries from the delivery log
+pub const DELIVERIES_HELP: str = r#" - list captured deliveries from the delivery log
 
 USAGE:
   hookd deliveries [options]
@@ -115,7 +115,7 @@ OPTIONS:
 Enable capture with server.capture.enabled: true.
 "#
 
-const LIST_HELP: str = r#" - list configured commands and their event patterns
+pub const LIST_HELP: str = r#" - list configured commands and their event patterns
 
 USAGE:
   hookd list [options]
@@ -128,7 +128,7 @@ Validates the configuration and host environment before printing server
 settings, the delivery log path, secret source, and configured commands.
 "#
 
-const CHECK_HELP: str = r#" - validate the configuration file
+pub const CHECK_HELP: str = r#" - validate the configuration file
 
 USAGE:
   hookd check [options]
@@ -142,7 +142,7 @@ shells and Quadlet/systemd. Errors include a code such as [HOOKD-CFG005],
 the file:line:column and YAML key path, the problem, and a suggested fix.
 "#
 
-const INIT_HELP: str = r#" - write an annotated example hookd.yaml
+pub const INIT_HELP: str = r#" - write an annotated example hookd.yaml
 
 USAGE:
   hookd init [PATH] [options]
@@ -157,7 +157,7 @@ payload filters, concurrency, capture/replay, and Quadlet deployment.
 Optional entries are included as comments to uncomment and edit.
 "#
 
-const COMPLETIONS_HELP: str = r#" - print a shell completion script
+pub const COMPLETIONS_HELP: str = r#" - print a shell completion script
 
 USAGE:
   hookd completions <shell>
@@ -174,7 +174,7 @@ EXAMPLES:
   hookd completions fish | source
 "#
 
-const UPGRADE_HELP: str = r#" - upgrade hookd in place to the latest GitHub release
+pub const UPGRADE_HELP: str = r#" - upgrade hookd in place to the latest GitHub release
 
 USAGE:
   hookd upgrade
@@ -205,11 +205,11 @@ pub struct Options {
     pub command: str = "",
     pub config: str = "",
     pub host: str = "",
-    pub port: Option<u16> = Option.None,
+    pub port: Option<u16> = .None,
     pub path: str = "",
     pub provider: str = "",
     pub log_format: str = "",
-    pub secret: Option<str> = Option.None,
+    pub secret: Option<str> = .None,
     pub secret_env: str = "",
     pub event: str = "",
     pub action: str = "",
@@ -229,16 +229,12 @@ pub fn say(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(text) ?? ()
 }
 
-pub fn say_error(text: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("hookd: $text")
-}
-
 /// Finds the last occurrence of a named option (repeated options keep the last value).
 pub fn arg_use_by_name(opts: Options, name: str) -> Option<ArgUse> {
-    let found: Option<ArgUse> = Option.None
+    let found: Option<ArgUse> = .None
     for use in opts.arg_uses {
         if use.name == name {
-            found = Option.Some(use.clone())
+            found = .Some(use.clone())
         }
     }
     found
@@ -257,10 +253,10 @@ pub fn first_disallowed_arg(opts: Options, allowed: [str]) -> Option<ArgUse> {
             }
         }
         if !ok {
-            return Option.Some(use.clone())
+            return .Some(use.clone())
         }
     }
-    Option.None
+    .None
 }
 
 /// All positional argument occurrences in command-line order.
@@ -358,7 +354,7 @@ priv fn option_value(args: Vec<str>, i: u64, flag: str, inline: Option<str>) -> 
                 fail cli_error_at(
                     i + 1u64, 
                     flag, 
-                    issue(ErrorCode.CliMissingValue, "option '$flag' requires a value", "pass a value after '$flag', e.g. '$flag VALUE', or use '$flag=VALUE'"))
+                    issue(.CliMissingValue, "option '$flag' requires a value", "pass a value after '$flag', e.g. '$flag VALUE', or use '$flag=VALUE'"))
             }
             (args[i + 1u64].clone(), 2u64, i + 2u64)
         },
@@ -383,7 +379,7 @@ priv fn non_empty_value(
         fail cli_error_at(
             position, 
             label, 
-            issue(ErrorCode.CliEmptyValue, "option '$flag' requires a non-empty $kind", "pass a non-empty $kind for '$flag'"))
+            issue(.CliEmptyValue, "option '$flag' requires a non-empty $kind", "pass a non-empty $kind for '$flag'"))
     }
     trimmed
 }
@@ -395,13 +391,13 @@ priv fn parse_port(value: str, position: u64, label: str) -> u16 fails { ConfigE
         std.num.parse_u64(text)?
     } catch {
         std.Malformed { .. } => fail cli_error_at(
-            position,  label,  issue(ErrorCode.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint)),
+            position,  label,  issue(.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint)),
         std.Overflow { .. } => fail cli_error_at(
-            position,  label,  issue(ErrorCode.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint)),
+            position,  label,  issue(.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint)),
     }
     if n < 1u64 || n > 65535u64 {
         fail cli_error_at(
-            position,  label,  issue(ErrorCode.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint))
+            position,  label,  issue(.CliInvalidValue, "invalid --port value '$value': expected an integer 1..65535", hint))
     }
     n.to_u16()
 }
@@ -414,7 +410,7 @@ priv fn validate_event_option(value: str, position: u64, label: str) -> str fail
         fail cli_error_at(
             position, 
             label, 
-            issue(ErrorCode.CliInvalidValue, "invalid --event '$value': use EVENT or EVENT.ACTION, e.g. issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened (wildcards are not allowed here)"))
+            issue(.CliInvalidValue, "invalid --event '$value': use EVENT or EVENT.ACTION, e.g. issues or issues.opened", "pass a concrete event name such as push, issues or issues.opened (wildcards are not allowed here)"))
     }
     value.clone()
 }
@@ -425,7 +421,7 @@ priv fn validate_action_option(value: str, position: u64, label: str) -> str fai
         fail cli_error_at(
             position, 
             label, 
-            issue(ErrorCode.CliInvalidValue, "invalid --action '$value': use lowercase letters, digits and '_'", "pass an event action such as opened or published"))
+            issue(.CliInvalidValue, "invalid --action '$value': use lowercase letters, digits and '_'", "pass an event action such as opened or published"))
     }
     value.clone()
 }
@@ -435,7 +431,7 @@ priv fn validate_repository_option(value: str, position: u64, label: str) -> str
         fail cli_error_at(
             position, 
             label, 
-            issue(ErrorCode.CliInvalidValue, "invalid --repository '$value': use a fully qualified name like octocat/hello-world", "pass a repository name with at least two '/'-separated parts, optionally prefixed with [provider]:, for example octocat/hello-world (wildcards are not allowed here)"))
+            issue(.CliInvalidValue, "invalid --repository '$value': use a fully qualified name like octocat/hello-world", "pass a repository name with at least two '/'-separated parts, optionally prefixed with [provider]:, for example octocat/hello-world (wildcards are not allowed here)"))
     }
     value.clone()
 }
@@ -488,7 +484,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     true
                 } catch {
                     ConfigError { message, code, hint, .. } => {
-                        fail cli_error_at(value_pos,  label, issue(ErrorCode.CliInvalidValue, message, hint))
+                        fail cli_error_at(value_pos,  label, issue(.CliInvalidValue, message, hint))
                     },
                 }
                 let _ = parsed_ok
@@ -500,7 +496,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
                 let label: str = arg_label_at(args, value_pos, flag)
                 let parsed: u16 = parse_port(value, value_pos, label)?
-                opts.port = Option.Some(parsed)
+                opts.port = .Some(parsed)
                 opts.arg_uses.push(ArgUse { name: "--port", value: "$parsed", position })
                 used
             },
@@ -512,7 +508,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     fail cli_error_at(
                         value_pos, 
                         label, 
-                        issue(ErrorCode.CliInvalidValue, "invalid --path '$clean': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
+                        issue(.CliInvalidValue, "invalid --path '$clean': must start with '/' and contain no spaces, '?', '#', '{', '}' or '*'", "use a path starting with '/', for example / or /hooks"))
                 }
                 opts.path = clean.clone()
                 opts.arg_uses.push(ArgUse { name: "--path", value: clean, position })
@@ -527,7 +523,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     .None => fail cli_error_at(
                         value_pos,
                         label,
-                        issue(ErrorCode.CliInvalidValue, "invalid --provider '${clean}': expected auto, github, gitea, gitlab, bitbucket or generic", "use one of: auto, github, gitea, gitlab, bitbucket, generic")),
+                        issue(.CliInvalidValue, "invalid --provider '${clean}': expected auto, github, gitea, gitlab, bitbucket or generic", "use one of: auto, github, gitea, gitlab, bitbucket, generic")),
                 }
                 opts.provider = canonical.clone()
                 opts.arg_uses.push(ArgUse { name: "--provider", value: canonical, position })
@@ -542,7 +538,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     .None => fail cli_error_at(
                         value_pos,
                         label,
-                        issue(ErrorCode.CliInvalidValue, "invalid --log-format '${clean}': expected text or json", "use --log-format text (default) or --log-format json for structured logs")),
+                        issue(.CliInvalidValue, "invalid --log-format '${clean}': expected text or json", "use --log-format text (default) or --log-format json for structured logs")),
                 }
                 opts.log_format = canonical.clone()
                 opts.arg_uses.push(ArgUse { name: "--log-format", value: canonical, position })
@@ -550,7 +546,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
             },
             "-s" | "--secret" => {
                 let (value, used, value_pos) = option_value(args, i, flag, inline)?
-                opts.secret = Option.Some(value.clone())
+                opts.secret = .Some(value.clone())
                 opts.arg_uses.push(ArgUse { name: "--secret", value, position })
                 used
             },
@@ -612,7 +608,7 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     .None => fail cli_error_at(
                         value_pos,
                         label,
-                        issue(ErrorCode.CliInvalidValue, "invalid --status '${clean}': expected all, pending, running, success, failed, skipped or duplicate", "use --status failed (or all) to filter captured deliveries")),
+                        issue(.CliInvalidValue, "invalid --status '${clean}': expected all, pending, running, success, failed, skipped or duplicate", "use --status failed (or all) to filter captured deliveries")),
                 }
                 opts.status = canonical.clone()
                 opts.arg_uses.push(ArgUse { name: "--status", value: canonical, position })
@@ -628,14 +624,14 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                     } else {
                         "run 'hookd --help' for usage; short options are -c, -H, -P, -w, -o, -s, -S, -e, -a, -r, -p, -d, -t, -n, -f, -h and -v"
                     }
-                    fail cli_error_at(position,  arg, issue(ErrorCode.CliUnknownOption, "unknown option '$arg' (try 'hookd --help')", hint))
+                    fail cli_error_at(position,  arg, issue(.CliUnknownOption, "unknown option '$arg' (try 'hookd --help')", hint))
                 }
                 let positional: str = arg.trim()
                 if positional.len() == 0u64 {
                     fail cli_error_at(
                         position, 
                         arg, 
-                        issue(ErrorCode.CliUnknownCommand, "unexpected empty argument", "pass a subcommand or option; run 'hookd --help' for usage"))
+                        issue(.CliUnknownCommand, "unexpected empty argument", "pass a subcommand or option; run 'hookd --help' for usage"))
                 }
                 if opts.command.len() == 0u64 {
                     opts.command = positional.clone()
@@ -688,11 +684,11 @@ pub fn run_cli(args: Vec<str>, default_user_mode: bool) -> u8 needs { std.sys.Ho
             let err: ConfigError = match arg_use_by_name(opts, "command") {
                 .Some(use) => cli_error_from_use(
                     use, 
-                    issue(ErrorCode.CliUnknownCommand, "unknown command '$other' (try 'hookd --help')", unknown_command_hint(other))),
+                    issue(.CliUnknownCommand, "unknown command '$other' (try 'hookd --help')", unknown_command_hint(other))),
                 .None => cli_error_at(
                     0u64, 
                     other, 
-                    issue(ErrorCode.CliUnknownCommand, "unknown command '$other' (try 'hookd --help')", unknown_command_hint(other))),
+                    issue(.CliUnknownCommand, "unknown command '$other' (try 'hookd --help')", unknown_command_hint(other))),
             }
             say_diagnostic(err)
             2u8

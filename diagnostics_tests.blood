@@ -3,7 +3,7 @@ namespace hookd
 priv fn config_diagnostic(text: str) -> ConfigError {
     try {
         let _cfg = parse_config(text)?
-        ConfigError { message: "no error", code: ErrorCode.CfgGeneric, hint: "" }
+        ConfigError { message: "no error", code: .CfgGeneric, hint: "" }
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx }
@@ -14,7 +14,7 @@ priv fn config_diagnostic(text: str) -> ConfigError {
 priv fn cli_diagnostic(args: Vec<str>) -> ConfigError {
     try {
         let _opts = parse_args(args)?
-        ConfigError { message: "no error", code: ErrorCode.CfgGeneric, hint: "" }
+        ConfigError { message: "no error", code: .CfgGeneric, hint: "" }
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {
             ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx }
@@ -30,7 +30,7 @@ octocat/demo:
     event: push
     sh: echo hi
 "#)
-    assert unknown.code == ErrorCode.CfgUnknownKey
+    assert unknown.code == .CfgUnknownKey
     assert unknown.line == 2u64
     assert unknown.col == 3u64
     assert unknown.trace == "server.prot"
@@ -45,7 +45,7 @@ octocat/demo:
     events: [push, Bad.Event]
     sh: echo hi
 "#)
-    assert pattern.code == ErrorCode.CfgInvalidValue
+    assert pattern.code == .CfgInvalidValue
     assert pattern.line == 5u64
     assert pattern.col == 20u64
     assert pattern.trace == "octocat/demo[0].events[1]"
@@ -62,7 +62,7 @@ octocat/demo:
     event: issues
     sh: echo two
 "#)
-    assert duplicate.code == ErrorCode.CfgDuplicate
+    assert duplicate.code == .CfgDuplicate
     assert duplicate.line == 7u64
     assert duplicate.trace == "octocat/demo[1]"
     assert duplicate.hint.contains("rename or remove")
@@ -73,7 +73,7 @@ octocat/demo:
   - name: deploy
     event: push
 "#)
-    assert missing.code == ErrorCode.CfgMissingField
+    assert missing.code == .CfgMissingField
     assert missing.line == 4u64
     assert missing.message.contains("must define one of 'sh', 'cmd', 'ps' or 'quadlet'")
     assert missing.hint.contains("sh:")
@@ -83,7 +83,7 @@ octocat/demo:
     event: push
     sh: echo hi
 "#)
-    assert old_key.code == ErrorCode.CfgUnsupportedSyntax
+    assert old_key.code == .CfgUnsupportedSyntax
     assert old_key.line == 1u64
     assert old_key.trace == "commands"
     assert old_key.hint.contains("repository key")
@@ -95,7 +95,7 @@ not-a-repository:
     event: push
     sh: echo hi
 "#)
-    assert bad_repo.code == ErrorCode.CfgUnknownKey
+    assert bad_repo.code == .CfgUnknownKey
     assert bad_repo.line == 3u64
     assert bad_repo.hint.contains("fully qualified repository name")
 
@@ -114,7 +114,7 @@ octocat/demo:
         [Container]
         Image=example/app:latest
 "#)
-    assert quadlet_after_block.code == ErrorCode.CfgMissingField
+    assert quadlet_after_block.code == .CfgMissingField
     assert quadlet_after_block.line == 12u64
     assert quadlet_after_block.trace == "octocat/demo[1].quadlet"
     assert quadlet_after_block.hint.contains("name:")
@@ -144,7 +144,7 @@ octocat/demo:
       pod: |
         [Pod]
 "#)
-    assert run_quad.code == ErrorCode.CfgConflict
+    assert run_quad.code == .CfgConflict
     assert run_quad.line == 6u64
     assert run_quad.trace == "octocat/demo[0].sh"
     assert run_quad.hint.contains("keep either a shell script")
@@ -158,7 +158,7 @@ octocat/demo:
     sh: echo hi
     file: ./demo.container
 "#)
-    assert run_quadlet_option.code == ErrorCode.CfgConflict
+    assert run_quadlet_option.code == .CfgConflict
     assert run_quadlet_option.line == 7u64
     assert run_quadlet_option.trace == "octocat/demo[0].file"
     assert run_quadlet_option.hint.contains("remove 'sh:'")
@@ -173,7 +173,7 @@ octocat/demo:
       container: |
         [Container]
 "#)
-    assert file_and_type.code == ErrorCode.CfgConflict
+    assert file_and_type.code == .CfgConflict
     assert file_and_type.line == 8u64
     assert file_and_type.trace == "octocat/demo[0].quadlet.container"
     assert file_and_type.hint.contains("not both")
@@ -189,7 +189,7 @@ octocat/demo:
       pod: |
         [Pod]
 "#)
-    assert two_types.code == ErrorCode.CfgConflict
+    assert two_types.code == .CfgConflict
     assert two_types.line == 9u64
     assert two_types.trace == "octocat/demo[0].quadlet.pod"
     assert two_types.hint.contains("only one type key")
@@ -197,66 +197,66 @@ octocat/demo:
 
 test "yaml syntax diagnostics carry code, line, column and hint" {
     let syntax = config_diagnostic("server:\n  port: [unclosed\n")
-    assert syntax.code == ErrorCode.YamlSyntax
+    assert syntax.code == .YamlSyntax
     assert syntax.line >= 2u64
     assert syntax.col > 0u64
     assert syntax.message.contains("YAML error")
     assert syntax.hint.contains("brackets")
 
     let duplicate = config_diagnostic("server:\n  port: 1\n  port: 2\noctocat/demo:\n  - sh: x\n    event: push\n")
-    assert duplicate.code == ErrorCode.YamlDuplicateKey
+    assert duplicate.code == .YamlDuplicateKey
     assert duplicate.message.contains("YAML error")
     assert duplicate.hint.contains("duplicate key")
 }
 
 test "cli diagnostics carry code, argument position and suggestion" {
     let missing_value = cli_diagnostic(["serve", "--port"])
-    assert missing_value.code == ErrorCode.CliMissingValue
+    assert missing_value.code == .CliMissingValue
     assert missing_value.arg_index == 2u64
     assert missing_value.trace == "argument 2 ('--port')"
     assert missing_value.message.contains("requires a value")
     assert missing_value.hint.contains("--port")
 
     let bad_port = cli_diagnostic(["serve", "--port", "abc"])
-    assert bad_port.code == ErrorCode.CliInvalidValue
+    assert bad_port.code == .CliInvalidValue
     assert bad_port.arg_index == 3u64
     assert bad_port.trace == "argument 3 ('abc')"
     assert bad_port.hint.contains("1 to 65535")
 
     let empty_value = cli_diagnostic(["--config", ""])
-    assert empty_value.code == ErrorCode.CliEmptyValue
+    assert empty_value.code == .CliEmptyValue
     assert empty_value.arg_index == 2u64
     assert empty_value.message.contains("non-empty path")
     assert empty_value.hint.contains("--config")
 
     let unknown_option = cli_diagnostic(["serve", "--prot", "8787"])
-    assert unknown_option.code == ErrorCode.CliUnknownOption
+    assert unknown_option.code == .CliUnknownOption
     assert unknown_option.arg_index == 2u64
     assert unknown_option.trace == "argument 2 ('--prot')"
     assert unknown_option.hint.contains("did you mean '--port'?")
 
     let bad_event = cli_diagnostic(["test", "--event", "Issues.Opened"])
-    assert bad_event.code == ErrorCode.CliInvalidValue
+    assert bad_event.code == .CliInvalidValue
     assert bad_event.arg_index == 3u64
     assert bad_event.hint.contains("concrete event name")
 
     let bad_action = cli_diagnostic(["test", "--event", "push", "--action", "Bad.Action"])
-    assert bad_action.code == ErrorCode.CliInvalidValue
+    assert bad_action.code == .CliInvalidValue
     assert bad_action.arg_index == 5u64
     assert bad_action.hint.contains("event action")
 
     let bad_repo = cli_diagnostic(["test", "--event", "push", "--repository", "demo"])
-    assert bad_repo.code == ErrorCode.CliInvalidValue
+    assert bad_repo.code == .CliInvalidValue
     assert bad_repo.arg_index == 5u64
     assert bad_repo.hint.contains("octocat/hello-world")
 
     let bad_host = cli_diagnostic(["serve", "--host", "999.0.0.1"])
-    assert bad_host.code == ErrorCode.CliInvalidValue
+    assert bad_host.code == .CliInvalidValue
     assert bad_host.arg_index == 3u64
     assert bad_host.hint.contains("IPv4")
 
     let bad_path = cli_diagnostic(["serve", "--path", "webhook"])
-    assert bad_path.code == ErrorCode.CliInvalidValue
+    assert bad_path.code == .CliInvalidValue
     assert bad_path.arg_index == 3u64
     assert bad_path.hint.contains("starting with '/'")
 
@@ -276,7 +276,7 @@ test "error code enum exposes stable labels" {
 
 test "suggest_from finds close typos and rejects unrelated input" {
     assert edit_distance("prot", "port") == 2u64
-    assert suggest_from("prot", ["host", "port", "path"]) == Option.Some("port")
-    assert suggest_from("--rep", ["--port", "--repository"]) == Option.Some("--repository")
+    assert suggest_from("prot", ["host", "port", "path"]) == .Some("port")
+    assert suggest_from("--rep", ["--port", "--repository"]) == .Some("--repository")
     assert suggest_from("completely-different", ["host", "port"]) is .None
 }

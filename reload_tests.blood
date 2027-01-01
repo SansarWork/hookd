@@ -214,7 +214,7 @@ octocat/demo:
         let initial: Config = load_serve_config_at(path, opts, true)?
         provide { std.sys.Signals.Test } {
             provide { std.sys.Stdio.Capture, ActiveConfig.Live(move initial) } {
-                let sig = std.sys.Signals.open([std.sys.Signal.Hup])?
+                let sig = std.sys.Signals.open([.Hup])?
                 defer { std.sys.Signals.close(move sig) ?? () }
                 std.sys.write_text(path, r#"
 server:
@@ -225,8 +225,8 @@ octocat/demo:
     event: push
     sh: "true"
 "#)?
-                provide { Signals.ReloadWatch(Option.Some(settings)) } {
-                    std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+                provide { Signals.ReloadWatch(.Some(settings)) } {
+                    std.sys.Signals.Test.inject(.Hup)
                     let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(sig)?
                     assert got is .Some(.Hup)
                     let cfg: Config = ActiveConfig.current()
@@ -247,16 +247,16 @@ test "reloadable hook app routes and authenticates from the active config" {
     } {
         provide { HookApp.Reloadable } {
             let payload: str = r#"{"repository":{"full_name":"octocat/demo"}}"#
-            let first = http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-old", payload)
+            let first = http.call(.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-old", payload)
             assert first.status == 401u16
             ActiveConfig.replace(reload_next_config()?)
-            assert http.call(http.Method.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-old-2", payload).status == 404u16
-            let unauth = http.call(http.Method.Post, "/hooks", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-new", payload)
+            assert http.call(.Post, "/", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-old-2", payload).status == 404u16
+            let unauth = http.call(.Post, "/hooks", "X-GitHub-Event: push\r\nX-GitHub-Delivery: d-new", payload)
             assert unauth.status == 401u16
-            assert http.call(http.Method.Get, "/metrics").status == 200u16
-            assert http.call(http.Method.Get, "/live").status == 200u16
-            assert http.call(http.Method.Get, "/ready").status == 200u16
-            assert http.call(http.Method.Get, "/healthz").status == 404u16
+            assert http.call(.Get, "/metrics").status == 200u16
+            assert http.call(.Get, "/live").status == 200u16
+            assert http.call(.Get, "/ready").status == 200u16
+            assert http.call(.Get, "/healthz").status == 404u16
         }
     }
 }

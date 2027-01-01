@@ -55,8 +55,8 @@ test "quadlet user manager choice and systemctl arguments" {
     assert quadlet_use_user_manager(auto, true)
     assert !quadlet_use_user_manager(auto, false)
 
-    let forced_user = QuadletConfig { name: "demo", user: Option.Some(true) }
-    let forced_system = QuadletConfig { name: "demo", user: Option.Some(false) }
+    let forced_user = QuadletConfig { name: "demo", user: .Some(true) }
+    let forced_system = QuadletConfig { name: "demo", user: .Some(false) }
     assert quadlet_use_user_manager(forced_user, false)
     assert !quadlet_use_user_manager(forced_system, true)
 
@@ -144,7 +144,7 @@ octocat/demo:
             assert q.source == ""
             assert q.content == "[Container]\nImage=ghcr.io/example/app:latest\n"
             assert q.action == "restart"
-            assert q.user == Option.Some(true)
+            assert q.user == .Some(true)
         },
         .None => assert false,
     }
@@ -157,7 +157,7 @@ octocat/demo:
             assert q.content == ""
             assert q.service == "api-pod"
             assert q.dir == "/tmp/quadlets"
-            assert q.user == Option.Some(false)
+            assert q.user == .Some(false)
             assert q.action == "start"
         },
         .None => assert false,
@@ -225,12 +225,12 @@ test "execute_quadlet writes the unit file and reports success" {
         let cmd = CommandConfig {
             name: "deploy"
             events: [EventRule.new("push")]
-            quadlet: Option.Some(QuadletConfig {
+            quadlet: .Some(QuadletConfig {
                 name: "demo"
                 kind: "container"
                 content: "[Container]\nImage=example/app:latest\n"
                 dir: "/quadlets"
-                user: Option.Some(true)
+                user: .Some(true)
                 action: "restart"
             })
         }
@@ -252,12 +252,12 @@ test "execute_quadlet copies source files and reports missing sources" {
         let ok_cmd = CommandConfig {
             name: "deploy-pod"
             events: [EventRule.new("push")]
-            quadlet: Option.Some(QuadletConfig {
+            quadlet: .Some(QuadletConfig {
                 name: "api"
                 kind: "pod"
                 source: "/src/api.pod"
                 dir: "/quadlets"
-                user: Option.Some(false)
+                user: .Some(false)
             })
         }
         let ok_result: CommandResult = execute_quadlet(ServerConfig {}, ok_cmd, true)
@@ -268,11 +268,11 @@ test "execute_quadlet copies source files and reports missing sources" {
         let missing_cmd = CommandConfig {
             name: "missing"
             events: [EventRule.new("push")]
-            quadlet: Option.Some(QuadletConfig {
+            quadlet: .Some(QuadletConfig {
                 name: "missing"
                 source: "/src/missing.container"
                 dir: "/quadlets"
-                user: Option.Some(false)
+                user: .Some(false)
             })
         }
         let missing: CommandResult = execute_quadlet(ServerConfig {}, missing_cmd, true)
