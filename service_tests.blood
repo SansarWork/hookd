@@ -1,54 +1,39 @@
 namespace hookd
 
-test "systemd service parser matches config path in ExecStart and ignores noise" {
-    let unit: str = r#"# ExecStart=/usr/bin/hookd serve --config /etc/hookd/hookd.yaml
+test "executable service parsers match the service binary and ignore config paths" {
+    let unit: str = r#"# ExecStart=/opt/other/hookd serve
 [Unit]
-Description=hookd for /etc/hookd/hookd.yaml.backup
+Description=hookd for /opt/hookd/bin/hookd
 [Service]
-ExecStart=/usr/local/bin/hookd serve --config /etc/hookd/hookd.yaml
+ExecStart=/opt/hookd/bin/hookd serve --config /etc/hookd/hookd.yaml
 "#
-    let found: Option<HookdService> = parse_systemd_service_for_config(
+    assert parse_systemd_service_for_executable(
+        "hookd.service",
+        false,
+        unit,
+        "/opt/hookd/bin/hookd",
+    ) == .Some(.Systemd { unit: "hookd.service", user: false })
+    assert parse_systemd_service_for_executable(
         "hookd.service",
         false,
         unit,
         "/etc/hookd/hookd.yaml",
-    )
-    assert found == .Some(.Systemd { unit: "hookd.service", user: false })
+    ) is .None
+    let prefixed: str = "[Service]\nExecStart=-/opt/hookd/bin/hookd serve\n"
+    assert parse_systemd_service_for_executable(
+        "hookd.service",
+        true,
+        prefixed,
+        "/opt/hookd/bin/hookd",
+    ) == .Some(.Systemd { unit: "hookd.service", user: true })
 
-    let continuation: str = r#"[Service]
-ExecStart=/usr/local/bin/hookd serve \
---config /srv/hookd/hookd.yaml
-"#
-    assert parse_systemd_service_for_config("hooks.service", true, continuation, "/srv/hookd/hookd.yaml")
-        == .Some(.Systemd { unit: "hooks.service", user: true })
-
-    assert parse_systemd_service_for_config("hookd.service", false, unit, "/other/hookd.yaml") is .None
-}
-
-test "systemd detection scans user units for the target config path" {
-    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
-        std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
-        std.sys.write_text(
-            "/home/ada/.config/systemd/user/hookd.service",
-            "[Service]\nExecStart=/usr/local/bin/hookd serve --config /srv/hookd/hookd.yaml\n",
-        )?
-        let found: Option<HookdService> = detect_systemd_service("/srv/hookd/hookd.yaml")
-        assert found == .Some(.Systemd { unit: "hookd.service", user: true })
-        assert detect_systemd_service("/srv/other.yaml") is .None
-    }
-}
-
-test "launchd plist parser and detection find the label and domain" {
-    let plist: str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
+    let plist_text: str = r#"<plist version="1.0">
 <dict>
     <key>Label</key>
     <string>com.example.hookd</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/hookd</string>
+        <string>/opt/hookd/bin/hookd</string>
         <string>serve</string>
         <string>--config</string>
         <string>/etc/hookd/hookd.yaml</string>
@@ -56,57 +41,81 @@ test "launchd plist parser and detection find the label and domain" {
 </dict>
 </plist>
 "#
-    let parsed: LaunchdPlist = LaunchdPlist { fallback_label: "hookd", text: plist }
-    assert parse_launchd_plist_for_config("gui", parsed, "/etc/hookd/hookd.yaml")
+    let plist: LaunchdPlist = LaunchdPlist { fallback_label: "hookd", text: plist_text }
+    assert parse_launchd_plist_for_executable("gui", plist, "/opt/hookd/bin/hookd")
         == .Some(.Launchd { label: "com.example.hookd", domain: "gui" })
-    assert parse_launchd_plist_for_config("gui", parsed, "/etc/other.yaml") is .None
+    assert parse_launchd_plist_for_executable("gui", plist, "/etc/hookd/hookd.yaml") is .None
 
-    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/Users/ada")]) ?? std.sys.EnvMap.empty()
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
-        std.sys.Fs.make_dir_all("/Users/ada/Library/LaunchAgents")?
-        std.sys.write_text("/Users/ada/Library/LaunchAgents/com.example.hookd.plist", parsed.text)?
-        assert detect_launchd_service("/etc/hookd/hookd.yaml")
-            == .Some(.Launchd { label: "com.example.hookd", domain: "gui" })
-    }
-}
-
-test "Windows service parsers match running service paths case-insensitively" {
-    let listing: str = "Spooler\tStopped\tC:\\Windows\\System32\\spoolsv.exe\n"
-    listing.push("hookd\tRunning\t\"C:\\hookd\\hookd.exe\" serve --config \"C:/ProgramData/hookd/HOOKD.YAML\"\n")
-    assert parse_windows_service_list_for_config(listing, r#"C:\ProgramData\hookd\hookd.yaml"#)
+    let listing: str = "hookd\tRunning\t\"C:\\hookd\\hookd.exe\" serve --config \"C:\\ProgramData\\hookd\\hookd.yaml\"\n"
+    assert parse_windows_service_list_for_executable(listing, r#"C:\hookd\hookd.exe"#)
         == .Some(.WindowsService { name: "hookd" })
-    assert parse_windows_service_list_for_config(listing, r#"C:\ProgramData\hookd\other.yaml"#) is .None
-
-    let stopped: str = "hookd\tStopped\t\"C:\\hookd\\hookd.exe\" serve --config \"C:\\ProgramData\\hookd\\hookd.yaml\"\n"
-    assert parse_windows_service_list_for_config(stopped, r#"C:\ProgramData\hookd\hookd.yaml"#) is .None
+    assert parse_windows_service_list_for_executable(listing, r#"C:\ProgramData\hookd\hookd.yaml"#) is .None
 
     let registry: str = r#"
 HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\hookd
     ImagePath    REG_EXPAND_SZ    "C:\hookd\hookd.exe" serve --config "C:\ProgramData\hookd\hookd.yaml"
-
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Other
-    ImagePath    REG_EXPAND_SZ    C:\Other\other.exe
 "#
-    assert parse_windows_service_registry_for_config(registry, r#"C:\ProgramData\hookd\hookd.yaml"#)
+    assert parse_windows_service_registry_for_executable(registry, r#"C:\hookd\hookd.exe"#)
         == .Some(.WindowsService { name: "hookd" })
-    assert parse_windows_service_registry_for_config(registry, r#"C:\ProgramData\hookd\other.yaml"#) is .None
+    assert parse_windows_service_registry_for_executable(registry, r#"C:\ProgramData\hookd\hookd.yaml"#) is .None
 }
 
-test "self-upgrade scripts restart detected services after a successful upgrade" {
-    assert self_upgrade_script_for(.None, .Sh) == "hookd upgrade"
+test "service detection finds the service whose definition runs the upgraded executable" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
+        std.sys.write_text(
+            "/home/ada/.config/systemd/user/hookd.service",
+            "[Service]\nExecStart=/home/ada/bin/hookd serve --config /home/ada/hookd.yaml\n",
+        )?
+        assert detect_hookd_service_for_executable("/home/ada/bin/hookd")
+            == .Some(.Systemd { unit: "hookd.service", user: true })
+        assert detect_hookd_service_for_executable("/usr/local/bin/other") is .None
+    }
+}
 
-    let user_unit: str = self_upgrade_script_for(
-        .Some(.Systemd { unit: "hookd.service", user: true }),
+test "macOS service detection finds launchd plists that run the upgraded executable" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/Users/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/Users/ada/Library/LaunchAgents")?
+        let plist: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.hookd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/ada/bin/hookd</string>
+        <string>serve</string>
+        <string>--config</string>
+        <string>/Users/ada/hookd.yaml</string>
+    </array>
+</dict>
+</plist>
+"#
+        std.sys.write_text(
+            "/Users/ada/Library/LaunchAgents/com.example.hookd.plist",
+            plist,
+        )?
+        assert detect_launchd_service_for_executable("/Users/ada/bin/hookd")
+            == .Some(.Launchd { label: "com.example.hookd", domain: "gui" })
+        assert detect_launchd_service_for_executable("/Users/ada/other") is .None
+    }
+}
+
+test "service restart commands preserve the detected service context and elevation" {
+    let user_unit: str = service_restart_command(
+        .Systemd { unit: "hookd.service", user: true },
         .Sh,
     )
-    assert user_unit == "hookd upgrade && systemctl --user restart hookd.service"
+    assert user_unit == "systemctl --user restart hookd.service"
     assert !user_unit.contains("sudo")
 
-    let system_unit: str = self_upgrade_script_for(
-        .Some(.Systemd { unit: "hookd.service", user: false }),
+    let system_unit: str = service_restart_command(
+        .Systemd { unit: "hookd.service", user: false },
         .Sh,
     )
-    assert system_unit.starts_with("hookd upgrade && if [ \"$$(id -u)\" -eq 0 ]")
+    assert system_unit.starts_with("if [ \"$$(id -u)\" -eq 0 ]")
     assert system_unit.contains("sudo -n true")
     assert system_unit.contains("sudo -n systemctl restart hookd.service")
     assert system_unit.contains("systemctl restart hookd.service 2>/dev/null")
@@ -115,31 +124,30 @@ test "self-upgrade scripts restart detected services after a successful upgrade"
     assert system_unit.contains("doas systemctl restart hookd.service")
     assert system_unit.contains("pkexec systemctl restart hookd.service")
 
-    let system_daemon: str = self_upgrade_script_for(
-        .Some(.Launchd { label: "com.example.hookd", domain: "system" }),
+    let system_daemon: str = service_restart_command(
+        .Launchd { label: "com.example.hookd", domain: "system" },
         .Sh,
     )
     assert system_daemon.contains("launchctl kickstart -k system/com.example.hookd")
     assert system_daemon.contains("sudo -n true")
     assert system_daemon.contains("echo \"hookd: restarting system launchd daemon com.example.hookd after upgrade requires administrator privileges\" >&2")
     assert system_daemon.contains("osascript -e")
-    assert self_upgrade_script_for(
-        .Some(.Launchd { label: "com.example.hookd", domain: "gui" }),
+    assert service_restart_command(
+        .Launchd { label: "com.example.hookd", domain: "gui" },
         .Sh,
-    ) == "hookd upgrade && launchctl kickstart -k gui/$(id -u)/com.example.hookd"
+    ) == "launchctl kickstart -k gui/$(id -u)/com.example.hookd"
 
-    let ps_script: str = self_upgrade_script_for(
-        .Some(.WindowsService { name: "hookd" }),
+    let ps_script: str = service_restart_command(
+        .WindowsService { name: "hookd" },
         .Ps,
     )
-    assert ps_script.contains("if ($$LASTEXITCODE -eq 0)")
     assert ps_script.contains("Restart-Service -Name \"hookd\" -ErrorAction Stop")
     assert ps_script.contains("[Console]::Error.WriteLine(\"hookd: restarting Windows service 'hookd' after upgrade requires administrator privileges\")")
     assert ps_script.contains("Start-Process powershell -Verb RunAs")
     assert ps_script.contains("RunAs") && ps_script.contains("exit $$r.ExitCode")
 
-    let cmd_script: str = self_upgrade_script_for(
-        .Some(.WindowsService { name: "hookd" }),
+    let cmd_script: str = service_restart_command(
+        .WindowsService { name: "hookd" },
         .Cmd,
     )
     assert cmd_script.contains("net stop \"hookd\" && net start \"hookd\"")
@@ -147,42 +155,37 @@ test "self-upgrade scripts restart detected services after a successful upgrade"
     assert cmd_script.contains("Start-Process powershell -Verb RunAs")
 }
 
-test "init example embeds service restart scripts with valid YAML quoting" {
+test "init example uses a plain upgrade command with valid YAML for each shell" {
     let sh_cfg: str = init_example_config_for_service(
         .Sh,
         .Some(.Systemd { unit: "hookd.service", user: true }),
     )
-    assert sh_cfg.contains("    sh: 'hookd upgrade && systemctl --user restart hookd.service'")
+    assert sh_cfg == EXAMPLE_CONFIG
+    assert sh_cfg.contains("    sh: hookd upgrade")
+    assert !sh_cfg.contains("hookd upgrade &&")
     let sh_parsed: Config = parse_config(sh_cfg)?
-    assert sh_parsed.repositories[0].commands[0].script
-        == "hookd upgrade && systemctl --user restart hookd.service"
+    assert sh_parsed.repositories[0].commands[0].script == "hookd upgrade"
 
-    let ps_expected: str = self_upgrade_script_for(
-        .Some(.WindowsService { name: "hookd" }),
-        .Ps,
-    )
     let ps_cfg: str = init_example_config_for_service(
         .Ps,
         .Some(.WindowsService { name: "hookd" }),
     )
-    assert ps_cfg.contains("Start-Process powershell -Verb RunAs")
+    assert ps_cfg.contains("    ps: hookd upgrade")
+    assert !ps_cfg.contains("Restart-Service")
     let ps_parsed: Config = parse_config(ps_cfg)?
-    assert ps_parsed.repositories[0].commands[0].script == ps_expected
+    assert ps_parsed.repositories[0].commands[0].script == "hookd upgrade"
 
-    let cmd_expected: str = self_upgrade_script_for(
-        .Some(.WindowsService { name: "hookd" }),
-        .Cmd,
-    )
     let cmd_cfg: str = init_example_config_for_service(
         .Cmd,
         .Some(.WindowsService { name: "hookd" }),
     )
-    assert cmd_cfg.contains("Start-Process powershell -Verb RunAs")
+    assert cmd_cfg.contains("    cmd: hookd upgrade")
+    assert !cmd_cfg.contains("Start-Process")
     let cmd_parsed: Config = parse_config(cmd_cfg)?
-    assert cmd_parsed.repositories[0].commands[0].script == cmd_expected
+    assert cmd_parsed.repositories[0].commands[0].script == "hookd upgrade"
 }
 
-test "init example for host includes a detected Linux service restart" {
+test "init example for host leaves service restart to hookd upgrade" {
     let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
     provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
@@ -192,9 +195,11 @@ test "init example for host includes a detected Linux service restart" {
         )?
         let cfg: str = init_example_config_for_host_at("/home/ada/hookd.yaml")
         if std.os.target() is .Linux {
-            assert cfg.contains("    sh: 'hookd upgrade && systemctl --user restart hookd.service'")
+            assert cfg.contains("    sh: hookd upgrade")
+            assert !cfg.contains("hookd upgrade &&")
         }
         let parsed: Config = parse_config(cfg)?
         assert parsed.repositories[0].commands[0].name == "self-upgrade"
+        assert parsed.repositories[0].commands[0].script == "hookd upgrade"
     }
 }

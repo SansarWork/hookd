@@ -40,6 +40,7 @@ pub enum ErrorCode {
     UpgradeFetch,
     UpgradeChecksum,
     UpgradeInstall,
+    UpgradeRestart,
 }
 
 /// Stable `HOOKD-*` code string for an [[ErrorCode]].
@@ -82,6 +83,7 @@ pub fn ErrorCode.label(code: ErrorCode) -> str {
         .UpgradeFetch => "HOOKD-UPG002",
         .UpgradeChecksum => "HOOKD-UPG003",
         .UpgradeInstall => "HOOKD-UPG004",
+        .UpgradeRestart => "HOOKD-UPG005",
     }
 }
 

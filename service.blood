@@ -22,6 +22,31 @@ priv fn find_text_from(text: str, needle: str, from: u64) -> Option<u64> {
     }
 }
 
+/// Extracts the executable token from the start of a command line, honoring single or double
+/// quotes around paths with spaces.
+priv fn command_line_first_token(text: str) -> str {
+    let trimmed: str = text.trim()
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let bytes: [u8] = trimmed
+    if bytes[0] == '"' || bytes[0] == '\'' {
+        let quote: u8 = bytes[0]
+        let i: u64 = 1u64
+        while i < bytes.len() && bytes[i] != quote {
+            i = i + 1u64
+        }
+        if i <= bytes.len() {
+            return trimmed[1u64..i].clone()
+        }
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() && bytes[i] != ' ' && bytes[i] != '\t' {
+        i = i + 1u64
+    }
+    trimmed[0u64..i].clone()
+}
+
 /// Whether `text` mentions `config_path` as a complete path token. Windows comparisons are
 /// case-insensitive and treat `/` and `\` as equivalent separators.
 pub fn service_text_mentions_path(text: str, config_path: str, windows: bool) -> bool {
@@ -60,7 +85,8 @@ pub fn service_text_mentions_path(text: str, config_path: str, windows: bool) ->
     false
 }
 
-/// Candidate absolute paths for the init output path, including its resolved real path.
+/// Candidate absolute paths for a service-referenced path (config or executable), including its
+/// resolved real path.
 pub fn service_config_path_candidates(config_path: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = Vec.new()
     let trimmed: str = config_path.trim()
@@ -89,11 +115,39 @@ pub fn service_config_path_candidates(config_path: str) -> Vec<str> needs { std.
     out
 }
 
-pub fn parse_systemd_service_for_config(
+priv fn systemd_exec_start_value(line: str) -> Option<str> {
+    let eq_at: Option<u64> = try {
+        .Some { value: std.text.find_from(line, "=", 0u64)? }
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(eq) = eq_at else {
+        return .None
+    }
+    let key: str = line[0u64..eq].trim()
+    if key != "ExecStart" {
+        return .None
+    }
+    let raw: str = line[eq + 1u64..].trim()
+    let bytes: [u8] = raw
+    let start: u64 = 0u64
+    while start < bytes.len() {
+        let b: u8 = bytes[start]
+        if b == '-' || b == '@' || b == '+' || b == '!' || b == ':' {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    .Some(raw[start..].trim().clone())
+}
+
+/// Finds a systemd unit whose main `ExecStart` command references `executable_path`.
+pub fn parse_systemd_service_for_executable(
     unit_name: str,
     user: bool,
     text: str,
-    config_path: str,
+    executable_path: str,
 ) -> Option<HookdService> {
     let pending: str = ""
     let lines: Vec<str> = text.lines()
@@ -115,12 +169,28 @@ pub fn parse_systemd_service_for_config(
             pending = line[0u64..line.len() - 1u64].trim_end()
             continue
         }
-        if service_text_mentions_path(line, config_path, false) {
-            return .Some(.Systemd { unit: unit_name.clone(), user })
+        match systemd_exec_start_value(line) {
+            .Some(value) => if service_text_mentions_path(
+                command_line_first_token(value),
+                executable_path,
+                false,
+            ) {
+                return .Some(.Systemd { unit: unit_name.clone(), user })
+            },
+            .None => {},
         }
     }
-    if pending.len() > 0u64 && service_text_mentions_path(pending, config_path, false) {
-        return .Some(.Systemd { unit: unit_name.clone(), user })
+    if pending.len() > 0u64 {
+        match systemd_exec_start_value(pending) {
+            .Some(value) => if service_text_mentions_path(
+                command_line_first_token(value),
+                executable_path,
+                false,
+            ) {
+                return .Some(.Systemd { unit: unit_name.clone(), user })
+            },
+            .None => {},
+        }
     }
     .None
 }
@@ -162,9 +232,9 @@ priv fn read_text_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// Finds a systemd service unit whose definition references `config_path`.
-pub fn detect_systemd_service(config_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
-    let paths: Vec<str> = service_config_path_candidates(config_path)
+/// Finds a systemd service unit whose main `ExecStart` command runs `executable_path`.
+pub fn detect_systemd_service_for_executable(executable_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = service_config_path_candidates(executable_path)
     if paths.len() == 0u64 {
         return .None
     }
@@ -186,7 +256,7 @@ pub fn detect_systemd_service(config_path: str) -> Option<HookdService> needs { 
                 continue
             }
             for i in 0..paths.len() {
-                match parse_systemd_service_for_config(name, user, text, paths[i]) {
+                match parse_systemd_service_for_executable(name, user, text, paths[i]) {
                     .Some(service) => return .Some(service),
                     .None => {},
                 }
@@ -229,21 +299,83 @@ pub struct LaunchdPlist {
     pub text: str
 }
 
-pub fn parse_launchd_plist_for_config(
+priv fn launchd_program_mentions_path(text: str, executable_path: str) -> bool {
+    let program_key: str = "<key>Program</key>"
+    match find_text_from(text, program_key, 0u64) {
+        .Some(key_pos) => {
+            let after_key: str = text[key_pos + program_key.len()..]
+            let open: str = "<string>"
+            match find_text_from(after_key, open, 0u64) {
+                .Some(open_pos) => {
+                    let inner: str = after_key[open_pos + open.len()..]
+                    let close: str = "</string>"
+                    match find_text_from(inner, close, 0u64) {
+                        .Some(close_pos) => if service_text_mentions_path(
+                            command_line_first_token(inner[0u64..close_pos].trim()),
+                            executable_path,
+                            false,
+                        ) {
+                            return true
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let args_key: str = "<key>ProgramArguments</key>"
+    match find_text_from(text, args_key, 0u64) {
+        .Some(key_pos) => {
+            let after_key: str = text[key_pos + args_key.len()..]
+            let open: str = "<array>"
+            match find_text_from(after_key, open, 0u64) {
+                .Some(open_pos) => {
+                    let inner: str = after_key[open_pos + open.len()..]
+                    let open_string: str = "<string>"
+                    match find_text_from(inner, open_string, 0u64) {
+                        .Some(string_pos) => {
+                            let after_string: str = inner[string_pos + open_string.len()..]
+                            let close_string: str = "</string>"
+                            match find_text_from(after_string, close_string, 0u64) {
+                                .Some(close_pos) => if service_text_mentions_path(
+                                    command_line_first_token(after_string[0u64..close_pos].trim()),
+                                    executable_path,
+                                    false,
+                                ) {
+                                    return true
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    false
+}
+
+/// Finds a launchd plist whose `Program`/`ProgramArguments` run `executable_path`.
+pub fn parse_launchd_plist_for_executable(
     domain: str,
     plist: LaunchdPlist,
-    config_path: str,
+    executable_path: str,
 ) -> Option<HookdService> {
-    if !service_text_mentions_path(plist.text, config_path, false) {
+    if !launchd_program_mentions_path(plist.text, executable_path) {
         return .None
     }
     let label: str = launchd_plist_label(plist.text) ?? plist.fallback_label.clone()
     .Some(.Launchd { label, domain: domain.clone() })
 }
 
-/// Finds a launchd daemon or agent plist whose arguments reference `config_path`.
-pub fn detect_launchd_service(config_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
-    let paths: Vec<str> = service_config_path_candidates(config_path)
+/// Finds a launchd daemon or agent plist whose program runs `executable_path`.
+pub fn detect_launchd_service_for_executable(executable_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = service_config_path_candidates(executable_path)
     if paths.len() == 0u64 {
         return .None
     }
@@ -273,7 +405,7 @@ pub fn detect_launchd_service(config_path: str) -> Option<HookdService> needs { 
             }
             let plist: LaunchdPlist = LaunchdPlist { fallback_label, text }
             for i in 0..paths.len() {
-                match parse_launchd_plist_for_config(domain, plist, paths[i]) {
+                match parse_launchd_plist_for_executable(domain, plist, paths[i]) {
                     .Some(service) => return .Some(service),
                     .None => {},
                 }
@@ -283,8 +415,17 @@ pub fn detect_launchd_service(config_path: str) -> Option<HookdService> needs { 
     .None
 }
 
-/// Parses `Name<TAB>State<TAB>PathName` lines emitted by the Windows service query.
-pub fn parse_windows_service_list_for_config(output: str, config_path: str) -> Option<HookdService> {
+priv fn run_output_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    try {
+        .Some { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Parses `Name<TAB>State<TAB>PathName` lines emitted by the Windows service query for a service
+/// whose executable path matches `executable_path`.
+pub fn parse_windows_service_list_for_executable(output: str, executable_path: str) -> Option<HookdService> {
     let lines: Vec<str> = output.lines()
     for raw_line in lines {
         let line: str = raw_line.trim()
@@ -304,16 +445,43 @@ pub fn parse_windows_service_list_for_config(output: str, config_path: str) -> O
         if state.len() > 0u64 && !std.text.eq_ignore_ascii_case(state, "Running") {
             continue
         }
-        if service_text_mentions_path(path, config_path, true) {
+        if service_text_mentions_path(
+            command_line_first_token(path),
+            executable_path,
+            true,
+        ) {
             return .Some(.WindowsService { name: name.clone() })
         }
     }
     .None
 }
 
+priv fn windows_registry_image_path(line: str) -> str {
+    let lower: str = std.text.lower(line)
+    let key: str = "imagepath"
+    let at: Option<u64> = try {
+        .Some { value: std.text.find_from(lower, key, 0u64)? }
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(pos) = at else {
+        return ""
+    }
+    let raw: str = line[pos + key.len()..].trim()
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    while i < bytes.len() && bytes[i] != ' ' && bytes[i] != '\t' {
+        i = i + 1u64
+    }
+    if i > 0u64 && std.text.lower(raw[0u64..i].clone()).starts_with("reg_") {
+        return raw[i..].trim().clone()
+    }
+    raw.clone()
+}
+
 /// Parses `reg.exe query ... /s /v ImagePath` output for a service whose ImagePath references
-/// `config_path`.
-pub fn parse_windows_service_registry_for_config(output: str, config_path: str) -> Option<HookdService> {
+/// `executable_path`.
+pub fn parse_windows_service_registry_for_executable(output: str, executable_path: str) -> Option<HookdService> {
     let current: str = ""
     let lines: Vec<str> = output.lines()
     for raw_line in lines {
@@ -331,29 +499,27 @@ pub fn parse_windows_service_registry_for_config(output: str, config_path: str) 
             } else {
                 current = ""
             }
-        } else if current.len() > 0u64 && lower.contains("imagepath")
-            && service_text_mentions_path(line, config_path, true) {
-            return .Some(.WindowsService { name: current.clone() })
+        } else if current.len() > 0u64 && lower.contains("imagepath") {
+            let image_path: str = windows_registry_image_path(line)
+            if service_text_mentions_path(
+                command_line_first_token(image_path),
+                executable_path,
+                true,
+            ) {
+                return .Some(.WindowsService { name: current.clone() })
+            }
         }
     }
     .None
 }
 
-priv fn run_output_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
-    try {
-        .Some { value: std.sys.Process.run_status(cmd)? }
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-/// Finds a Windows service whose command line references `config_path`.
-pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
+/// Finds a Windows service whose command line runs `executable_path`.
+pub fn detect_windows_service_for_executable(executable_path: str) -> Option<HookdService> needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Process,
 } {
-    let paths: Vec<str> = service_config_path_candidates(config_path)
+    let paths: Vec<str> = service_config_path_candidates(executable_path)
     if paths.len() == 0u64 {
         return .None
     }
@@ -368,7 +534,7 @@ pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
             match run_output_opt(cmd) {
                 .Some(out) => {
                     for i in 0..paths.len() {
-                        match parse_windows_service_list_for_config(out.stdout, paths[i]) {
+                        match parse_windows_service_list_for_executable(out.stdout, paths[i]) {
                             .Some(service) => return .Some(service),
                             .None => {},
                         }
@@ -388,7 +554,7 @@ pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
     match run_output_opt(reg) {
         .Some(out) => {
             for i in 0..paths.len() {
-                match parse_windows_service_registry_for_config(out.stdout, paths[i]) {
+                match parse_windows_service_registry_for_executable(out.stdout, paths[i]) {
                     .Some(service) => return .Some(service),
                     .None => {},
                 }
@@ -399,17 +565,30 @@ pub fn detect_windows_service(config_path: str) -> Option<HookdService> needs {
     .None
 }
 
-/// Detects a host service that runs hookd with `config_path` on the current platform.
-pub fn detect_hookd_service(config_path: str) -> Option<HookdService> needs {
+/// Detects a host service whose executable path matches `executable_path` on the current platform.
+pub fn detect_hookd_service_for_executable(executable_path: str) -> Option<HookdService> needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Process,
 } {
     match std.os.target() {
-        .Linux => detect_systemd_service(config_path),
-        .MacOs => detect_launchd_service(config_path),
-        .Windows => detect_windows_service(config_path),
+        .Linux => detect_systemd_service_for_executable(executable_path),
+        .MacOs => detect_launchd_service_for_executable(executable_path),
+        .Windows => detect_windows_service_for_executable(executable_path),
         .Wasm => .None,
+    }
+}
+
+/// Human-readable description of `service` including its manager and user/domain context.
+pub fn service_description(service: HookdService) -> str {
+    match service {
+        .Systemd { unit, user } => if user {
+            "systemd user unit $unit"
+        } else {
+            "systemd unit $unit"
+        },
+        .Launchd { label, domain } => "launchd $domain service $label",
+        .WindowsService { name } => "Windows service $name",
     }
 }
 
@@ -475,17 +654,74 @@ pub fn service_restart_command(service: HookdService, shell: ShellKind) -> str {
     }
 }
 
-/// Script for the init example's self-upgrade command: upgrade, then restart the detected
-/// service only after a successful upgrade so it continues with the same settings.
-pub fn self_upgrade_script_for(service: Option<HookdService>, shell: ShellKind) -> str {
+/// Shell kind used to execute `service`'s restart command on this host.
+pub fn service_restart_shell(service: HookdService) -> ShellKind needs { std.sys.Env, std.sys.Fs } {
     match service {
-        .None => "hookd upgrade",
-        .Some(found) => {
-            let restart: str = service_restart_command(found, shell)
-            match shell {
-                .Ps => "hookd upgrade; if ($$LASTEXITCODE -eq 0) { $restart }",
-                .Cmd | .Sh => "hookd upgrade && $restart",
+        .WindowsService { .. } => {
+            if find_powershell_for_windows() is .Some(_) {
+                .Ps
+            } else {
+                .Cmd
             }
         },
+        _ => .Sh,
     }
+}
+
+/// Restarts the existing host service whose executable path matches `executable_path`, using the
+/// service's own context (systemd user/system unit, launchd domain, or Windows service). Does
+/// nothing when no service runs that path.
+pub fn restart_upgraded_service(executable_path: str) -> () needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { ConfigError } {
+    let service_opt: Option<HookdService> = detect_hookd_service_for_executable(executable_path)
+    let .Some(service) = service_opt else {
+        return
+    }
+    let description: str = service_description(service)
+    let shell: ShellKind = service_restart_shell(service)
+    let script: str = service_restart_command(service, shell)
+    let cmd_opt: Option<std.sys.Command> = build_shell_command(shell, script)
+    let .Some(cmd) = cmd_opt else {
+        fail cfg_error(
+            .UpgradeRestart,
+            "upgraded hookd at '$executable_path' but cannot restart $description: no supported shell is available",
+            "restart $description manually so it runs the new hookd binary",
+        )
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail cfg_error(
+            .UpgradeRestart,
+            "upgraded hookd at '$executable_path' but cannot restart $description: ${std.sys.IoKind.message(kind)}: $path",
+            "restart $description manually so it runs the new hookd binary",
+        ),
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    let restarted: bool = ok && !out.timed_out
+    if !restarted {
+        let detail: str = out.stderr.trim()
+        let suffix: str = if detail.len() > 0u64 { ": $detail" } else { "" }
+        fail cfg_error(
+            .UpgradeRestart,
+            "upgraded hookd at '$executable_path' but restarting $description failed$suffix",
+            "restart $description manually so it runs the new hookd binary",
+        )
+    }
+    say("restarted $description after upgrade\n")
+}
+
+/// Legacy init helper retained for compatibility: `hookd upgrade` itself now restarts a matching
+/// host service, so the self-update rule is always a plain upgrade command.
+pub fn self_upgrade_script_for(service: Option<HookdService>, shell: ShellKind) -> str {
+    let _ = service;
+    let _ = shell;
+    "hookd upgrade"
 }

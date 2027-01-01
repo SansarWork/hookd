@@ -42,8 +42,9 @@ you configure for one or many events.
 - Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
   optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
 - Upgrades itself in place with `hookd upgrade`: compares the running executable's SHA-256 with
-  the latest GitHub release asset, verifies downloads, and atomically replaces the real
-  executable path while preserving symlinks and executable permissions.
+  the latest GitHub release asset, verifies downloads, atomically replaces the real executable
+  path while preserving symlinks and executable permissions, and restarts an existing host
+  service whose definition runs that executable when an update was installed.
 - Configured with YAML in `./hookd.yaml`, `$HOME/.config/hookd.yaml`, or `/etc/hookd/hookd.yaml`
   (or an explicit `--config`/`$HOOKD_CONFIG` path).
 - Validation errors carry documented codes, `file:line:column` or argument positions, and fix hints.
@@ -87,15 +88,14 @@ use fixed `<prefix>-<platform>-<cpu>[-<libc>][.exe]` names:
 | `hookd-linux-x64-musl` | Linux (musl, static) | x86_64 |
 | `hookd-linux-arm64` | Linux (glibc) | arm64 |
 | `hookd-linux-arm64-musl` | Linux (musl, static) | arm64 |
+| `hookd-macos-x64` | macOS | x86_64 |
+| `hookd-macos-arm64` | macOS | arm64 |
 | `hookd-windows-x64.exe` | Windows | x86_64 |
 | `hookd-windows-arm64.exe` | Windows | arm64 |
 
 Download an asset from
 `https://github.com/<owner>/<repo>/releases/latest/download/<asset>`. Every asset has a matching
 `<asset>.sha256` file, and `SHA256SUMS.txt` lists all asset hashes.
-
-CI does not build macOS release assets because GitHub-hosted macOS runners are limited. On macOS,
-build hookd locally with Blood and the platform's developer tools if needed.
 
 ## Quick start
 
@@ -845,14 +845,10 @@ mappings, concurrency and pending strategies, container package filtering, inlin
 Podman/Systemd Quadlet deployment, and an active self-update scope for
 `[github]:SansarWork/hookd` that runs `hookd upgrade` on `release.published`. The self-update
 command uses `ps:` on Windows when PowerShell is available, `cmd:` on Windows otherwise, and
-`sh:` elsewhere. If `hookd init` finds a host service running hookd with the target config path
-(systemd units on Linux, launchd plists on macOS, or Windows services), the generated command
-also restarts that service after a successful upgrade so it continues with the same settings.
-User-space services restart without elevation; system services run directly when already root,
-use passwordless `sudo -n` without prompting when available, and otherwise explain why
-administrator privileges are needed before requesting elevation through `sudo`, `doas`,
-`pkexec`, or macOS administrator authorization (and Windows UAC when needed). Optional server
-and command entries are included as comments to uncomment and edit.
+`sh:` elsewhere. Service restarts happen inside `hookd upgrade` itself when the replaced
+executable matches an existing host service, so the generated rule stays a plain
+`hookd upgrade`. Optional server and command entries are included as comments to uncomment and
+edit.
 Existing files are not overwritten unless `-f`/`--force` is given.
 
 ```sh
@@ -873,8 +869,8 @@ Existing files are not overwritten unless `-f`/`--force` is given.
 - Selects the release asset for the current platform: `hookd-linux-x64` or
   `hookd-linux-x64-musl` (glibc vs static musl is detected from the executable's ELF
   interpreter), `hookd-linux-arm64` / `hookd-linux-arm64-musl`,
-  `hookd-windows-x64.exe`, or `hookd-windows-arm64.exe`. macOS has no release asset, so
-  `hookd upgrade` reports `HOOKD-UPG001` there.
+  `hookd-macos-x64` / `hookd-macos-arm64`, `hookd-windows-x64.exe`, or
+  `hookd-windows-arm64.exe`. Unsupported platforms report `HOOKD-UPG001`.
 - Downloads `<asset>.sha256` from the latest release and compares it with the SHA-256 of the
   running executable's resolved real path. If they match, it prints that hookd is already up to
   date and exits `0` without downloading the binary. Downloads use hookd's existing
@@ -887,6 +883,15 @@ Existing files are not overwritten unless `-f`/`--force` is given.
   `hookd upgrade` requests privilege escalation via `sudo`, `doas`, or `pkexec` and retries the
   install there; the verified download is staged first. A failed download or checksum mismatch
   leaves the current executable untouched.
+- After a successful replacement, if the updated executable path is referenced by an existing
+  host service, `hookd upgrade` restarts that service with its original context: the matching
+  systemd user or system unit, launchd gui or system domain, or Windows service. User-space
+  services restart without elevation; system services run directly when already root, use
+  passwordless `sudo -n` without prompting when available, and otherwise explain why
+  administrator privileges are needed before requesting elevation through `sudo`, `doas`,
+  `pkexec`, or macOS administrator authorization (and Windows UAC when needed). No service is
+  restarted when the executable was already up to date or the upgrade failed. A restart failure
+  reports `HOOKD-UPG005` after the binary has been updated.
 - No arguments are accepted. Failures print a `HOOKD-UPG*` diagnostic and exit non-zero.
 
 ### Shell completions
@@ -987,6 +992,7 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | `HOOKD-UPG002` | Cannot download the latest release checksum or asset from GitHub, or the response failed. |
 | `HOOKD-UPG003` | The release checksum file is malformed or the downloaded asset failed SHA-256 verification. |
 | `HOOKD-UPG004` | Cannot locate, read, or atomically replace the running executable. |
+| `HOOKD-UPG005` | The executable was updated but restarting the detected host service failed. |
 
 ## Delivery deduplication
 
@@ -1276,7 +1282,7 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   dispatch.
 - `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, `init`, `completions`, and `upgrade` subcommand implementations, including the annotated `init` config.
 - `upgrade.blood` — self-update asset selection, release SHA-256 verification, and atomic real-path executable replacement.
-- `service.blood` — host service detection for the config path being initialized (systemd, launchd, Windows services) and service restart scripts for self-update.
+- `service.blood` — host service detection by executable or config path (systemd, launchd, Windows services) and context-preserving restart commands used by `hookd upgrade`.
 - `completions.blood` — bash, zsh, and fish completion script generation (`hookd completions`).
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.

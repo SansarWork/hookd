@@ -193,16 +193,18 @@ pub fn init_example_shell(os: std.os.Os, ps_available: bool) -> ShellKind {
     }
 }
 
-/// Renders the init example config with the selected shell and optional detected host service
-/// to restart after a successful self-upgrade.
-pub fn init_example_config_for_service(shell: ShellKind, service: Option<HookdService>) -> str {
+/// Renders the init example config with the selected shell. The self-update rule runs
+/// `hookd upgrade`, which restarts a matching host service itself.
+pub fn init_example_config_for_shell(shell: ShellKind) -> str {
     let key: str = shell.yaml_key()
-    let script: str = self_upgrade_script_for(service, shell)
-    let value: str = match service {
-        .Some(_) => "'${script.replace("'", "''")}'",
-        .None => script,
-    }
-    EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    $key: $value")
+    EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    $key: hookd upgrade")
+}
+
+/// Renders the init example config with the selected shell; service restarts are handled by
+/// `hookd upgrade`.
+pub fn init_example_config_for_service(shell: ShellKind, service: Option<HookdService>) -> str {
+    let _ = service;
+    init_example_config_for_shell(shell)
 }
 
 /// Selects the self-upgrade shell for the current host: PowerShell on Windows when available,
@@ -219,16 +221,15 @@ pub fn init_example_shell_for_host() -> ShellKind needs { std.sys.Env, std.sys.F
     }
 }
 
-/// Renders the init example config for `config_path`, including a service restart after
-/// self-update when a host service runs hookd with that config path.
+/// Renders the init example config for `config_path`; the self-update rule runs `hookd upgrade`,
+/// which detects and restarts a matching host service itself.
 pub fn init_example_config_for_host_at(config_path: str) -> str needs {
     std.sys.Fs,
     std.sys.Env,
-    std.sys.Process,
 } {
+    let _ = config_path;
     let shell: ShellKind = init_example_shell_for_host()
-    let service: Option<HookdService> = detect_hookd_service(config_path)
-    init_example_config_for_service(shell, service)
+    init_example_config_for_service(shell, .None)
 }
 
 priv fn load_config_for(opts: Options, default_user_mode: bool) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {

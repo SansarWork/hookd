@@ -32,7 +32,10 @@ pub fn upgrade_asset_name(os: std.os.Os, arch: std.os.CpuArch, linux_musl: bool)
                 .Some("hookd-linux-arm64")
             },
         },
-        .MacOs => .None,
+        .MacOs => match arch {
+            .X86_64 => .Some("hookd-macos-x64"),
+            .Aarch64 => .Some("hookd-macos-arm64"),
+        },
         .Windows => match arch {
             .X86_64 => .Some("hookd-windows-x64.exe"),
             .Aarch64 => .Some("hookd-windows-arm64.exe"),
@@ -540,7 +543,14 @@ pub fn upgrade_path(
             "install hookd manually from https://github.com/$UPGRADE_REPOSITORY/releases/latest",
         ),
     }
-    upgrade_with_asset(real_path, current.view_of(), asset, release_base)?
+    let outcome: UpgradeOutcome = upgrade_with_asset(real_path, current.view_of(), asset, release_base)?
+    match outcome {
+        .Updated { path, checksum } => {
+            restart_upgraded_service(path)?
+            .Updated { path, checksum }
+        },
+        .UpToDate { checksum } => .UpToDate { checksum },
+    }
 }
 
 /// Upgrades the currently running hookd executable in place from the latest GitHub release.

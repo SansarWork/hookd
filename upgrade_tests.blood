@@ -29,8 +29,9 @@ test "upgrade selects release assets for supported platforms" {
     assert upgrade_asset_name(.Linux, .X86_64, true) == .Some("hookd-linux-x64-musl")
     assert upgrade_asset_name(.Linux, .Aarch64, false) == .Some("hookd-linux-arm64")
     assert upgrade_asset_name(.Linux, .Aarch64, true) == .Some("hookd-linux-arm64-musl")
-    assert upgrade_asset_name(.MacOs, .Aarch64, false) is .None
-    assert upgrade_asset_name(.MacOs, .X86_64, false) is .None
+    assert upgrade_asset_name(.MacOs, .Aarch64, false) == .Some("hookd-macos-arm64")
+    assert upgrade_asset_name(.MacOs, .X86_64, false) == .Some("hookd-macos-x64")
+    assert upgrade_asset_name(.MacOs, .Aarch64, true) == .Some("hookd-macos-arm64")
     assert upgrade_asset_name(.Windows, .X86_64, false) == .Some("hookd-windows-x64.exe")
     assert upgrade_asset_name(.Windows, .Aarch64, false) == .Some("hookd-windows-arm64.exe")
     assert upgrade_asset_name(.Wasm, .X86_64, false) is .None
@@ -153,6 +154,27 @@ test "upgrade detects Linux musl vs glibc from the executable ELF headers" {
     }
 }
 
+test "upgrade selects the macOS release asset for the host architecture" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-macos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target: str = std.r#test.TempDir.join(tmp, "hookd-macos")?
+        let current: Vec<u8> = std.bytes.of_str("already current macOS executable")
+        std.sys.Fs.write(target.clone(), current)?
+        let current_hash: str = test_hash_bytes(current.view_of())
+        let base: str = "https://upgrade.test/releases/latest/download"
+        http.ClientStubCtrl.on_get("/releases/latest/download/hookd-macos-arm64.sha256", 200u16, "$current_hash  hookd-macos-arm64\n")
+        let outcome: UpgradeOutcome = upgrade_path(target, .MacOs, .Aarch64, base)?
+        match outcome {
+            .UpToDate { checksum } => assert checksum == current_hash,
+            .Updated => assert false,
+        }
+        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert requests.len() == 1u64
+        assert requests[0].url == "$base/hookd-macos-arm64.sha256"
+    }
+}
+
 test "upgrade rejects checksum mismatch without touching the executable" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("hookd-upgrade-mismatch")?
@@ -257,6 +279,28 @@ test "upgrade preserves extended attributes and permissions when replacing the e
     }
 }
 
+priv layer UpgradeRestartFailureProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let restart: bool = false
+        for arg in cmd.args {
+            if arg.contains("systemctl") {
+                restart = true
+            }
+        }
+        if restart {
+            return std.sys.Output {
+                status: .Code { code: 1u8 },
+                stdout: "",
+                stderr: "systemctl said no",
+                timed_out: false,
+                elapsed_ms: 0u64,
+            }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
 priv layer UpgradeDenyStageFs: std.sys.Fs needs { std.sys.Fs } {
     fn open_mode_os(
         path: std.path.OsPath,
@@ -330,6 +374,147 @@ test "upgrade requests privilege escalation and retries replacement when staging
         assert (st.mode & 511u16) == 493u16
         let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert requests.len() == 2u64
+    }
+}
+
+test "upgrade restarts a detected host service after replacing its executable" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
+            std.sys.Fs.make_dir_all("/home/ada/bin")?
+            std.sys.write_text(
+                "/home/ada/.config/systemd/user/hookd.service",
+                "[Service]\nExecStart=/home/ada/bin/hookd serve --config /home/ada/hookd.yaml\n",
+            )?
+            let target: str = "/home/ada/bin/hookd"
+            std.sys.write_text(target, "old executable bytes")?
+            let new_text: str = "new executable bytes from release"
+            let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
+            let new_hash: str = test_hash_bytes(new_bytes.view_of())
+            let asset: str = "hookd-windows-x64.exe"
+            let base: str = "https://upgrade.test/releases/latest/download"
+            let asset_path: str = "/releases/latest/download/$asset"
+            http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
+            http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path }, 200u16, new_bytes)
+            let outcome: UpgradeOutcome = upgrade_path(target, .Windows, .X86_64, base)?
+            match outcome {
+                .Updated { path, checksum } => {
+                    assert path == target
+                    assert checksum == new_hash
+                },
+                .UpToDate => assert false,
+            }
+            assert std.sys.Fs.read_text(target)? == new_text
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("restarted systemd user unit hookd.service after upgrade")
+        }
+    }
+}
+
+test "upgrade reports a restart diagnostic when the service restart fails after updating" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Process.Test } {
+            provide { UpgradeRestartFailureProcess } {
+                provide { std.sys.Stdio.Capture } {
+                    std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
+                    std.sys.Fs.make_dir_all("/home/ada/bin")?
+                    std.sys.write_text(
+                        "/home/ada/.config/systemd/user/hookd.service",
+                        "[Service]\nExecStart=/home/ada/bin/hookd serve --config /home/ada/hookd.yaml\n",
+                    )?
+                    let target: str = "/home/ada/bin/hookd"
+                    std.sys.write_text(target, "old executable bytes")?
+                    let new_text: str = "new executable bytes from release"
+                    let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
+                    let new_hash: str = test_hash_bytes(new_bytes.view_of())
+                    let asset: str = "hookd-windows-x64.exe"
+                    let base: str = "https://upgrade.test/releases/latest/download"
+                    let asset_path: str = "/releases/latest/download/$asset"
+                    http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$new_hash  $asset\n")
+                    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path }, 200u16, new_bytes)
+                    try {
+                        let _outcome: UpgradeOutcome = upgrade_path(target, .Windows, .X86_64, base)?
+                        assert false
+                    } catch {
+                        ConfigError { code, message, .. } => {
+                            assert code == .UpgradeRestart
+                            assert message.contains("upgraded hookd at '/home/ada/bin/hookd'")
+                            assert message.contains("restarting systemd user unit hookd.service failed")
+                            assert message.contains("systemctl said no")
+                        },
+                    }
+                    assert std.sys.Fs.read_text(target)? == new_text
+                }
+            }
+        }
+    }
+}
+
+test "upgrade leaves the host service alone when nothing is updated" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
+            std.sys.Fs.make_dir_all("/home/ada/bin")?
+            std.sys.write_text(
+                "/home/ada/.config/systemd/user/hookd.service",
+                "[Service]\nExecStart=/home/ada/bin/hookd serve --config /home/ada/hookd.yaml\n",
+            )?
+            let target: str = "/home/ada/bin/hookd"
+            let current_text: str = "already current executable"
+            std.sys.write_text(target, current_text)?
+            let current_hash: str = test_hash_bytes(std.bytes.of_str(current_text).view_of())
+            let asset: str = "hookd-windows-x64.exe"
+            let base: str = "https://upgrade.test/releases/latest/download"
+            let asset_path: str = "/releases/latest/download/$asset"
+            http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$current_hash  $asset\n")
+            let outcome: UpgradeOutcome = upgrade_path(target, .Windows, .X86_64, base)?
+            match outcome {
+                .UpToDate { checksum } => assert checksum == current_hash,
+                .Updated => assert false,
+            }
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert !out.contains("restarted")
+            assert std.sys.Fs.read_text(target)? == current_text
+        }
+    }
+}
+
+test "upgrade leaves the host service alone when replacement fails" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map), std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
+            std.sys.Fs.make_dir_all("/home/ada/bin")?
+            std.sys.write_text(
+                "/home/ada/.config/systemd/user/hookd.service",
+                "[Service]\nExecStart=/home/ada/bin/hookd serve --config /home/ada/hookd.yaml\n",
+            )?
+            let target: str = "/home/ada/bin/hookd"
+            std.sys.write_text(target, "old executable bytes")?
+            let expected_text: str = "expected release bytes"
+            let expected_hash: str = test_hash_bytes(std.bytes.of_str(expected_text).view_of())
+            let tampered: Vec<u8> = std.bytes.of_str("tampered release bytes")
+            let asset: str = "hookd-windows-x64.exe"
+            let base: str = "https://upgrade.test/releases/latest/download"
+            let asset_path: str = "/releases/latest/download/$asset"
+            http.ClientStubCtrl.on_get("$asset_path.sha256", 200u16, "$expected_hash  $asset\n")
+            http.ClientStubCtrl.on_bytes(.Get, .Exact { path: asset_path }, 200u16, tampered)
+            try {
+                let _outcome: UpgradeOutcome = upgrade_path(target, .Windows, .X86_64, base)?
+                assert false
+            } catch {
+                ConfigError { code, message, .. } => {
+                    assert code == .UpgradeChecksum
+                    assert message.contains("checksum mismatch")
+                },
+            }
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert !out.contains("restarted")
+            assert std.sys.Fs.read_text(target)? == "old executable bytes"
+        }
     }
 }
 
