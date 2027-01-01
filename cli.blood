@@ -1,9 +1,9 @@
 namespace hookd
 
-pub const OPTION_CANDIDATES: [str; 18] = [
+pub const OPTION_CANDIDATES: [str; 19] = [
     "--config", "--host", "--port", "--path", "--provider", "--secret", "--secret-env",
     "--log-format", "--event", "--action", "--repository", "--payload", "--delivery",
-    "--status", "--dry-run", "--force", "--help", "--version",
+    "--status", "--dry-run", "--force", "--start", "--help", "--version",
 ]
 
 pub const COMMAND_CANDIDATES: [str; 9] = [
@@ -24,7 +24,7 @@ COMMANDS:
   deliveries   List captured deliveries, optionally filtered by status
   list         List configured commands and their event patterns
   check        Validate the configuration file
-  init         Write an annotated example hookd.yaml
+  init         Write an annotated example hookd.yaml, optionally starting a host service
   completions  Print a shell completion script for bash, zsh or fish
   upgrade      Upgrade hookd in place to the latest GitHub release
 
@@ -142,19 +142,29 @@ shells and Quadlet/systemd. Errors include a code such as [HOOKD-CFG005],
 the file:line:column and YAML key path, the problem, and a suggested fix.
 "#
 
-pub const INIT_HELP: str = r#" - write an annotated example hookd.yaml
+pub const INIT_HELP: str = r#" - write an annotated example hookd.yaml, optionally starting a host service
 
 USAGE:
   hookd init [PATH] [options]
 
 OPTIONS:
-  -c, --config PATH   Config file path (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
-  -f, --force         Overwrite an existing config file
-  -h, --help          Show this help
+  -c, --config PATH      Config file path (default: $HOOKD_CONFIG, else ./hookd.yaml, $HOME/.config/hookd.yaml, /etc/hookd/hookd.yaml)
+  -f, --force            Overwrite an existing config file or service definition
+  -s, --start[=METHOD]   Initialize, then install and start (or restart) hookd as a host service.
+                         METHOD is systemd-user, systemd-system, launchd-user,
+                         launchd-system or windows-service. Without METHOD, the only
+                         available host mechanism is used; when several are available,
+                         METHOD is required. If a system-level service needs administrator
+                         privileges, hookd explains why and asks for consent before
+                         requesting escalation via sudo, doas, pkexec or macOS
+                         administrator authorization.
+  -h, --help             Show this help
 
 Writes a fully annotated config showcasing server settings, shell commands,
 payload filters, concurrency, capture/replay, and Quadlet deployment.
 Optional entries are included as comments to uncomment and edit.
+With --start, the generated self-upgrade command uses the absolute executable
+path so it also works under a service manager's minimal PATH.
 "#
 
 pub const COMPLETIONS_HELP: str = r#" - print a shell completion script
@@ -222,6 +232,8 @@ pub struct Options {
     pub status: str = "",
     pub dry_run: bool = false,
     pub force: bool = false,
+    pub start: bool = false,
+    pub start_method: str = "",
     pub help: bool = false,
     pub version: bool = false,
     pub positionals: Vec<str> = [],
@@ -439,6 +451,65 @@ priv fn validate_repository_option(value: str, position: u64, label: str) -> str
     value.clone()
 }
 
+priv fn start_option_value(
+    args: Vec<str>,
+    i: u64,
+    flag: str,
+    inline: Option<str>,
+) -> (str, u64) fails { ConfigError } {
+    match inline {
+        .Some(raw) => {
+            let value_pos: u64 = i + 1u64
+            let label: str = arg_label_at(args, value_pos, flag)
+            let trimmed: str = raw.trim()
+            if trimmed.len() == 0u64 {
+                fail cli_error_at(
+                    value_pos,
+                    label,
+                    issue(.CliEmptyValue, "option '$flag' requires a non-empty service method", "pass one of: systemd-user, systemd-system, launchd-user, launchd-system, windows-service"),
+                )
+            }
+            let method: str = match canonical_service_start_method(trimmed) {
+                .Some(value) => value,
+                .None => fail cli_error_at(
+                    value_pos,
+                    label,
+                    issue(.CliInvalidValue, "invalid --start method '$trimmed': expected systemd-user, systemd-system, launchd-user, launchd-system or windows-service", "use --start=METHOD with one of: systemd-user, systemd-system, launchd-user, launchd-system, windows-service"),
+                ),
+            }
+            (method, 1u64)
+        },
+        .None => {
+            if i + 1u64 >= args.len() {
+                return ("", 1u64)
+            }
+            let next: str = args[i + 1u64].clone()
+            if next.starts_with("-") {
+                return ("", 1u64)
+            }
+            let value_pos: u64 = i + 2u64
+            let label: str = arg_label_at(args, value_pos, flag)
+            let trimmed: str = next.trim()
+            if trimmed.len() == 0u64 {
+                fail cli_error_at(
+                    value_pos,
+                    label,
+                    issue(.CliEmptyValue, "option '$flag' requires a non-empty service method", "pass one of: systemd-user, systemd-system, launchd-user, launchd-system, windows-service"),
+                )
+            }
+            let method: str = match canonical_service_start_method(trimmed) {
+                .Some(value) => value,
+                .None => fail cli_error_at(
+                    value_pos,
+                    label,
+                    issue(.CliInvalidValue, "invalid --start method '$trimmed': expected systemd-user, systemd-system, launchd-user, launchd-system or windows-service", "use --start=METHOD with one of: systemd-user, systemd-system, launchd-user, launchd-system, windows-service"),
+                ),
+            }
+            (method, 2u64)
+        },
+    }
+}
+
 /// Parses argv (without the program name) into [[Options]].
 pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
     let opts: Options = Options {}
@@ -547,10 +618,31 @@ pub fn parse_args(args: Vec<str>) -> Options fails { ConfigError } {
                 opts.arg_uses.push(ArgUse { name: "--log-format", value: canonical, position })
                 used
             },
-            "-s" | "--secret" => {
-                let (value, used, value_pos) = option_value(args, i, flag, inline)?
+            "-s" => {
+                if opts.command == "init" {
+                    let (method, used) = start_option_value(args, i, flag, inline)?
+                    opts.start = true
+                    opts.start_method = method.clone()
+                    opts.arg_uses.push(ArgUse { name: "--start", value: method, position })
+                    used
+                } else {
+                    let (value, used, _value_pos) = option_value(args, i, flag, inline)?
+                    opts.secret = .Some(value.clone())
+                    opts.arg_uses.push(ArgUse { name: "--secret", value, position })
+                    used
+                }
+            },
+            "--secret" => {
+                let (value, used, _value_pos) = option_value(args, i, flag, inline)?
                 opts.secret = .Some(value.clone())
                 opts.arg_uses.push(ArgUse { name: "--secret", value, position })
+                used
+            },
+            "--start" => {
+                let (method, used) = start_option_value(args, i, flag, inline)?
+                opts.start = true
+                opts.start_method = method.clone()
+                opts.arg_uses.push(ArgUse { name: "--start", value: method, position })
                 used
             },
             "-S" | "--secret-env" => {

@@ -207,6 +207,58 @@ pub fn init_example_config_for_service(shell: ShellKind, service: Option<HookdSe
     init_example_config_for_shell(shell)
 }
 
+priv fn init_plain_command_word(value: str) -> bool {
+    if value.len() == 0u64 {
+        return false
+    }
+    let bytes: [u8] = value
+    for b in bytes {
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == '/'
+            || b == ':' || b == '\\'
+        if !plain {
+            return false
+        }
+    }
+    true
+}
+
+priv fn init_shell_executable(shell: ShellKind, executable_path: str) -> str {
+    match shell {
+        .Sh => if init_plain_command_word(executable_path) {
+            executable_path.clone()
+        } else {
+            "'${executable_path.replace("'", "'\\''")}'"
+        },
+        .Cmd => if init_plain_command_word(executable_path) {
+            executable_path.clone()
+        } else {
+            "\"${executable_path.replace("\"", "\"\"")}\""
+        },
+        .Ps => if init_plain_command_word(executable_path) {
+            executable_path.clone()
+        } else {
+            "& \"${executable_path.replace("\"", "`\"")}\""
+        },
+    }
+}
+
+/// Renders the init example config for a host service whose self-upgrade command uses the
+/// installed executable's absolute path, so it works with a service manager's minimal PATH.
+/// The active `secret_env` line is commented out because host services do not inherit the
+/// invoking shell's environment, which would make `hookd serve` fail at startup.
+pub fn init_example_config_for_start(shell: ShellKind, executable_path: str) -> str {
+    let key: str = shell.yaml_key()
+    let command: str = "${init_shell_executable(shell, executable_path)} upgrade"
+    let yaml_value: str = "'${command.replace("'", "''")}'"
+    let adapted: str = EXAMPLE_CONFIG.replace("    sh: hookd upgrade", "    $key: $yaml_value")
+    adapted.replace(
+        "  secret_env: GITHUB_WEBHOOK_SECRET  # or set secret: \"...\" directly",
+        "  # secret_env: GITHUB_WEBHOOK_SECRET  # host services need this configured in the service manager; or set secret: \"...\" directly",
+    )
+}
+
 /// Selects the self-upgrade shell for the current host: PowerShell on Windows when available,
 /// Windows CMD otherwise, and POSIX `sh` elsewhere.
 pub fn init_example_shell_for_host() -> ShellKind needs { std.sys.Env, std.sys.Fs } {
@@ -429,10 +481,62 @@ pub fn cmd_list(opts: Options, default_user_mode: bool) -> u8 needs { std.sys.Ho
     }
 }
 
+priv fn select_init_start_method(
+    opts: Options,
+    executable_path: str,
+) -> ServiceStartMethod needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ConfigError } {
+    let requested: str = opts.start_method.clone()
+    if requested.len() > 0u64 {
+        let method: ServiceStartMethod = match parse_service_start_method(requested) {
+            .Some(value) => value,
+            .None => fail cli_error_for_option(
+                opts,
+                "--start",
+                issue(.CliInvalidValue, "invalid --start method '$requested'", "use one of: systemd-user, systemd-system, launchd-user, launchd-system, windows-service"),
+            ),
+        }
+        if !probe_service_start_method(method, executable_path) {
+            let detail: str = service_start_method_unavailable_reason(method, executable_path)
+            let detail_text: str = if detail.len() > 0u64 {
+                ": $detail"
+            } else {
+                ""
+            }
+            fail cli_error_for_option(
+                opts,
+                "--start",
+                issue(.ServiceUnavailable, "service method '$requested' is not available on this host$detail_text", "omit the method when only one service method is available, or choose an available host service method"),
+            )
+        }
+        return method
+    }
+    let available: Vec<ServiceStartMethod> = available_service_start_methods(executable_path)
+    if available.len() == 0u64 {
+        fail cli_error_for_option(
+            opts,
+            "--start",
+            issue(.ServiceUnavailable, "no supported host service manager is available on this host", "start hookd manually or install a supported service manager (systemd, launchd, or Windows services)"),
+        )
+    }
+    if available.len() > 1u64 {
+        let names: Vec<str> = Vec.new()
+        for method in available {
+            names.push(service_start_method_name(method))
+        }
+        let listed: str = std.text.join(names, ", ")
+        fail cli_error_for_option(
+            opts,
+            "--start",
+            issue(.CliMissingValue, "option '--start' requires a service method on this host; available: $listed", "pass --start=METHOD, for example '--start=${service_start_method_name(available[0u64])}'"),
+        )
+    }
+    available[0u64]
+}
+
 /// Runs the `init` subcommand.
-pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
+pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     try {
-        reject_disallowed("init", opts, ["--config", "--force", "positional"])?
+        reject_disallowed("init", opts, ["--config", "--force", "--start", "positional"])?
         let positionals: Vec<ArgUse> = positional_uses(opts)
         if positionals.len() > 1u64 {
             let extra: ArgUse = positionals[1].clone()
@@ -456,8 +560,31 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
             }
             fail err
         }
+        let shell: ShellKind = init_example_shell_for_host()
+        let executable_path: str = if opts.start {
+            match running_executable_path() {
+                .Some(value) => value,
+                .None => fail cfg_error(
+                    .ServiceStart,
+                    "cannot locate the running hookd executable for host service installation",
+                    "run hookd from an installed executable path, then retry 'hookd init --start ...'",
+                ),
+            }
+        } else {
+            ""
+        }
+        let chosen_method: Option<ServiceStartMethod> = if opts.start {
+            .Some(select_init_start_method(opts, executable_path)?)
+        } else {
+            .None
+        }
+        let config_text: str = if opts.start {
+            init_example_config_for_start(shell, executable_path)
+        } else {
+            init_example_config_for_host_at(target.clone())
+        }
         try {
-            std.sys.write_text(target, init_example_config_for_host_at(target.clone()))?
+            std.sys.write_text(target, config_text)?
         } catch {
             std.sys.IoError { kind, path } => {
                 let err: ConfigError = ConfigError {
@@ -470,7 +597,22 @@ pub fn cmd_init(opts: Options) -> u8 needs { std.sys.Host } {
             },
         }
         say("wrote $target\n")
-        say("next: edit the repository sections, then run 'hookd check --config $target'\n")
+        match chosen_method {
+            .Some(method) => {
+                let config_abs: str = resolve_config_path_for_service(target.clone())?
+                let outcome: str = start_hookd_service(
+                    method,
+                    executable_path,
+                    config_abs,
+                    opts.force,
+                )?
+                say("$outcome\n")
+                say("next: edit the repository sections, then run 'hookd check --config $target'\n")
+            },
+            .None => {
+                say("next: edit the repository sections, then run 'hookd check --config $target'\n")
+            },
+        }
         0u8
     } catch {
         ConfigError { message, code, hint, file, line, col, trace, arg_index, node_idx } => {

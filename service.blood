@@ -8,6 +8,52 @@ pub enum HookdService {
     WindowsService { name: str }
 }
 
+/// Host service mechanism that `hookd init --start` can install or restart.
+@derive(Copy, std.Eq, std.Show)
+pub enum ServiceStartMethod {
+    SystemdUser,
+    SystemdSystem,
+    LaunchdUser,
+    LaunchdSystem,
+    WindowsService,
+}
+
+/// Canonical `--start` value for a host service mechanism.
+pub fn service_start_method_name(method: ServiceStartMethod) -> str {
+    match method {
+        .SystemdUser => "systemd-user",
+        .SystemdSystem => "systemd-system",
+        .LaunchdUser => "launchd-user",
+        .LaunchdSystem => "launchd-system",
+        .WindowsService => "windows-service",
+    }
+}
+
+/// Canonicalizes a `--start` mechanism name case-insensitively.
+pub fn canonical_service_start_method(raw: str) -> Option<str> {
+    let name: str = std.text.lower(raw.trim())
+    match name {
+        "systemd-user" => .Some("systemd-user"),
+        "systemd-system" => .Some("systemd-system"),
+        "launchd-user" => .Some("launchd-user"),
+        "launchd-system" => .Some("launchd-system"),
+        "windows-service" => .Some("windows-service"),
+        _ => .None,
+    }
+}
+
+/// Parses a canonicalized `--start` mechanism name.
+pub fn parse_service_start_method(raw: str) -> Option<ServiceStartMethod> {
+    match canonical_service_start_method(raw) {
+        .Some("systemd-user") => .Some(.SystemdUser),
+        .Some("systemd-system") => .Some(.SystemdSystem),
+        .Some("launchd-user") => .Some(.LaunchdUser),
+        .Some("launchd-system") => .Some(.LaunchdSystem),
+        .Some("windows-service") => .Some(.WindowsService),
+        _ => .None,
+    }
+}
+
 priv fn is_service_path_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
         || (b >= '0' && b <= '9')
@@ -142,12 +188,30 @@ priv fn systemd_exec_start_value(line: str) -> Option<str> {
     .Some(raw[start..].trim().clone())
 }
 
-/// Finds a systemd unit whose main `ExecStart` command references `executable_path`.
-pub fn parse_systemd_service_for_executable(
+priv fn systemd_exec_start_matches(
+    value: str,
+    executable_path: str,
+    config_path: Option<str>,
+) -> bool {
+    if !service_text_mentions_path(
+        command_line_first_token(value),
+        executable_path,
+        false,
+    ) {
+        return false
+    }
+    match config_path {
+        .Some(config) => service_text_mentions_path(value, config, false),
+        .None => true,
+    }
+}
+
+priv fn parse_systemd_service_for_paths_opt(
     unit_name: str,
     user: bool,
     text: str,
     executable_path: str,
+    config_path: Option<str>,
 ) -> Option<HookdService> {
     let pending: str = ""
     let lines: Vec<str> = text.lines()
@@ -170,10 +234,10 @@ pub fn parse_systemd_service_for_executable(
             continue
         }
         match systemd_exec_start_value(line) {
-            .Some(value) => if service_text_mentions_path(
-                command_line_first_token(value),
+            .Some(value) => if systemd_exec_start_matches(
+                value,
                 executable_path,
-                false,
+                config_path,
             ) {
                 return .Some(.Systemd { unit: unit_name.clone(), user })
             },
@@ -182,10 +246,10 @@ pub fn parse_systemd_service_for_executable(
     }
     if pending.len() > 0u64 {
         match systemd_exec_start_value(pending) {
-            .Some(value) => if service_text_mentions_path(
-                command_line_first_token(value),
+            .Some(value) => if systemd_exec_start_matches(
+                value,
                 executable_path,
-                false,
+                config_path,
             ) {
                 return .Some(.Systemd { unit: unit_name.clone(), user })
             },
@@ -193,6 +257,34 @@ pub fn parse_systemd_service_for_executable(
         }
     }
     .None
+}
+
+/// Finds a systemd unit whose main `ExecStart` command references `executable_path`.
+pub fn parse_systemd_service_for_executable(
+    unit_name: str,
+    user: bool,
+    text: str,
+    executable_path: str,
+) -> Option<HookdService> {
+    parse_systemd_service_for_paths_opt(unit_name, user, text, executable_path, .None)
+}
+
+/// Finds a systemd unit whose main `ExecStart` command references both `executable_path` and
+/// `config_path`.
+pub fn parse_systemd_service_for_config(
+    unit_name: str,
+    user: bool,
+    text: str,
+    executable_path: str,
+    config_path: str,
+) -> Option<HookdService> {
+    parse_systemd_service_for_paths_opt(
+        unit_name,
+        user,
+        text,
+        executable_path,
+        .Some(config_path.clone()),
+    )
 }
 
 pub fn systemd_dirs() -> Vec<(str, bool)> needs { std.sys.Env } {
@@ -232,8 +324,35 @@ priv fn read_text_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// Finds a systemd service unit whose main `ExecStart` command runs `executable_path`.
-pub fn detect_systemd_service_for_executable(executable_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+priv fn match_systemd_service_text(
+    unit_name: str,
+    user: bool,
+    text: str,
+    executable_path: str,
+    config_path: Option<str>,
+) -> Option<HookdService> {
+    match config_path {
+        .Some(config) => parse_systemd_service_for_config(
+            unit_name,
+            user,
+            text,
+            executable_path,
+            config,
+        ),
+        .None => parse_systemd_service_for_executable(
+            unit_name,
+            user,
+            text,
+            executable_path,
+        ),
+    }
+}
+
+priv fn detect_systemd_service_internal(
+    executable_path: str,
+    config_path: Option<str>,
+    user_filter: Option<bool>,
+) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
     let paths: Vec<str> = service_config_path_candidates(executable_path)
     if paths.len() == 0u64 {
         return .None
@@ -241,6 +360,12 @@ pub fn detect_systemd_service_for_executable(executable_path: str) -> Option<Hoo
     let dirs: Vec<(str, bool)> = systemd_dirs()
     for pair in dirs {
         let (dir, user) = pair
+        match user_filter {
+            .Some(want_user) => if user != want_user {
+                continue
+            },
+            .None => {},
+        }
         let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir)
         for entry in entries {
             if entry.kind is .Dir {
@@ -256,7 +381,13 @@ pub fn detect_systemd_service_for_executable(executable_path: str) -> Option<Hoo
                 continue
             }
             for i in 0..paths.len() {
-                match parse_systemd_service_for_executable(name, user, text, paths[i]) {
+                match match_systemd_service_text(
+                    name,
+                    user,
+                    text,
+                    paths[i],
+                    config_path,
+                ) {
                     .Some(service) => return .Some(service),
                     .None => {},
                 }
@@ -264,6 +395,21 @@ pub fn detect_systemd_service_for_executable(executable_path: str) -> Option<Hoo
         }
     }
     .None
+}
+
+/// Finds a systemd service unit whose main `ExecStart` command runs `executable_path`.
+pub fn detect_systemd_service_for_executable(executable_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    detect_systemd_service_internal(executable_path, .None, .None)
+}
+
+/// Finds a systemd service unit whose main `ExecStart` command runs both `executable_path` and
+/// `config_path`, optionally limited to user or system units.
+pub fn detect_systemd_service_for_paths(
+    executable_path: str,
+    config_path: str,
+    user_filter: Option<bool>,
+) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    detect_systemd_service_internal(executable_path, .Some(config_path.clone()), user_filter)
 }
 
 /// Extracts the first `<key>Label</key><string>...</string>` value from a launchd plist.
@@ -360,21 +506,70 @@ priv fn launchd_program_mentions_path(text: str, executable_path: str) -> bool {
     false
 }
 
+priv fn parse_launchd_plist_for_paths_opt(
+    domain: str,
+    plist: LaunchdPlist,
+    executable_path: str,
+    config_path: Option<str>,
+) -> Option<HookdService> {
+    if !launchd_program_mentions_path(plist.text, executable_path) {
+        return .None
+    }
+    match config_path {
+        .Some(config) => if !service_text_mentions_path(plist.text, config, false) {
+            return .None
+        },
+        .None => {},
+    }
+    let label: str = launchd_plist_label(plist.text) ?? plist.fallback_label.clone()
+    .Some(.Launchd { label, domain: domain.clone() })
+}
+
 /// Finds a launchd plist whose `Program`/`ProgramArguments` run `executable_path`.
 pub fn parse_launchd_plist_for_executable(
     domain: str,
     plist: LaunchdPlist,
     executable_path: str,
 ) -> Option<HookdService> {
-    if !launchd_program_mentions_path(plist.text, executable_path) {
-        return .None
-    }
-    let label: str = launchd_plist_label(plist.text) ?? plist.fallback_label.clone()
-    .Some(.Launchd { label, domain: domain.clone() })
+    parse_launchd_plist_for_paths_opt(domain, plist, executable_path, .None)
 }
 
-/// Finds a launchd daemon or agent plist whose program runs `executable_path`.
-pub fn detect_launchd_service_for_executable(executable_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+/// Finds a launchd plist that runs both `executable_path` and `config_path`.
+pub fn parse_launchd_plist_for_config(
+    domain: str,
+    plist: LaunchdPlist,
+    executable_path: str,
+    config_path: str,
+) -> Option<HookdService> {
+    parse_launchd_plist_for_paths_opt(domain, plist, executable_path, .Some(config_path.clone()))
+}
+
+priv fn match_launchd_plist(
+    domain: str,
+    plist: LaunchdPlist,
+    executable_path: str,
+    config_path: Option<str>,
+) -> Option<HookdService> {
+    match config_path {
+        .Some(config) => parse_launchd_plist_for_config(
+            domain,
+            plist,
+            executable_path,
+            config,
+        ),
+        .None => parse_launchd_plist_for_executable(
+            domain,
+            plist,
+            executable_path,
+        ),
+    }
+}
+
+priv fn detect_launchd_service_internal(
+    executable_path: str,
+    config_path: Option<str>,
+    domain_filter: Option<str>,
+) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
     let paths: Vec<str> = service_config_path_candidates(executable_path)
     if paths.len() == 0u64 {
         return .None
@@ -388,6 +583,12 @@ pub fn detect_launchd_service_for_executable(executable_path: str) -> Option<Hoo
     dirs.push(("/Library/LaunchDaemons", "system"))
     for pair in dirs {
         let (dir, domain) = pair
+        match domain_filter {
+            .Some(want_domain) => if domain != want_domain {
+                continue
+            },
+            .None => {},
+        }
         let entries: Vec<std.sys.DirEntry> = list_dir_quiet(dir)
         for entry in entries {
             if entry.kind is .Dir {
@@ -405,7 +606,12 @@ pub fn detect_launchd_service_for_executable(executable_path: str) -> Option<Hoo
             }
             let plist: LaunchdPlist = LaunchdPlist { fallback_label, text }
             for i in 0..paths.len() {
-                match parse_launchd_plist_for_executable(domain, plist, paths[i]) {
+                match match_launchd_plist(
+                    domain,
+                    plist,
+                    paths[i],
+                    config_path,
+                ) {
                     .Some(service) => return .Some(service),
                     .None => {},
                 }
@@ -413,6 +619,21 @@ pub fn detect_launchd_service_for_executable(executable_path: str) -> Option<Hoo
         }
     }
     .None
+}
+
+/// Finds a launchd daemon or agent plist whose program runs `executable_path`.
+pub fn detect_launchd_service_for_executable(executable_path: str) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    detect_launchd_service_internal(executable_path, .None, .None)
+}
+
+/// Finds a launchd daemon or agent plist that runs both `executable_path` and `config_path`,
+/// optionally limited to the `gui` or `system` domain.
+pub fn detect_launchd_service_for_paths(
+    executable_path: str,
+    config_path: str,
+    domain_filter: Option<str>,
+) -> Option<HookdService> needs { std.sys.Fs, std.sys.Env } {
+    detect_launchd_service_internal(executable_path, .Some(config_path.clone()), domain_filter)
 }
 
 priv fn run_output_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
@@ -725,3 +946,944 @@ pub fn self_upgrade_script_for(service: Option<HookdService>, shell: ShellKind) 
     let _ = shell;
     "hookd upgrade"
 }
+
+priv fn service_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn service_output_ok(out: std.sys.Output) -> bool {
+    service_exit_ok(out.status) && !out.timed_out
+}
+
+priv fn service_output_detail(out: std.sys.Output) -> str {
+    let stderr: str = out.stderr.trim()
+    if stderr.len() > 0u64 {
+        return stderr.clone()
+    }
+    match out.status {
+        .Code { code } => "exit code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn probe_launchd_domain(domain: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("launchctl")
+    std.sys.arg(mut cmd, "print")
+    std.sys.arg(mut cmd, domain)
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    match run_output_opt(cmd) {
+        .Some(out) => service_output_ok(out),
+        .None => false,
+    }
+}
+
+priv fn launchd_user_domain() -> Option<str> {
+    match std.os.current_euid() {
+        .Some(uid) => .Some("gui/$uid"),
+        .None => .None,
+    }
+}
+
+/// Whether `method` can be used to install or restart a host service on this host.
+pub fn probe_service_start_method(
+    method: ServiceStartMethod,
+    executable_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match method {
+        .SystemdUser => if std.os.target() is .Linux {
+            probe_systemd(true).state is .Ready
+        } else {
+            false
+        },
+        .SystemdSystem => if std.os.target() is .Linux {
+            probe_systemd(false).state is .Ready
+        } else {
+            false
+        },
+        .LaunchdUser => if std.os.target() is .MacOs {
+            match launchd_user_domain() {
+                .Some(domain) => probe_launchd_domain(domain),
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .LaunchdSystem => if std.os.target() is .MacOs {
+            probe_launchd_domain("system")
+        } else {
+            false
+        },
+        .WindowsService => if std.os.target() is .Windows {
+            detect_windows_service_for_executable(executable_path) is .Some(_)
+        } else {
+            false
+        },
+    }
+}
+
+/// Host service mechanisms available on this host, in deterministic preference order.
+pub fn available_service_start_methods(
+    executable_path: str,
+) -> Vec<ServiceStartMethod> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<ServiceStartMethod> = Vec.new()
+    let all: [ServiceStartMethod; 5] = [
+        .SystemdUser,
+        .SystemdSystem,
+        .LaunchdUser,
+        .LaunchdSystem,
+        .WindowsService,
+    ]
+    for method in all {
+        if probe_service_start_method(method, executable_path) {
+            out.push(method)
+        }
+    }
+    out
+}
+
+/// Why `method` is unavailable on this host, or an empty string when it is available.
+pub fn service_start_method_unavailable_reason(
+    method: ServiceStartMethod,
+    executable_path: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match method {
+        .SystemdUser => {
+            if !(std.os.target() is .Linux) {
+                return "systemd user services are only available on Linux"
+            }
+            let probe: SystemdProbe = probe_systemd(true)
+            if probe.state is .Ready {
+                return ""
+            }
+            if probe.detail.len() > 0u64 {
+                probe.detail
+            } else {
+                "the systemd user manager is not ready"
+            }
+        },
+        .SystemdSystem => {
+            if !(std.os.target() is .Linux) {
+                return "systemd system services are only available on Linux"
+            }
+            let probe: SystemdProbe = probe_systemd(false)
+            if probe.state is .Ready {
+                return ""
+            }
+            if probe.detail.len() > 0u64 {
+                probe.detail
+            } else {
+                "the systemd system manager is not ready"
+            }
+        },
+        .LaunchdUser => {
+            if !(std.os.target() is .MacOs) {
+                return "launchd user services are only available on macOS"
+            }
+            match launchd_user_domain() {
+                .Some(domain) => if probe_launchd_domain(domain) {
+                    ""
+                } else {
+                    "the launchd user domain is not reachable"
+                },
+                .None => "cannot determine the current user id for launchd",
+            }
+        },
+        .LaunchdSystem => {
+            if !(std.os.target() is .MacOs) {
+                return "launchd system services are only available on macOS"
+            }
+            if probe_launchd_domain("system") {
+                ""
+            } else {
+                "the launchd system domain is not reachable"
+            }
+        },
+        .WindowsService => {
+            if !(std.os.target() is .Windows) {
+                return "Windows services are only available on Windows"
+            }
+            if detect_windows_service_for_executable(executable_path) is .Some(_) {
+                ""
+            } else {
+                "no existing hookd Windows service was found; hookd cannot register a new native Windows service"
+            }
+        },
+    }
+}
+
+/// Absolute path of the running hookd executable, when it can be resolved.
+pub fn running_executable_path() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let raw_opt: Option<str> = try {
+        .Some { value: std.sys.Process.self_path()? }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let resolved: Option<str> = try {
+        .Some { value: std.path.resolve(raw)? }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match resolved {
+        .Some(path) => .Some(path),
+        .None => if std.path.is_abs_in(std.path.host_flavor(), raw) {
+            .Some(raw)
+        } else {
+            .None
+        },
+    }
+}
+
+/// Resolves the configuration path for a host service definition.
+pub fn resolve_config_path_for_service(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        std.path.resolve(path)?
+    } catch {
+        std.sys.IoError { kind, path: shown } => fail cfg_error(
+            .ServiceStart,
+            "cannot resolve config path '$path': ${std.sys.IoKind.message(kind)}: $shown",
+            "check that the configuration path exists and is accessible, then retry 'hookd init --start ...'",
+        ),
+    }
+}
+
+priv fn parent_dir_or(path: str, fallback: str) -> str {
+    try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => fallback.clone(),
+    }
+}
+
+priv fn service_bytes_str(bytes: std.bytes.Bytes, fallback: str) -> str {
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+/// Quotes one argument for a systemd `ExecStart=` line.
+pub fn systemd_argument(value: str) -> str {
+    let bytes: [u8] = value
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for b in bytes {
+        if b == 92u8 || b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(b)
+        } else if b == 37u8 || b == 36u8 {
+            out.push_byte(b)
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    service_bytes_str(out, value)
+}
+
+/// systemd unit text for a hookd host service.
+pub fn systemd_unit_text(executable_path: str, config_path: str, user: bool) -> str {
+    let workdir: str = parent_dir_or(config_path, "/")
+    let wanted: str = if user { "default.target" } else { "multi-user.target" }
+    let exec_line: str = "${systemd_argument(executable_path)} serve --config ${systemd_argument(config_path)}"
+    let out: str = "[Unit]\n"
+    out.push("Description=hookd webhook service\n")
+    out.push("After=network-online.target\n")
+    out.push("Wants=network-online.target\n\n")
+    out.push("[Service]\n")
+    out.push("Type=simple\n")
+    out.push("ExecStart=$exec_line\n")
+    out.push("WorkingDirectory=${systemd_argument(workdir)}\n")
+    out.push("Restart=on-failure\n")
+    out.push("RestartSec=2\n\n")
+    out.push("[Install]\n")
+    out.push("WantedBy=$wanted\n")
+    out
+}
+
+/// Location of the systemd unit file written by `hookd init --start`.
+pub fn systemd_unit_path(user: bool) -> Option<str> needs { std.sys.Env } {
+    if !user {
+        return .Some("/etc/systemd/system/hookd.service")
+    }
+    match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(xdg) => return .Some(std.path.join_in(
+            .Posix,
+            std.path.join_in(.Posix, xdg, "systemd/user"),
+            "hookd.service",
+        )),
+        .None => {},
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => .Some(std.path.join_in(
+            .Posix,
+            std.path.join_in(.Posix, home, ".config/systemd/user"),
+            "hookd.service",
+        )),
+        .None => .None,
+    }
+}
+
+priv fn xml_escape(text: str) -> str {
+    let bytes: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in bytes {
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    service_bytes_str(out, text)
+}
+
+/// launchd plist text for a hookd agent or daemon.
+pub fn launchd_plist_text(label: str, executable_path: str, config_path: str) -> str {
+    let workdir: str = parent_dir_or(config_path, "/")
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n")
+    out.push("<dict>\n")
+    out.push("    <key>Label</key>\n")
+    out.push("    <string>${xml_escape(label)}</string>\n")
+    out.push("    <key>ProgramArguments</key>\n")
+    out.push("    <array>\n")
+    out.push("        <string>${xml_escape(executable_path)}</string>\n")
+    out.push("        <string>serve</string>\n")
+    out.push("        <string>--config</string>\n")
+    out.push("        <string>${xml_escape(config_path)}</string>\n")
+    out.push("    </array>\n")
+    out.push("    <key>WorkingDirectory</key>\n")
+    out.push("    <string>${xml_escape(workdir)}</string>\n")
+    out.push("    <key>RunAtLoad</key>\n")
+    out.push("    <true/>\n")
+    out.push("    <key>KeepAlive</key>\n")
+    out.push("    <true/>\n")
+    out.push("</dict>\n")
+    out.push("</plist>\n")
+    out
+}
+
+/// Location of the launchd plist written by `hookd init --start`.
+pub fn launchd_plist_path(user: bool) -> Option<str> needs { std.sys.Env } {
+    if !user {
+        return .Some("/Library/LaunchDaemons/com.sansarwork.hookd.plist")
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => .Some(std.path.join_in(
+            .Posix,
+            home,
+            "Library/LaunchAgents/com.sansarwork.hookd.plist",
+        )),
+        .None => .None,
+    }
+}
+
+/// Whether this process already runs with administrator privileges.
+pub fn current_process_is_privileged() -> bool {
+    match std.os.current_euid() {
+        .Some(uid) => uid == 0u32,
+        .None => false,
+    }
+}
+
+priv fn read_confirmation_line() -> str needs { std.sys.Stdio } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        let got_opt: Option<u64> = try {
+            .Some { value: std.sys.Stdio.read_in_max(mut one, 1u64)? }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(got) = got_opt else {
+            break
+        }
+        if got == 0u64 {
+            break
+        }
+        let view: [u8] = one.view_of()
+        if view.len() == 0u64 {
+            break
+        }
+        let b: u8 = view[0u64]
+        if b == '\n' {
+            break
+        }
+        if b != '\r' {
+            line.push_byte(b)
+        }
+    }
+    service_bytes_str(line, "")
+}
+
+/// Explains why escalation is needed and asks for explicit consent before requesting it.
+pub fn request_privilege_escalation_consent(subject: str, reason: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hookd init: administrator privileges are required to $subject.")
+    std.sys.Stdio.eprintln(reason)
+    std.sys.Stdio.eprintln("Proceed with privilege escalation via sudo, doas, or pkexec? [y/N]")
+    let answer: str = read_confirmation_line()
+    let normalized: str = std.text.lower(answer.trim())
+    normalized == "y" || normalized == "yes"
+}
+
+priv fn posix_quote_word(value: str) -> str {
+    let bytes: [u8] = value
+    let safe: bool = value.len() > 0u64
+    for b in bytes {
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == '/'
+        if !plain {
+            safe = false
+        }
+    }
+    if safe {
+        return value.clone()
+    }
+    "'${value.replace("'", "'\\''")}'"
+}
+
+priv fn posix_script_command(
+    helper: Option<str>,
+    script: str,
+    args: Vec<str>,
+) -> std.sys.Command {
+    let helper_name: str = match helper {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    if helper_name == "osascript" {
+        let shell_line: str = "/bin/sh -c ${posix_quote_word(script)} hookd-init"
+        for a in args {
+            shell_line.push(" ")
+            shell_line.push(posix_quote_word(a))
+        }
+        let escaped: str = shell_line.replace("\\", "\\\\").replace("\"", "\\\"")
+        let cmd: std.sys.Command = std.sys.command("osascript")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, "do shell script \"$escaped\" with administrator privileges")
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        return cmd
+    }
+    let cmd: std.sys.Command = if helper_name.len() > 0u64 {
+        std.sys.command(helper_name)
+    } else {
+        std.sys.command("/bin/sh")
+    }
+    if helper_name.len() > 0u64 {
+        std.sys.arg(mut cmd, "/bin/sh")
+    }
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "hookd-init")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd
+}
+
+priv fn run_service_process(
+    cmd: std.sys.Command,
+    subject: str,
+) -> () needs { std.sys.Process } fails { ConfigError } {
+    let out_opt: Option<std.sys.Output> = try {
+        .Some { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        std.sys.IoError { kind, path } => fail cfg_error(
+            .ServiceStart,
+            "cannot $subject: ${std.sys.IoKind.message(kind)}: $path",
+            "check that the host service manager is installed and running, then retry 'hookd init --start ...'",
+        ),
+    }
+    let .Some(out) = out_opt else {
+        return
+    }
+    if service_output_ok(out) {
+        return
+    }
+    let detail: str = service_output_detail(out)
+    fail cfg_error(
+        .ServiceStart,
+        "cannot $subject: $detail",
+        "check the host service manager state and permissions, then retry 'hookd init --start ...'",
+    )
+}
+
+priv fn run_service_process_ignoring_status(
+    cmd: std.sys.Command,
+    subject: str,
+) -> () needs { std.sys.Process } fails { ConfigError } {
+    let out_opt: Option<std.sys.Output> = try {
+        .Some { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        std.sys.IoError { kind, path } => fail cfg_error(
+            .ServiceStart,
+            "cannot $subject: ${std.sys.IoKind.message(kind)}: $path",
+            "check that the host service manager is installed and accessible, then retry 'hookd init --start ...'",
+        ),
+    }
+    let _ = out_opt
+}
+
+priv fn run_direct_script(
+    script: str,
+    args: Vec<str>,
+    subject: str,
+) -> () needs { std.sys.Process } fails { ConfigError } {
+    let cmd: std.sys.Command = posix_script_command(.None, script, args)
+    run_service_process(cmd, subject)?
+}
+
+/// Runs a privileged POSIX shell script, first explaining why escalation is needed and asking
+/// the user for consent when this process is not already root.
+pub fn run_privileged_service_script(
+    script: str,
+    args: Vec<str>,
+    subject: str,
+    reason: str,
+) -> () needs { std.sys.Process, std.sys.Stdio } fails { ConfigError } {
+    if current_process_is_privileged() {
+        run_direct_script(script, args, subject)?
+        return
+    }
+    if !request_privilege_escalation_consent(subject, reason) {
+        fail cfg_error(
+            .ServiceEscalation,
+            "administrator privileges were not granted; the host service was not started or restarted",
+            "run 'hookd init --start ...' again and approve privilege escalation, or start the service manually as an administrator",
+        )
+    }
+    let helpers: [str; 3] = if std.os.target() is .MacOs {
+        ["sudo", "doas", "osascript"]
+    } else {
+        ["sudo", "doas", "pkexec"]
+    }
+    for helper in helpers {
+        let cmd: std.sys.Command = posix_script_command(.Some(helper.clone()), script, args)
+        let out_opt: Option<std.sys.Output> = try {
+            .Some { value: std.sys.Process.run_status(cmd)? }
+        } catch {
+            std.sys.IoError { kind, path } => if kind is .NotFound {
+                .None
+            } else {
+                fail cfg_error(
+                    .ServiceEscalation,
+                    "cannot request privilege escalation with '$helper' to $subject: ${std.sys.IoKind.message(kind)}: $path",
+                    "run 'hookd init --start ...' as an administrator (for example, with 'sudo')",
+                )
+            },
+        }
+        let .Some(out) = out_opt else {
+            continue
+        }
+        if service_output_ok(out) {
+            return
+        }
+        let detail: str = service_output_detail(out)
+        fail cfg_error(
+            .ServiceStart,
+            "privilege escalation with '$helper' failed while trying to $subject: $detail",
+            "run 'hookd init --start ...' as an administrator or start the service manually",
+        )
+    }
+    fail cfg_error(
+        .ServiceEscalation,
+        "cannot $subject: administrator privileges are required but no escalation helper was found",
+        "run 'hookd init --start ...' as an administrator or install sudo, doas, or pkexec",
+    )
+}
+
+priv fn ensure_service_file_replaceable(
+    path: str,
+    executable_path: str,
+    config_path: str,
+    force: bool,
+) -> () needs { std.sys.Fs } fails { ConfigError } {
+    if force {
+        return
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let existing: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: shown } => fail cfg_error(
+            .ServiceStart,
+            "cannot inspect existing service file '$path': ${std.sys.IoKind.message(kind)}: $shown",
+            "check that '$path' is readable, or pass --force to overwrite it",
+        ),
+        std.Malformed { .. } => fail cfg_error(
+            .ServiceStart,
+            "existing service file '$path' is not valid UTF-8",
+            "remove it or pass --force to overwrite it",
+        ),
+    }
+    if service_text_mentions_path(existing, executable_path, false)
+        && service_text_mentions_path(existing, config_path, false) {
+        return
+    }
+    fail cfg_error(
+        .ServiceStart,
+        "host service file '$path' already exists and does not run '$executable_path' with '$config_path'",
+        "pass --force to replace it, or remove the existing service file first",
+    )
+}
+
+priv fn write_service_file(path: str, content: str) -> () needs { std.sys.Fs } fails { ConfigError } {
+    let parent: str = parent_dir_or(path, "/")
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, path: shown } => fail cfg_error(
+            .ServiceStart,
+            "cannot create service directory '$parent': ${std.sys.IoKind.message(kind)}: $shown",
+            "check directory permissions, or choose a user-level service method",
+        ),
+    }
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { kind, path: shown } => fail cfg_error(
+            .ServiceStart,
+            "cannot write service file '$path': ${std.sys.IoKind.message(kind)}: $shown",
+            "check directory permissions, or choose a user-level service method",
+        ),
+    }
+}
+
+priv fn stage_service_file(content: str, label: str) -> str needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let dir: str = std.sys.temp_dir()
+    let _made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let path: str = std.path.join(
+        dir,
+        "hookd-init-${std.os.current_pid()}-${std.sync.next_unique_id()}.$label",
+    )
+    try {
+        std.sys.write_text(path, content)?
+    } catch {
+        std.sys.IoError { kind, path: shown } => fail cfg_error(
+            .ServiceStart,
+            "cannot stage service definition '$path': ${std.sys.IoKind.message(kind)}: $shown",
+            "check that the temporary directory is writable, then retry 'hookd init --start ...'",
+        ),
+    }
+    path
+}
+
+priv fn service_systemctl_command(user: bool, args: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("systemctl")
+    if user {
+        std.sys.arg(mut cmd, "--user")
+    }
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    cmd
+}
+
+priv fn run_systemctl_action(user: bool, args: Vec<str>, subject: str) -> () needs { std.sys.Process } fails { ConfigError } {
+    let cmd: std.sys.Command = service_systemctl_command(user, args)
+    run_service_process(cmd, subject)?
+}
+
+priv fn start_systemd_service(
+    user: bool,
+    executable_path: str,
+    config_path: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ConfigError } {
+    match detect_systemd_service_for_paths(executable_path, config_path, .Some(user)) {
+        .Some(.Systemd { unit, user: found_user }) => {
+            let description: str = service_description(.Systemd { unit: unit.clone(), user: found_user })
+            if found_user || current_process_is_privileged() {
+                let args: Vec<str> = []
+                args.push("restart")
+                args.push(unit.clone())
+                run_systemctl_action(found_user, args, "restart $description")?
+            } else {
+                let args: Vec<str> = []
+                args.push(unit.clone())
+                let subject: str = "restart $description"
+                let reason: str = "Restarting the existing $description requires administrator privileges so it runs the initialized configuration."
+                run_privileged_service_script(SYSTEMD_SYSTEM_RESTART_SCRIPT, args, subject, reason)?
+            }
+            return "restarted $description"
+        },
+        _ => {},
+    }
+    let unit_path_opt: Option<str> = systemd_unit_path(user)
+    let .Some(unit_path) = unit_path_opt else {
+        fail cfg_error(
+            .ServiceStart,
+            "cannot determine the systemd user unit directory",
+            "set XDG_CONFIG_HOME or HOME, or use --start=systemd-system",
+        )
+    }
+    let content: str = systemd_unit_text(executable_path, config_path, user)
+    ensure_service_file_replaceable(unit_path, executable_path, config_path, force)?
+    if user || current_process_is_privileged() {
+        write_service_file(unit_path, content)?
+        let reload_args: Vec<str> = []
+        reload_args.push("daemon-reload")
+        run_systemctl_action(user, reload_args, "reload systemd units")?
+        let enable_args: Vec<str> = []
+        enable_args.push("enable")
+        enable_args.push("hookd.service")
+        run_systemctl_action(user, enable_args, "enable systemd unit hookd.service")?
+        let restart_args: Vec<str> = []
+        restart_args.push("restart")
+        restart_args.push("hookd.service")
+        run_systemctl_action(user, restart_args, "restart systemd unit hookd.service")?
+        let description: str = service_description(.Systemd { unit: "hookd.service", user })
+        return "started $description"
+    }
+    let staged: str = stage_service_file(content, "service")?
+    defer std.sys.Fs.remove(staged) ?? ()
+    let script_args: Vec<str> = []
+    script_args.push(staged.clone())
+    script_args.push(unit_path.clone())
+    script_args.push("hookd.service")
+    let subject: str = "install and start the system systemd service 'hookd.service'"
+    let reason: str = "Writing '$unit_path' and running 'systemctl daemon-reload', 'systemctl enable hookd.service', and 'systemctl restart hookd.service' changes services for every user on this machine."
+    run_privileged_service_script(SYSTEMD_SYSTEM_INSTALL_SCRIPT, script_args, subject, reason)?
+    "started systemd system unit hookd.service"
+}
+
+priv fn service_launchctl_command(args: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("launchctl")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    cmd
+}
+
+priv fn start_launchd_service(
+    user: bool,
+    executable_path: str,
+    config_path: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ConfigError } {
+    let domain_filter: str = if user { "gui" } else { "system" }
+    match detect_launchd_service_for_paths(
+        executable_path,
+        config_path,
+        .Some(domain_filter.clone()),
+    ) {
+        .Some(.Launchd { label, domain }) => {
+            let description: str = service_description(.Launchd { label: label.clone(), domain: domain.clone() })
+            if domain != "system" || current_process_is_privileged() {
+                let target_domain: str = if domain == "system" {
+                    "system"
+                } else {
+                    match launchd_user_domain() {
+                        .Some(value) => value,
+                        .None => fail cfg_error(
+                            .ServiceStart,
+                            "cannot determine the current user id for launchd",
+                            "run as a user with a valid uid, or use --start=launchd-system",
+                        ),
+                    }
+                }
+                let args: Vec<str> = []
+                args.push("kickstart")
+                args.push("-k")
+                args.push("$target_domain/$label")
+                run_service_process(service_launchctl_command(args), "restart $description")?
+            } else {
+                let args: Vec<str> = []
+                args.push(label.clone())
+                let subject: str = "restart $description"
+                let reason: str = "Restarting the existing $description requires administrator privileges so it runs the initialized configuration."
+                run_privileged_service_script(LAUNCHD_SYSTEM_RESTART_SCRIPT, args, subject, reason)?
+            }
+            return "restarted $description"
+        },
+        _ => {},
+    }
+    let plist_opt: Option<str> = launchd_plist_path(user)
+    let .Some(plist_path) = plist_opt else {
+        fail cfg_error(
+            .ServiceStart,
+            "cannot determine the launchd user agent directory",
+            "set HOME, or use --start=launchd-system",
+        )
+    }
+    let label: str = "com.sansarwork.hookd"
+    let content: str = launchd_plist_text(label, executable_path, config_path)
+    ensure_service_file_replaceable(plist_path, executable_path, config_path, force)?
+    let domain_name: str = if user { "gui" } else { "system" }
+    if user || current_process_is_privileged() {
+        write_service_file(plist_path, content)?
+        let target_domain: str = if user {
+            match launchd_user_domain() {
+                .Some(value) => value,
+                .None => fail cfg_error(
+                    .ServiceStart,
+                    "cannot determine the current user id for launchd",
+                    "run as a user with a valid uid, or use --start=launchd-system",
+                ),
+            }
+        } else {
+            "system"
+        }
+        let bootout_args: Vec<str> = []
+        bootout_args.push("bootout")
+        bootout_args.push("$target_domain/$label")
+        run_service_process_ignoring_status(
+            service_launchctl_command(bootout_args),
+            "unload launchd service $label",
+        )?
+        let bootstrap_args: Vec<str> = []
+        bootstrap_args.push("bootstrap")
+        bootstrap_args.push(target_domain.clone())
+        bootstrap_args.push(plist_path.clone())
+        run_service_process(
+            service_launchctl_command(bootstrap_args),
+            "load launchd service $label",
+        )?
+        let kickstart_args: Vec<str> = []
+        kickstart_args.push("kickstart")
+        kickstart_args.push("-k")
+        kickstart_args.push("$target_domain/$label")
+        run_service_process(
+            service_launchctl_command(kickstart_args),
+            "start launchd service $label",
+        )?
+        let description: str = service_description(.Launchd { label: label.clone(), domain: domain_name.clone() })
+        return "started $description"
+    }
+    let staged: str = stage_service_file(content, "plist")?
+    defer std.sys.Fs.remove(staged) ?? ()
+    let script_args: Vec<str> = []
+    script_args.push(staged.clone())
+    script_args.push(plist_path.clone())
+    script_args.push(label.clone())
+    let subject: str = "install and start the launchd system daemon '$label'"
+    let reason: str = "Writing '$plist_path' and loading it with 'launchctl bootstrap system' changes services for every user on this machine."
+    run_privileged_service_script(LAUNCHD_SYSTEM_INSTALL_SCRIPT, script_args, subject, reason)?
+    let description: str = service_description(.Launchd { label: label.clone(), domain: domain_name.clone() })
+    "started $description"
+}
+
+priv fn start_windows_service(
+    executable_path: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ConfigError } {
+    match detect_windows_service_for_executable(executable_path) {
+        .Some(.WindowsService { name }) => {
+            let shell: ShellKind = if find_powershell_for_windows() is .Some(_) {
+                .Ps
+            } else {
+                .Cmd
+            }
+            std.sys.Stdio.eprintln(
+                "hookd init: restarting Windows service '$name' may require administrator privileges; Windows asks for consent (UAC) when elevation is needed.",
+            )
+            let script: str = service_restart_command(.WindowsService { name: name.clone() }, shell)
+                .replace("after upgrade", "during init")
+            let cmd_opt: Option<std.sys.Command> = build_shell_command(shell, script)
+            let .Some(cmd) = cmd_opt else {
+                fail cfg_error(
+                    .ServiceStart,
+                    "cannot restart Windows service '$name': no supported shell is available",
+                    "restart the Windows service manually as an administrator",
+                )
+            }
+            run_service_process(cmd, "restart Windows service '$name'")?
+            "restarted Windows service $name"
+        },
+        _ => fail cfg_error(
+            .ServiceUnavailable,
+            "no existing hookd Windows service was found to start or restart",
+            "install hookd with a Windows service wrapper (such as NSSM or WinSW), then retry 'hookd init --start=windows-service', or run 'hookd serve' directly",
+        ),
+    }
+}
+
+/// Installs or restarts hookd as the selected host service using the initialized config path.
+pub fn start_hookd_service(
+    method: ServiceStartMethod,
+    executable_path: str,
+    config_path: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ConfigError } {
+    match method {
+        .SystemdUser => start_systemd_service(true, executable_path, config_path, force)?,
+        .SystemdSystem => start_systemd_service(false, executable_path, config_path, force)?,
+        .LaunchdUser => start_launchd_service(true, executable_path, config_path, force)?,
+        .LaunchdSystem => start_launchd_service(false, executable_path, config_path, force)?,
+        .WindowsService => start_windows_service(executable_path)?,
+    }
+}
+
+/// Systemd system unit install script run directly as root or through an escalation helper.
+pub const SYSTEMD_SYSTEM_INSTALL_SCRIPT: str = r#"set -eu
+staged="$1"
+unit="$2"
+service="$3"
+dir=$(dirname -- "$unit")
+mkdir -p -- "$dir"
+tmp="$dir/.hookd-init.$$.tmp"
+trap 'rm -f -- "$tmp"' EXIT
+cat -- "$staged" > "$tmp"
+chmod 0644 -- "$tmp"
+mv -f -- "$tmp" "$unit"
+systemctl daemon-reload
+systemctl enable "$service"
+systemctl restart "$service"
+"#;
+
+/// Systemd system unit restart script run through an escalation helper.
+pub const SYSTEMD_SYSTEM_RESTART_SCRIPT: str = r#"set -eu
+systemctl restart "$1"
+"#;
+
+/// launchd system daemon install script run directly as root or through an escalation helper.
+pub const LAUNCHD_SYSTEM_INSTALL_SCRIPT: str = r#"set -eu
+staged="$1"
+plist="$2"
+label="$3"
+dir=$(dirname -- "$plist")
+mkdir -p -- "$dir"
+tmp="$dir/.hookd-init.$$.tmp"
+trap 'rm -f -- "$tmp"' EXIT
+cat -- "$staged" > "$tmp"
+chmod 0644 -- "$tmp"
+chown root:wheel -- "$tmp" 2>/dev/null || true
+mv -f -- "$tmp" "$plist"
+launchctl bootout "system/$label" 2>/dev/null || true
+launchctl bootstrap system "$plist"
+launchctl kickstart -k "system/$label"
+"#;
+
+/// launchd system daemon restart script run through an escalation helper.
+pub const LAUNCHD_SYSTEM_RESTART_SCRIPT: str = r#"set -eu
+launchctl kickstart -k "system/$1"
+"#;

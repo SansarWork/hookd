@@ -26,6 +26,8 @@ test "cli defaults describe an empty invocation" {
     assert opts.delivery == ""
     assert !opts.dry_run
     assert !opts.force
+    assert !opts.start
+    assert opts.start_method == ""
     assert !opts.help
     assert !opts.version
     assert opts.positionals.len() == 0
@@ -116,6 +118,16 @@ test "cli accepts short aliases for every option" {
 
     let init = parse_args(["init", "-f"])?
     assert init.force
+    let init_start = parse_args(["init", "-s"])?
+    assert init_start.start
+    assert init_start.start_method == ""
+    let init_method = parse_args(["init", "-s", "systemd-user"])?
+    assert init_method.start
+    assert init_method.start_method == "systemd-user"
+    let init_method_long = parse_args(["init", "--start=LAUNCHD-SYSTEM"])?
+    assert init_method_long.start
+    assert init_method_long.start_method == "launchd-system"
+    assert arg_use_by_name(init_method_long, "--start") is .Some(_)
 
     let json_logs = parse_args(["serve", "--log-format=JSON"])?
     assert json_logs.log_format == "json"
@@ -237,6 +249,9 @@ test "cli reports missing values and unknown options" {
     assert cli_error(["deliveries", "--status", "bogus"]).contains("invalid --status 'bogus'")
     assert cli_error(["deliveries", "--status", " "]).contains("option '--status' requires a non-empty status")
     assert cli_error(["init", "--template", "quadlet"]).contains("unknown option '--template'")
+    assert cli_error(["init", "--start=bogus"]).contains("invalid --start method 'bogus'")
+    assert cli_error(["init", "--start="]).contains("requires a non-empty service method")
+    assert cli_error(["init", "--start", "bogus"]).contains("invalid --start method 'bogus'")
     assert cli_error(["upgrade", "--dag"]).contains("unknown option '--dag'")
 }
 
@@ -320,6 +335,11 @@ test "help prints a short command summary and per-command help" {
         assert print_command_help("init")
         let init_page: str = std.sys.Stdio.Capture.stdout_text()?
         assert init_page.contains("-f, --force")
+        assert init_page.contains("-s, --start")
+        assert init_page.contains("systemd-user")
+        assert init_page.contains("launchd-system")
+        assert init_page.contains("windows-service")
+        assert init_page.contains("consent")
         assert init_page.contains("PATH")
 
         std.sys.Stdio.Capture.clear_stdout()
@@ -399,6 +419,18 @@ test "init example adapts the self-upgrade shell to the host environment" {
 
     let sh_cfg: str = init_example_config_for_service(.Sh, .None)
     assert sh_cfg == EXAMPLE_CONFIG
+
+    let started: str = init_example_config_for_start(.Sh, "/home/ada/bin/hookd")
+    assert started.contains("    sh: '/home/ada/bin/hookd upgrade'")
+    assert started.contains("# secret_env: GITHUB_WEBHOOK_SECRET")
+    assert !started.contains("\n  secret_env: GITHUB_WEBHOOK_SECRET")
+    let started_parsed: Config = parse_config(started)?
+    assert started_parsed.server.secret_env == ""
+    assert started_parsed.repositories[0].commands[0].script == "/home/ada/bin/hookd upgrade"
+
+    let spaced: str = init_example_config_for_start(.Sh, "/home/ada/my hookd/bin/hookd")
+    let spaced_parsed: Config = parse_config(spaced)?
+    assert spaced_parsed.repositories[0].commands[0].script == "'/home/ada/my hookd/bin/hookd' upgrade"
 }
 
 test "test command output redacts configured secret" {

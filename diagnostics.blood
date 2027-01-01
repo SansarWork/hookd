@@ -41,6 +41,9 @@ pub enum ErrorCode {
     UpgradeChecksum,
     UpgradeInstall,
     UpgradeRestart,
+    ServiceUnavailable,
+    ServiceStart,
+    ServiceEscalation,
 }
 
 /// Stable `HOOKD-*` code string for an [[ErrorCode]].
@@ -84,6 +87,9 @@ pub fn ErrorCode.label(code: ErrorCode) -> str {
         .UpgradeChecksum => "HOOKD-UPG003",
         .UpgradeInstall => "HOOKD-UPG004",
         .UpgradeRestart => "HOOKD-UPG005",
+        .ServiceUnavailable => "HOOKD-SVC001",
+        .ServiceStart => "HOOKD-SVC002",
+        .ServiceEscalation => "HOOKD-SVC003",
     }
 }
 

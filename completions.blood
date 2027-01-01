@@ -19,9 +19,30 @@ _hookd_complete() {
     while [ "$i" -lt "$COMP_CWORD" ]; do
         word="${COMP_WORDS[$i]}"
         case "$word" in
-            -c|--config|-H|--host|-P|--port|-w|--path|-o|--provider|--log-format|-s|--secret|-S|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|-d|--delivery|-t|--status)
+            -c|--config|-H|--host|-P|--port|-w|--path|-o|--provider|--log-format|--secret|-S|--secret-env|-e|--event|-a|--action|-r|--repository|-p|--payload|-d|--delivery|-t|--status)
                 i=$((i + 2))
                 continue
+                ;;
+            -s)
+                if [ "$cmd" = "init" ]; then
+                    case "${COMP_WORDS[$((i + 1))]}" in
+                        systemd-user|systemd-system|launchd-user|launchd-system|windows-service)
+                            i=$((i + 2))
+                            continue
+                            ;;
+                    esac
+                else
+                    i=$((i + 2))
+                    continue
+                fi
+                ;;
+            --start)
+                case "${COMP_WORDS[$((i + 1))]}" in
+                    systemd-user|systemd-system|launchd-user|launchd-system|windows-service)
+                        i=$((i + 2))
+                        continue
+                        ;;
+                esac
                 ;;
             -*)
                 ;;
@@ -51,6 +72,16 @@ _hookd_complete() {
             COMPREPLY=( $(compgen -W "all pending running success failed skipped duplicate" -- "$cur") )
             return 0
             ;;
+        --start)
+            COMPREPLY=( $(compgen -W "systemd-user systemd-system launchd-user launchd-system windows-service" -- "$cur") )
+            return 0
+            ;;
+        -s)
+            if [ "$cmd" = "init" ]; then
+                COMPREPLY=( $(compgen -W "systemd-user systemd-system launchd-user launchd-system windows-service" -- "$cur") )
+            fi
+            return 0
+            ;;
         -e|--event)
             COMPREPLY=( $(compgen -W "push issues pull_request release create delete package registry_package workflow_run check_run discussion ping" -- "$cur") )
             return 0
@@ -59,7 +90,7 @@ _hookd_complete() {
             COMPREPLY=( $(compgen -W "opened closed published created edited deleted completed" -- "$cur") )
             return 0
             ;;
-        -H|--host|-P|--port|-w|--path|-s|--secret|-S|--secret-env|-r|--repository|-d|--delivery)
+        -H|--host|-P|--port|-w|--path|--secret|-S|--secret-env|-r|--repository|-d|--delivery)
             return 0
             ;;
     esac
@@ -90,7 +121,7 @@ _hookd_complete() {
             opts="-c --config -h --help"
             ;;
         init)
-            opts="-c --config -h --help -f --force"
+            opts="-c --config -h --help -f --force -s --start"
             ;;
         completions|upgrade)
             opts="-h --help"
@@ -193,7 +224,8 @@ _hookd() {
           _arguments \
             '(-c --config)'{-c,--config}'[Config file]:config file:_files' \
             '(-h --help)'{-h,--help}'[Show help]' \
-            '(-f --force)'{-f,--force}'[Overwrite an existing file]' \
+            '(-f --force)'{-f,--force}'[Overwrite an existing file or service definition]' \
+            '(-s --start)'{-s,--start}'[Start or restart hookd as a host service]::method:(systemd-user systemd-system launchd-user launchd-system windows-service)' \
             '1:path:_files'
           ;;
         completions)
@@ -250,7 +282,8 @@ complete -c hookd -n "__fish_seen_subcommand_from replay" -s n -l dry-run -d "Sh
 
 complete -c hookd -n "__fish_seen_subcommand_from deliveries" -s t -l status -x -a "all pending running success failed skipped duplicate" -d "Filter by delivery status"
 
-complete -c hookd -n "__fish_seen_subcommand_from init" -s f -l force -d "Overwrite an existing file"
+complete -c hookd -n "__fish_seen_subcommand_from init" -s f -l force -d "Overwrite an existing file or service definition"
+complete -c hookd -n "__fish_seen_subcommand_from init" -s s -l start -a "systemd-user systemd-system launchd-user launchd-system windows-service" -d "Start or restart hookd as a host service"
 complete -c hookd -n "__fish_seen_subcommand_from init" -F
 
 complete -c hookd -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -d "Shell"

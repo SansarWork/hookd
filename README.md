@@ -41,6 +41,11 @@ you configure for one or many events.
 - Simulates events locally with `hookd test` so rules can be tested without GitHub.
 - Generates a fully annotated `hookd.yaml` with `hookd init`, showcasing all features with
   optional entries commented out, and ships bash/zsh/fish completion via `hookd completions <shell>`.
+- Optionally initializes and starts or restarts hookd as a host service with `hookd init -s`/
+  `--start[=METHOD]`: systemd user/system units on Linux, launchd user/system services on macOS,
+  or an existing Windows service. When only one mechanism is available it is used automatically;
+  otherwise `--start` requires a method. Privilege escalation for system-level services explains
+  why it is needed and asks for consent first.
 - Upgrades itself in place with `hookd upgrade`: compares the running executable's SHA-256 with
   the latest GitHub release asset, verifies downloads, atomically replaces the real executable
   path while preserving symlinks and executable permissions, and restarts an existing host
@@ -732,7 +737,7 @@ hookd <command> [options]
 | `replay` | Replays a captured delivery synchronously from the delivery log (`--delivery ID`); it does not claim dedup or require a valid signature. |
 | `list` | Validates the config and host environment, then prints the server settings, delivery log path, secret source (never the secret itself), and repository sections with their commands. |
 | `check` | Parses and validates the config file, including host support for Quadlet/systemd, and exits non-zero on errors. |
-| `init [PATH]` | Writes a fully annotated example config (default `hookd.yaml`) showcasing all capabilities with optional entries commented out; `-f`/`--force` overwrites. |
+| `init [PATH]` | Writes a fully annotated example config (default `hookd.yaml`) showcasing all capabilities with optional entries commented out; `-f`/`--force` overwrites. `-s`/`--start[=METHOD]` also installs and starts or restarts hookd as a host service. |
 | `completions <shell>` | Prints a completion script for `bash`, `zsh`, or `fish`. |
 | `upgrade` | Downloads the latest GitHub release asset for the current platform, verifies its SHA-256 checksum, and atomically replaces the running executable's real path while preserving its labels and metadata. |
 
@@ -851,10 +856,59 @@ executable matches an existing host service, so the generated rule stays a plain
 edit.
 Existing files are not overwritten unless `-f`/`--force` is given.
 
+`-s, --start[=METHOD]` initializes the config and then installs and starts (or restarts) hookd as
+a host service using the resolved absolute config path and executable path:
+
+- `systemd-user` / `systemd-system` (Linux): writes `hookd.service` under
+  `$XDG_CONFIG_HOME/systemd/user` or `$HOME/.config/systemd/user` for the user manager, or
+  `/etc/systemd/system/hookd.service` for the system manager, then runs `systemctl [--user]
+  daemon-reload`, `enable hookd.service`, and `restart hookd.service`. The unit runs
+  `hookd serve --config <config>`, sets `WorkingDirectory` to the config file's directory,
+  restarts on failure, and is wanted by `default.target` (user) or `multi-user.target` (system).
+- `launchd-user` / `launchd-system` (macOS): writes
+  `~/Library/LaunchAgents/com.sansarwork.hookd.plist` or
+  `/Library/LaunchDaemons/com.sansarwork.hookd.plist`, then loads it with `launchctl bootstrap`
+  for the `gui/<uid>` or `system` domain and starts it with `launchctl kickstart -k`. The plist
+  runs `hookd serve --config <config>` with `RunAtLoad` and `KeepAlive` and the config file's
+  directory as `WorkingDirectory`.
+- `windows-service` (Windows): restarts an existing Windows service whose command line runs the
+  current hookd executable, using PowerShell or `net stop`/`net start` with Windows UAC if
+  needed. hookd cannot register a new native Windows service; create the service with a service
+  wrapper such as NSSM or WinSW first.
+
+Without `=METHOD`, hookd probes the available mechanisms. If exactly one is available it uses
+it; if none is available it reports `HOOKD-SVC001`; if several are available (for example both
+the systemd user and system managers, or both launchd domains) it reports `HOOKD-CLI001` and
+requires a method, such as `--start=systemd-user`. A service already pointing at the same
+executable and config path is restarted rather than duplicated. An existing service file at the
+target path that does not reference that executable and config is only replaced with
+`--force`/`-f`.
+
+With `--start`, the generated self-upgrade rule uses the absolute executable path (YAML-single-
+quoted and shell-quoted when needed) so `hookd upgrade` still finds the binary under a service
+manager's minimal `PATH`; the rule still runs plain `hookd upgrade` because `hookd upgrade`
+restarts the matching host service itself. The example's active
+`secret_env: GITHUB_WEBHOOK_SECRET` line is also commented out in `--start` mode, because a host service does
+not inherit the invoking shell's environment and `hookd serve` would otherwise fail at startup;
+uncomment it after configuring the variable in the service manager (for example a systemd
+`Environment=`/`EnvironmentFile=` drop-in) or set `secret:` directly in the config.
+
+When `--start` needs administrator privileges (a system-level service on Linux/macOS), hookd
+first prints which files and service-manager commands require root and why they affect the
+whole machine, then asks `[y/N]` on standard input before consenting. Only after an affirmative
+answer does it request escalation through `sudo`, `doas`, or `pkexec` (or `osascript`
+administrator authorization on macOS). If consent is declined or no escalation helper is
+available, no privileged action is taken, the config remains written, and the command exits
+non-zero with `HOOKD-SVC003` (or `HOOKD-SVC002` if the manager command fails). When already
+running as root, no prompt is needed. For Windows services, hookd explains the restart and lets
+Windows UAC ask for consent when elevation is required.
+
 ```sh
 ./hookd init
 ./hookd init deploy.yaml
 ./hookd init -f
+./hookd init --start
+./hookd init deploy.yaml --start=systemd-user
 ```
 
 ### `upgrade`
@@ -973,9 +1027,9 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 
 | Code | Meaning |
 | --- | --- |
-| `HOOKD-CLI001` | Option requires a value (for example `--port` at the end of the command line). |
+| `HOOKD-CLI001` | Option requires a value (for example `--port` at the end of the command line), or `hookd init --start` needs a method when several host service mechanisms are available. |
 | `HOOKD-CLI002` | Option requires a non-empty value. |
-| `HOOKD-CLI003` | Invalid option value: port number, host, route path, concrete event, action, repository name, or completion shell. |
+| `HOOKD-CLI003` | Invalid option value: port number, host, route path, concrete event, action, repository name, service start method, or completion shell. |
 | `HOOKD-CLI004` | Unknown option; the hint suggests the nearest valid option when close enough. |
 | `HOOKD-CLI005` | Unknown command; suggests a close command name when applicable. |
 | `HOOKD-CLI006` | Option is not accepted by the selected subcommand; the hint lists valid options for it. |
@@ -993,6 +1047,14 @@ hookd: error [HOOKD-CLI003] at argument 3 ('abc')
 | `HOOKD-UPG003` | The release checksum file is malformed or the downloaded asset failed SHA-256 verification. |
 | `HOOKD-UPG004` | Cannot locate, read, or atomically replace the running executable. |
 | `HOOKD-UPG005` | The executable was updated but restarting the detected host service failed. |
+
+#### Host service start (`init --start`)
+
+| Code | Meaning |
+| --- | --- |
+| `HOOKD-SVC001` | The requested `--start` host service method is unavailable on this host, or no supported host service mechanism is available. |
+| `HOOKD-SVC002` | Cannot write the host service definition, run the service manager, restart the existing service, or complete an escalated operation. |
+| `HOOKD-SVC003` | Privilege escalation was declined after the informed-consent prompt, or no escalation helper was found. The config file remains written. |
 
 ## Delivery deduplication
 
@@ -1282,7 +1344,7 @@ traces (and renders them as Prometheus text at the configured `server.metrics.en
   dispatch.
 - `commands.blood` — `serve`, `test`, `replay`, `deliveries`, `list`, `check`, `init`, `completions`, and `upgrade` subcommand implementations, including the annotated `init` config.
 - `upgrade.blood` — self-update asset selection, release SHA-256 verification, and atomic real-path executable replacement.
-- `service.blood` — host service detection by executable or config path (systemd, launchd, Windows services) and context-preserving restart commands used by `hookd upgrade`.
+- `service.blood` — host service detection by executable or config path (systemd, launchd, Windows services), systemd unit/launchd plist generation, method probing, informed-consent privilege escalation, and service install/start/restart used by `hookd init --start` and `hookd upgrade`.
 - `completions.blood` — bash, zsh, and fish completion script generation (`hookd completions`).
 - `config.blood` — config types, YAML parsing/validation (server and repository scopes), config
   file loading, host/path/pattern/repository checks, and event matching.

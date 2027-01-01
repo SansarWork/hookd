@@ -203,3 +203,322 @@ test "init example for host leaves service restart to hookd upgrade" {
         assert parsed.repositories[0].commands[0].script == "hookd upgrade"
     }
 }
+
+test "service start methods canonicalize and render host service definitions" {
+    assert canonical_service_start_method(" Systemd-User ") == .Some("systemd-user")
+    assert canonical_service_start_method("SYSTEMD-SYSTEM") == .Some("systemd-system")
+    assert canonical_service_start_method("launchd-user") == .Some("launchd-user")
+    assert canonical_service_start_method("launchd-system") == .Some("launchd-system")
+    assert canonical_service_start_method("windows-service") == .Some("windows-service")
+    assert canonical_service_start_method("quadlet") is .None
+    assert parse_service_start_method("systemd-user") == .Some(.SystemdUser)
+    assert parse_service_start_method("launchd-system") == .Some(.LaunchdSystem)
+    assert service_start_method_name(.WindowsService) == "windows-service"
+    assert systemd_argument("/opt/my hookd/x%y") == "\"/opt/my hookd/x%%y\""
+
+    let system_unit: str = systemd_unit_text(
+        "/opt/hookd/bin/hookd",
+        "/etc/hookd/hookd.yaml",
+        false,
+    )
+    assert system_unit.contains("ExecStart=\"/opt/hookd/bin/hookd\" serve --config \"/etc/hookd/hookd.yaml\"")
+    assert system_unit.contains("WorkingDirectory=\"/etc/hookd\"")
+    assert system_unit.contains("WantedBy=multi-user.target")
+    let user_unit: str = systemd_unit_text(
+        "/home/ada/bin/hookd",
+        "/home/ada/hookd.yaml",
+        true,
+    )
+    assert user_unit.contains("WantedBy=default.target")
+
+    let plist: str = launchd_plist_text(
+        "com.sansarwork.hookd",
+        "/Users/ada/bin/hookd",
+        "/Users/ada/hookd.yaml",
+    )
+    assert plist.contains("<key>Label</key>")
+    assert plist.contains("<string>com.sansarwork.hookd</string>")
+    assert plist.contains("<string>/Users/ada/bin/hookd</string>")
+    assert plist.contains("<string>/Users/ada/hookd.yaml</string>")
+    assert plist.contains("<string>/Users/ada</string>")
+    assert plist.contains("<key>ProgramArguments</key>")
+    assert plist.contains("<key>RunAtLoad</key>")
+}
+
+test "service parsers require both executable and config path when requested" {
+    let unit: str = "[Service]\nExecStart=/opt/hookd/bin/hookd serve --config /etc/hookd/a.yaml\n"
+    assert parse_systemd_service_for_config(
+        "hookd.service",
+        false,
+        unit,
+        "/opt/hookd/bin/hookd",
+        "/etc/hookd/a.yaml",
+    ) == .Some(.Systemd { unit: "hookd.service", user: false })
+    assert parse_systemd_service_for_config(
+        "hookd.service",
+        false,
+        unit,
+        "/opt/hookd/bin/hookd",
+        "/etc/hookd/b.yaml",
+    ) is .None
+
+    let plist_text: str = r#"<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.hookd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/ada/bin/hookd</string>
+        <string>serve</string>
+        <string>--config</string>
+        <string>/Users/ada/a.yaml</string>
+    </array>
+</dict>
+</plist>
+"#
+    let plist: LaunchdPlist = LaunchdPlist { fallback_label: "hookd", text: plist_text }
+    assert parse_launchd_plist_for_config(
+        "gui",
+        plist,
+        "/Users/ada/bin/hookd",
+        "/Users/ada/a.yaml",
+    ) == .Some(.Launchd { label: "com.example.hookd", domain: "gui" })
+    assert parse_launchd_plist_for_config(
+        "gui",
+        plist,
+        "/Users/ada/bin/hookd",
+        "/Users/ada/b.yaml",
+    ) is .None
+}
+
+test "service escalation consent explains why and requires an affirmative answer" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("no\n")
+        assert !request_privilege_escalation_consent(
+            "install the system systemd service 'hookd.service'",
+            "Writing '/etc/systemd/system/hookd.service' changes services for every user on this machine.",
+        )
+        let rejected: str = std.sys.Stdio.Capture.stderr_text()?
+        assert rejected.contains("administrator privileges are required")
+        assert rejected.contains("install the system systemd service")
+        assert rejected.contains("Writing '/etc/systemd/system/hookd.service'")
+        assert rejected.contains("[y/N]")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("YES\n")
+        assert request_privilege_escalation_consent(
+            "restart the system service 'hookd.service'",
+            "Restarting the service requires administrator privileges.",
+        )
+    }
+}
+
+priv layer UserSystemdOnlyProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "systemctl" {
+            let user_flag: bool = false
+            let probe: bool = false
+            for arg in cmd.args {
+                if arg == "--user" {
+                    user_flag = true
+                }
+                if arg == "is-system-running" {
+                    probe = true
+                }
+            }
+            if probe {
+                if user_flag {
+                    return std.sys.Output {
+                        status: .Code { code: 0u8 },
+                        stdout: "running\n",
+                        stderr: "",
+                    }
+                }
+                return std.sys.Output {
+                    status: .Code { code: 1u8 },
+                    stdout: "",
+                    stderr: "System has not been booted with systemd as init system",
+                }
+            }
+            return std.sys.Output {
+                status: .Code { code: 0u8 },
+                stdout: "",
+                stderr: "",
+            }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/home/ada/bin/hookd"
+    }
+    ..
+}
+
+priv layer AllSystemdReadyProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "systemctl" {
+            return std.sys.Output {
+                status: .Code { code: 0u8 },
+                stdout: "running\n",
+                stderr: "",
+            }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/home/ada/bin/hookd"
+    }
+    ..
+}
+
+test "cmd_init --start auto-selects the only service method and writes adapted config and unit" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            provide { std.sys.Process.Test } {
+                provide { UserSystemdOnlyProcess } {
+                    std.sys.Fs.make_dir_all("/home/ada/bin")?
+                    std.sys.Fs.make_dir_all("/home/ada")?
+                    let opts = parse_args(["init", "/home/ada/hookd.yaml", "--start"])?
+                    assert cmd_init(opts) == 0u8
+                    let cfg: str = std.sys.Fs.read_text("/home/ada/hookd.yaml")?
+                    assert cfg.contains("sh: '/home/ada/bin/hookd upgrade'")
+                    assert cfg.contains("# secret_env: GITHUB_WEBHOOK_SECRET")
+                    let parsed: Config = parse_config(cfg)?
+                    assert parsed.server.secret_env == ""
+                    assert parsed.repositories[0].commands[0].script == "/home/ada/bin/hookd upgrade"
+                    let unit: str = std.sys.Fs.read_text("/home/ada/.config/systemd/user/hookd.service")?
+                    assert unit.contains("ExecStart=\"/home/ada/bin/hookd\" serve --config \"/home/ada/hookd.yaml\"")
+                    assert unit.contains("WorkingDirectory=\"/home/ada\"")
+                    assert unit.contains("WantedBy=default.target")
+                    let out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert out.contains("wrote /home/ada/hookd.yaml")
+                    assert out.contains("started systemd user unit hookd.service")
+                }
+            }
+        }
+    }
+}
+
+test "cmd_init --start requires a method when several host service methods are available" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            provide { std.sys.Process.Test } {
+                provide { AllSystemdReadyProcess } {
+                    std.sys.Fs.make_dir_all("/home/ada")?
+                    let opts = parse_args(["init", "/home/ada/hookd.yaml", "--start"])?
+                    assert cmd_init(opts) == 1u8
+                    let err: str = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("requires a service method")
+                    assert err.contains("systemd-user, systemd-system")
+                    assert err.contains("HOOKD-CLI001")
+                    assert !(std.sys.Fs.exists("/home/ada/hookd.yaml") ?? false)
+                }
+            }
+        }
+    }
+}
+
+test "cmd_init --start rejects a service method unavailable on this host" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            provide { std.sys.Process.Test } {
+                provide { UserSystemdOnlyProcess } {
+                    std.sys.Fs.make_dir_all("/home/ada")?
+                    let opts = parse_args(["init", "/home/ada/hookd.yaml", "--start=launchd-user"])?
+                    assert cmd_init(opts) == 1u8
+                    let err: str = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("launchd-user")
+                    assert err.contains("only available on macOS")
+                    assert err.contains("HOOKD-SVC001")
+                    assert !(std.sys.Fs.exists("/home/ada/hookd.yaml") ?? false)
+                }
+            }
+        }
+    }
+}
+
+test "cmd_init --start restarts an existing host service for the same executable and config" {
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            provide { std.sys.Process.Test } {
+                provide { UserSystemdOnlyProcess } {
+                    std.sys.Fs.make_dir_all("/home/ada/.config/systemd/user")?
+                    std.sys.Fs.make_dir_all("/home/ada/bin")?
+                    let original_unit: str = "[Service]\nExecStart=/home/ada/bin/hookd serve --config /home/ada/hookd.yaml\n"
+                    std.sys.write_text("/home/ada/.config/systemd/user/hookd.service", original_unit)?
+                    let opts = parse_args(["init", "/home/ada/hookd.yaml", "--start=systemd-user"])?
+                    assert cmd_init(opts) == 0u8
+                    assert std.sys.Fs.read_text("/home/ada/.config/systemd/user/hookd.service")? == original_unit
+                    let out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert out.contains("\nrestarted systemd user unit hookd.service\n")
+                    assert !out.contains("\nstarted systemd user unit hookd.service\n")
+                }
+            }
+        }
+    }
+}
+
+test "cmd_init --start asks consent before escalating a system service" {
+    match std.os.current_euid() {
+        .Some(uid) => if uid == 0u32 {
+            return
+        },
+        .None => return,
+    }
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("n\n")
+            provide { std.sys.Process.Test } {
+                provide { AllSystemdReadyProcess } {
+                    std.sys.Fs.make_dir_all("/home/ada")?
+                    let opts = parse_args(["init", "/home/ada/hookd.yaml", "--start=systemd-system"])?
+                    assert cmd_init(opts) == 1u8
+                    let err: str = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("administrator privileges are required")
+                    assert err.contains("/etc/systemd/system/hookd.service")
+                    assert err.contains("HOOKD-SVC003")
+                    assert std.sys.Fs.exists("/home/ada/hookd.yaml") ?? false
+                    assert !(std.sys.Fs.exists("/etc/systemd/system/hookd.service") ?? false)
+                }
+            }
+        }
+    }
+}
+
+test "cmd_init --start proceeds with escalated system service after consent" {
+    match std.os.current_euid() {
+        .Some(uid) => if uid == 0u32 {
+            return
+        },
+        .None => return,
+    }
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/ada")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(move map) } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            provide { std.sys.Process.Test } {
+                provide { AllSystemdReadyProcess } {
+                    std.sys.Fs.make_dir_all("/home/ada")?
+                    let opts = parse_args(["init", "/home/ada/hookd.yaml", "--start=systemd-system"])?
+                    assert cmd_init(opts) == 0u8
+                    let err: str = std.sys.Stdio.Capture.stderr_text()?
+                    assert err.contains("administrator privileges are required")
+                    assert err.contains("/etc/systemd/system/hookd.service")
+                    let out: str = std.sys.Stdio.Capture.stdout_text()?
+                    assert out.contains("started systemd system unit hookd.service")
+                    assert std.sys.Fs.exists("/home/ada/hookd.yaml") ?? false
+                    let staged_entries = std.sys.Fs.list("/tmp")?
+                    assert staged_entries.len() == 0u64
+                }
+            }
+        }
+    }
+}

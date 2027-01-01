@@ -27,7 +27,7 @@ test "completion scripts mention commands, options and shells" {
         assert script.contains("-v") || script.contains("-s v")
         assert script.contains("version")
         assert !script.contains("-V") && !script.contains("-s V")
-        for option in ["config", "host", "port", "path", "provider", "log-format", "secret", "secret-env", "event", "action", "repository", "payload", "delivery", "status", "dry-run", "force", "help", "version"] {
+        for option in ["config", "host", "port", "path", "provider", "log-format", "secret", "secret-env", "event", "action", "repository", "payload", "delivery", "status", "dry-run", "force", "start", "help", "version"] {
             assert script.contains(option)
         }
         assert !script.contains("--template")
