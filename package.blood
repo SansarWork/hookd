@@ -1,6 +1,6 @@
 Package {
     name: "hookd"
-    version: "0.0.3"
+    version: "0.0.4"
     entry: "hookd.main"
     deps: [
         Dep {
