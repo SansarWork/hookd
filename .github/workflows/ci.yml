@@ -139,8 +139,10 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             filename: hookd-linux-arm64-musl
+          # Blood only ships a macOS arm64 host toolchain, and macos-x64 is a
+          # cross-compile target: build it on the arm64 runner instead of Intel.
           - name: macos-x64
-            runner: macos-15-intel
+            runner: macos-15
             target: macos-x64
             filename: hookd-macos-x64
           - name: macos-arm64
